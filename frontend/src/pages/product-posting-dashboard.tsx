@@ -102,8 +102,8 @@ const projectOverviewLinks: Record<string, Array<{ label: string; icon: any; hre
     Program: [
         { label: "Task Create", icon: CheckSquare, href: "/pms/tasks" },
         { label: "Pending Project", icon: Users, href: "/pms/approvals" },
-        { label: "Team Reports", icon: BarChart3, href: "/pms/team-workspace" },
-        { label: "Dep Projects", icon: Building2, href: "/pms/status" },
+        { label: "Team Reports", icon: BarChart3, href: "/posting-data/link-report" },
+        { label: "Dep Projects", icon: Building2, href: "/pms/dep-projects" },
     ],
     "Project Management": [
         { label: "Project Task", icon: ClipboardList, href: "/pms/tasks" },
@@ -122,7 +122,7 @@ const projectOverviewLinks: Record<string, Array<{ label: string; icon: any; hre
     ],
     Other: [
         { label: "Project List", icon: ClipboardList, href: "/pms/running-projects" },
-        { label: "Add Penalty", icon: AlertCircle, href: "/hr/attendance" },
+        { label: "Add Penalty", icon: AlertCircle, href: "/drm/add-penalty" },
         { label: "Commission Verification", icon: DollarSign, href: "/sale/commission-verification" },
         { label: "Overall Report", icon: FileText, href: "/reports" },
         { label: "Complete Project D&D P&P", icon: Briefcase, href: "/pms/task-history", highlight: true },

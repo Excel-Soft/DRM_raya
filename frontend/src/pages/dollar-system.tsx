@@ -4,6 +4,8 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Skeleton } from "@/components/ui/skeleton";
+import { SidePanelPageSkeleton, TableRowsSkeleton, TableSkeleton } from "@/components/skeletons";
 import { Search, Wallet, ArrowUp, ChevronDown, Send, Eye, FileText, X, FileSpreadsheet, ArrowRight, Loader2, DollarSign, Info, Trash2, ArrowLeftRight, CheckSquare, Square, Pencil } from "lucide-react";
 import { useState, useMemo, useRef, useEffect } from "react";
 import { createPortal } from "react-dom";
@@ -1068,7 +1070,7 @@ export default function DollarSystem() {
   const fmtN = (v: any) => Number(v||0).toLocaleString();
   const fmtU = (v: any, d=2) => Number(v||0).toLocaleString(undefined, {minimumFractionDigits: d});
 
-  if (isLoading) return <div className="flex h-screen items-center justify-center bg-white dark:bg-zinc-900"><Loader2 className="h-10 w-10 animate-spin text-[#00a65a]"/></div>;
+  if (isLoading) return <SidePanelPageSkeleton />;
 
   return (
     <>
@@ -1257,7 +1259,7 @@ export default function DollarSystem() {
                   </thead>
                   <tbody>
                     {buyerDetailLoading ? (
-                      <tr><td colSpan={4} className="p-4 text-center text-gray-400"><Loader2 className="inline h-4 w-4 animate-spin"/></td></tr>
+                      <TableRowsSkeleton rows={3} cols={4} />
                     ) : buyerDetailRows.length > 0 ? buyerDetailRows.map((b: any, i: number) => (
                       <tr key={i} className="border-b border-gray-50 dark:border-zinc-800 last:border-0">
                         <td className="p-2.5 align-top text-gray-500">{i+1}</td>
@@ -1389,7 +1391,7 @@ export default function DollarSystem() {
                   </thead>
                   <tbody className="bg-white dark:bg-zinc-900 font-bold">
                     {installmentLoading ? (
-                      <tr><td colSpan={17} className="p-5 text-center text-gray-400"><Loader2 className="inline h-4 w-4 animate-spin"/></td></tr>
+                      <TableRowsSkeleton rows={4} cols={17} />
                     ) : (installmentData?.receipts?.length > 0) ? installmentData.receipts.map((r: any, i: number) => (
                       <tr key={r.id} className="border-b border-gray-50 dark:border-zinc-800 hover:bg-gray-50/50 dark:hover:bg-zinc-800">
                         <td className="p-2.5 border-r text-gray-400 text-center">{i + 1}</td>
@@ -1509,7 +1511,7 @@ export default function DollarSystem() {
                   </thead>
                   <tbody className="bg-white dark:bg-zinc-900 font-bold">
                     {loanRepayLoading ? (
-                      <tr><td colSpan={6} className="p-5 text-center text-gray-400"><Loader2 className="inline h-4 w-4 animate-spin"/></td></tr>
+                      <TableRowsSkeleton rows={4} cols={6} />
                     ) : (loanRepayData?.repayments?.length > 0) ? loanRepayData.repayments.map((r: any, i: number) => (
                       <tr key={r.id} className="border-b border-gray-50 dark:border-zinc-800 hover:bg-gray-50/50 dark:hover:bg-zinc-800">
                         <td className="p-2.5 border-r text-gray-400 text-center">{i + 1}</td>
@@ -1710,8 +1712,17 @@ export default function DollarSystem() {
                 {/* Buyer Slots Repeater List */}
                 <div className="space-y-3 pt-1">
                   {slotsLoading && (
-                    <div className="flex items-center justify-center gap-2 py-6 text-gray-400 text-xs font-bold">
-                      <Loader2 size={16} className="animate-spin" /> Loading available buyer balances...
+                    <div className="space-y-3" aria-label="Loading available buyer balances">
+                      {[0, 1].map((k) => (
+                        <div key={k} className="flex items-center gap-3 rounded-md border border-gray-100 p-3 dark:border-zinc-800">
+                          <Skeleton className="h-5 w-5" />
+                          <Skeleton className="h-9 flex-1" />
+                          <Skeleton className="h-9 flex-1" />
+                          <Skeleton className="h-9 w-20" />
+                          <Skeleton className="h-9 w-24" />
+                          <Skeleton className="h-9 w-24" />
+                        </div>
+                      ))}
                     </div>
                   )}
                   {!slotsLoading && dollarSlots.length === 0 && (
@@ -2174,7 +2185,7 @@ export default function DollarSystem() {
                       </div>
                     </div>
                     <FilterBar searchTerm={fullSearch} onSearch={setFullSearch} startDate={fullStart} onStart={setFullStart} endDate={fullEnd} onEnd={setFullEnd} onClear={()=>{setFullSearch("");setFullStart("");setFullEnd("");setFullTypeFilter("all");}} onExcel={()=>{}}/>
-                    <div className={cn("border border-gray-100 rounded-sm shadow-sm dark:border-zinc-800", fullFetching && "opacity-60")}><PaymentTable items={fFull} rowOffset={(fullPage - 1) * FULL_PAGE_SIZE} onView={setViewItem} onAttach={setAttachItem} onDollarModal={openDollarModal}/></div>
+                    {fullFetching && !fullPaged ? <TableSkeleton rows={10} cols={14} /> : <div className={cn("border border-gray-100 rounded-sm shadow-sm dark:border-zinc-800", fullFetching && "opacity-60")}><PaymentTable items={fFull} rowOffset={(fullPage - 1) * FULL_PAGE_SIZE} onView={setViewItem} onAttach={setAttachItem} onDollarModal={openDollarModal}/></div>}
                     <TablePagination page={fullPage} total={fullTotal} onPageChange={setFullPage} pageSize={FULL_PAGE_SIZE} />
                   </div>
                   )}
@@ -2202,7 +2213,7 @@ export default function DollarSystem() {
                       </div>
                     </div>
                     <FilterBar searchTerm={partialSearch} onSearch={setPartialSearch} startDate={partialStart} onStart={setPartialStart} endDate={partialEnd} onEnd={setPartialEnd} onClear={()=>{setPartialSearch("");setPartialStart("");setPartialEnd("");}} onExcel={()=>{}}/>
-                    <div className={cn("border border-gray-100 rounded-sm shadow-sm dark:border-zinc-800", partialClearedFetching && "opacity-60")}><PartialPaymentReceivedTable items={fPartialPaged} rowOffset={(partialPage - 1) * TABLE_PAGE_SIZE} onViewInstallments={setInstallmentItem} onAttach={setAttachItem}/></div>
+                    {partialClearedFetching && !partialClearedPaged ? <TableSkeleton rows={10} cols={12} /> : <div className={cn("border border-gray-100 rounded-sm shadow-sm dark:border-zinc-800", partialClearedFetching && "opacity-60")}><PartialPaymentReceivedTable items={fPartialPaged} rowOffset={(partialPage - 1) * TABLE_PAGE_SIZE} onViewInstallments={setInstallmentItem} onAttach={setAttachItem}/></div>}
                     <TablePagination page={partialPage} total={partialClearedTotal} onPageChange={setPartialPage} pageSize={TABLE_PAGE_SIZE} />
                   </div>
                   )}

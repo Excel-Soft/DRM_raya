@@ -87,10 +87,45 @@ export class AllowedIpsRepository {
     const result = await db.delete(allowedIps).where(eq(allowedIps.id, id));
     return result.rowCount! > 0;
   }
+  /** Login gate: true when `ip` matches an ACTIVE row (exact IP or IPv4 CIDR like 10.0.0.0/24). */
+  async isLoginIpAllowed(ip: string): Promise<boolean> {
+    const clean = String(ip || "").trim().replace(/^::ffff:/, "");
+    if (!clean) return false;
+    const { rows } = await pool.query(
+      `SELECT ip_cidr FROM drm.allowed_ips WHERE is_active IS TRUE`,
+    );
+    return rows.some((r: any) => ipMatches(clean, String(r.ip_cidr || "")));
+  }
+
   async isIpAllowed(ip: string): Promise<boolean> {
     const allowedIp = await this.findByIp(ip);
     return !!allowedIp;
   }
+}
+
+function ipv4ToInt(ip: string): number | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  let n = 0;
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p) || Number(p) > 255) return null;
+    n = n * 256 + Number(p);
+  }
+  return n;
+}
+
+function ipMatches(ip: string, rule: string): boolean {
+  const r = rule.trim().replace(/^::ffff:/, "");
+  if (!r) return false;
+  if (!r.includes("/")) return r === ip;
+  const [base, bitsStr] = r.split("/");
+  const bits = Number(bitsStr);
+  const a = ipv4ToInt(ip);
+  const b = ipv4ToInt(base);
+  if (a === null || b === null || !Number.isInteger(bits) || bits < 0 || bits > 32) return false;
+  if (bits === 0) return true;
+  const shift = 32 - bits;
+  return Math.floor(a / 2 ** shift) === Math.floor(b / 2 ** shift);
 }
 
 export const allowedIpsRepository = new AllowedIpsRepository();

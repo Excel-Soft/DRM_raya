@@ -12,6 +12,7 @@ import { ensureCopilotSchema } from "./services/copilot/ensure-schema";
 import authRoutes from "./routes/auth.routes";
 import { registerSalesRoutes } from "./routes/sales-routes";
 import { registerPublicPoolFollowupRoutes } from "./routes/public-pool-followup-routes";
+import { registerAdminDashboardWidgetRoutes } from "./routes/admin-dashboard-widgets-routes";
 import { registerPmsRoutes } from "./routes/pms-routes";
 import { assignmentOverrideRouter } from "./routes/assignment-override-routes";
 import { gmCommissionRouter } from "./routes/gm-commission-routes";
@@ -27,6 +28,9 @@ import { registerBalanceReportRoutes } from "./routes/balance-report-routes";
 import { registerLegacyImportRoutes } from "./routes/legacy-import-routes";
 import { registerUnpaidInvoiceReminderRoutes } from "./routes/unpaid-invoice-reminder-routes";
 import { registerPmsSettingActivityRoutes } from "./routes/pms-setting-activity-routes";
+import { registerPmsPerformanceReportRoutes } from "./routes/pms-performance-report-routes";
+import { registerPmsOverallReportRoutes } from "./routes/pms-overall-report-routes";
+import { registerDdTeamDailyReportRoutes } from "./routes/dd-team-daily-report-routes";
 import { registerAccountSecurityRoutes } from "./routes/account-security-routes";
 import { registerStage3ReportsRoutes } from "./routes/stage3-reports-routes";
 import { registerLeaveRoutes } from "./routes/leave-routes";
@@ -91,6 +95,7 @@ import marketingManagerRoutes from "./routes/marketing-manager-routes";
 
 import { registerServiceExecutiveRoutes } from "./routes/service-executive-routes";
 import { registerServiceManagerRoutes } from "./routes/service-manager-routes";
+import { registerActiveClientsRoutes } from "./routes/active-clients-routes";
 import { registerServiceCoreRoutes } from "./routes/service-core-routes";
 import { registerServiceReportsRoutes } from "./routes/service-reports-routes";
 // Product Posting Workflow Routes
@@ -361,6 +366,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Sales routes (protected)
   registerSalesRoutes(app);
   registerPublicPoolFollowupRoutes(app);
+  registerAdminDashboardWidgetRoutes(app);
 
   // PMS routes (protected)
   registerPmsRoutes(app);
@@ -380,6 +386,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Register newly created Service Department Workflow Routes
   registerServiceExecutiveRoutes(app);
   registerServiceManagerRoutes(app);
+  registerActiveClientsRoutes(app);
   registerServiceCoreRoutes(app);
   await registerServiceReportsRoutes(app);
 
@@ -400,6 +407,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
   registerLegacyImportRoutes(app);
   registerUnpaidInvoiceReminderRoutes(app);
   registerPmsSettingActivityRoutes(app);
+  registerPmsPerformanceReportRoutes(app);
+  registerPmsOverallReportRoutes(app);
+  registerDdTeamDailyReportRoutes(app);
   registerAccountSecurityRoutes(app);
 
   // Leave routes (protected)

@@ -13,6 +13,7 @@
 import type { Express, Request, Response } from "express";
 import { pool } from "../db";
 import { normalizeRole, isManagerialRole } from "../utils/role-utils";
+import { DEPARTMENT_TEAM_ROLES, listDepartmentTeamIds } from "../middleware/penalty-permission";
 import {
   fetchUsers,
   fetchUserById,
@@ -25,6 +26,7 @@ import {
   getEvaluationOwner,
   type DecisionStatus,
 } from "../services/increment.service";
+import { buildPerformanceForm, savePerformanceInputs } from "../services/performance-evaluation.service";
 
 const FULL_ACCESS_ROLES = ["admin", "super_hod"];
 const MAX_RANGE_MONTHS = 24;
@@ -41,6 +43,17 @@ async function getAllowedUserIds(req: Request): Promise<string[] | null> {
   if (!myId) return [];
   const activeRole = getActiveRole(req);
   if (FULL_ACCESS_ROLES.includes(activeRole)) return null;
+
+  // Department managers (PP / D&D / SEO-SMM / IT / Software): their role-based team, the same team
+  // as Add Penalty / Task System / Link Report (users.department is often empty or a sales value).
+  const teamRoles = DEPARTMENT_TEAM_ROLES[activeRole];
+  if (teamRoles) {
+    try {
+      return Array.from(new Set([String(myId), ...(await listDepartmentTeamIds(teamRoles))]));
+    } catch {
+      return [String(myId)];
+    }
+  }
 
   // HOD + manager roles scoped to their OWN department (plus self).
   if (activeRole === "hod" || isManagerialRole(activeRole)) {
@@ -181,6 +194,52 @@ export function registerIncrementRoutes(app: Express) {
     } catch (err) {
       console.error("[increment] /detail error", err);
       res.status(500).json({ error: "InternalError", message: "Failed to build increment detail" });
+    }
+  });
+
+  // GET /api/drm/increment/performance-form/:employeeId — old DRM "Performance Evaluation Form"
+  app.get("/api/drm/increment/performance-form/:employeeId", async (req: Request, res: Response) => {
+    try {
+      if (!req.user) return res.status(401).json({ error: "Unauthorized" });
+      const range = parseDateRange(req, res);
+      if (!range) return;
+      const employeeId = String(req.params.employeeId);
+      const user = await fetchUserById(employeeId);
+      if (!user) return res.status(404).json({ error: "NotFound", message: "User not found" });
+      if (!(await canView(req, employeeId))) {
+        return res.status(403).json({ error: "Forbidden", message: "You are not authorized to view this employee" });
+      }
+      const form = await buildPerformanceForm(user, range.from, range.to);
+      res.json({ ...form, canEdit: canDecide(req) });
+    } catch (err) {
+      console.error("[increment] /performance-form error", err);
+      res.status(500).json({ error: "InternalError", message: "Failed to build performance form" });
+    }
+  });
+
+  // POST /api/drm/increment/performance-form/:employeeId — "Add Other Data" (old webxl_increments)
+  app.post("/api/drm/increment/performance-form/:employeeId", async (req: Request, res: Response) => {
+    try {
+      if (!req.user) return res.status(401).json({ error: "Unauthorized" });
+      if (!canDecide(req)) {
+        return res.status(403).json({ error: "Forbidden", message: "Only managers can add performance data" });
+      }
+      const employeeId = String(req.params.employeeId);
+      const user = await fetchUserById(employeeId);
+      if (!user) return res.status(404).json({ error: "NotFound", message: "User not found" });
+      if (!(await canView(req, employeeId))) {
+        return res.status(403).json({ error: "Forbidden", message: "You are not authorized to evaluate this employee" });
+      }
+      const body = req.body ?? {};
+      try {
+        const saved = await savePerformanceInputs(employeeId, String(getUserId(req)), body);
+        res.json({ success: true, id: saved.id });
+      } catch (e: any) {
+        return res.status(400).json({ error: "BadRequest", message: e?.message || "Invalid marks" });
+      }
+    } catch (err) {
+      console.error("[increment] POST /performance-form error", err);
+      res.status(500).json({ error: "InternalError", message: "Failed to save performance data" });
     }
   });
 

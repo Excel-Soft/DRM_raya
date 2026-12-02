@@ -49,6 +49,24 @@ const DEPARTMENT_ROLE_HINTS: Array<[RegExp, string[]]> = [
     [/^training$/, ["training"]],
 ];
 
+/**
+ * Old-DRM department codes are fixed (migrated once from webxl_department), so they
+ * resolve even when /api/drm/departments has not loaded or failed. Without this a
+ * slow/failed department list turned "LEGACY-2" (Sales Department) into an unknown
+ * code and wrongly showed "Department Not Allowed" on invoices / quotations.
+ */
+const LEGACY_DEPARTMENT_NAMES: Record<string, string> = {
+    "LEGACY-2": "Sales Department", "LEGACY-4": "Admin", "LEGACY-5": "Service Department",
+    "LEGACY-6": "Reception Department", "LEGACY-7": "Project Department", "LEGACY-8": "SEO/SMM Department",
+    "LEGACY-9": "Product Posting", "LEGACY-10": "D&D Department", "LEGACY-11": "Internship & Trainee",
+    "LEGACY-12": "Accounts Department", "LEGACY-13": "IT Department", "LEGACY-14": "Other",
+    "LEGACY-15": "Web Excels", "LEGACY-16": "R&D", "LEGACY-17": "WELC", "LEGACY-18": "Deactive",
+    "LEGACY-19": "Lead Department", "LEGACY-20": "QA Department", "LEGACY-21": "Verification Department",
+    "LEGACY-22": "Complaint Department", "LEGACY-23": "Marketing Department", "LEGACY-24": "Media Department",
+    "LEGACY-26": "Head of Department", "LEGACY-27": "Software Department", "LEGACY-28": "Trade Assurance",
+    "LEGACY-29": "Super HOD",
+};
+
 export function isDepartmentAllowedFor(
     userRole: string,
     allowedDeps: string[] | null | undefined,
@@ -58,7 +76,7 @@ export function isDepartmentAllowedFor(
     if (role.includes("admin") || role.includes("super_hod")) return true;
     if (!allowedDeps || allowedDeps.length === 0) return false;
     return allowedDeps.some((dep) => {
-        const name = (codeNames?.get(dep) ?? dep ?? "").toLowerCase().trim();
+        const name = (codeNames?.get(dep) ?? LEGACY_DEPARTMENT_NAMES[String(dep ?? "").toUpperCase()] ?? dep ?? "").toLowerCase().trim();
         const base = name.replace(/\s+department$/, "").trim();
         for (const [re, hints] of DEPARTMENT_ROLE_HINTS) {
             if (re.test(base)) return hints.some((h) => role.includes(h));

@@ -13,7 +13,25 @@ export type TopSellingMetrics = {
  * - Verification: HOD + Account approved, then document department approved.
  * - Data pending: non-free projects in the period still missing that full chain.
  */
+// The legacy part scans the old project/invoice archive (30–60 s under load) and was
+// run on every HOD dashboard load, slowing the whole app. The archive only changes on
+// Old Data Import, so results are cached for 10 minutes per period start day and
+// concurrent callers share one in-flight computation.
+const TOP_SELLING_TTL_MS = 10 * 60 * 1000;
+const topSellingCache = new Map<string, { at: number; value: Promise<TopSellingMetrics> }>();
+
 export async function fetchTopSellingMetrics(dateFrom: Date | null): Promise<TopSellingMetrics> {
+  const key = dateFrom ? dateFrom.toISOString().slice(0, 10) : "all";
+  const hit = topSellingCache.get(key);
+  if (hit && Date.now() - hit.at < TOP_SELLING_TTL_MS) return hit.value;
+  const value = computeTopSellingMetrics(dateFrom);
+  topSellingCache.set(key, { at: Date.now(), value });
+  // A failed computation returns all zeros — don't keep that for 10 minutes.
+  value.then((v) => { if (!v.totalProjects) topSellingCache.delete(key); }, () => topSellingCache.delete(key));
+  return value;
+}
+
+async function computeTopSellingMetrics(dateFrom: Date | null): Promise<TopSellingMetrics> {
   const params: unknown[] = [];
   let modernPeriod = "";
   let legacyPeriod = "";

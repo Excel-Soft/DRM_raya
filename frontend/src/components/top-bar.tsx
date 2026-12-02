@@ -77,7 +77,9 @@ export function TopBar({
   });
 
   const manageableRoles = navData?.manageableRoles || [];
-  const isImpersonating = navData?.isImpersonating || sessionStorage.getItem("isImpersonating") === "true";
+  // The server (token) is the source of truth; the sessionStorage flag is only a
+  // fallback before /api/me/navigation has loaded.
+  const isImpersonating = navData ? !!navData.isImpersonating : sessionStorage.getItem("isImpersonating") === "true";
   // currentRole from API might be different from prop if state sync is delayed, but prop is usually fresher from App.tsx 
   // actually App.tsx fetches /api/auth/me which is what we want.
 

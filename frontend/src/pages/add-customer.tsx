@@ -60,7 +60,7 @@ import {
 
 const customerFormSchema = z.object({
   companyName: z.string().min(2, "Company name is required").trim(),
-  country: z.string().min(1, "Country is required"),
+  country: z.string().optional(),
   city: z.string().optional(),
   address: z.string().optional(),
   crmId: z.string().optional(),
@@ -353,7 +353,7 @@ export default function AddCustomer() {
       serviceTypes: [],
       businessLine: "",
       abType: "",
-      region: "",
+      region: "Pakistan",
     },
   });
 
@@ -472,7 +472,7 @@ export default function AddCustomer() {
         grade: sourceTempContact.grade || "",
         status: sourceTempContact.status || "New",
         comment: sourceTempContact.lastNote || sourceTempContact.comment || "",
-        region: sourceTempContact.region || "",
+        region: sourceTempContact.region || "Pakistan",
         title: sourceTempContact.title || "",
         personName: sourceTempContact.personName || "",
         designation: sourceTempContact.designation || "",
@@ -487,7 +487,7 @@ export default function AddCustomer() {
       return;
     }
     
-    const region = REGIONS.includes(sourceTempContact.country) ? sourceTempContact.country : "";
+    const region = REGIONS.includes(sourceTempContact.country) ? sourceTempContact.country : "Pakistan";
     if (sourceTempContact.email) {
       setEmailsList([sourceTempContact.email]);
     }
@@ -583,7 +583,7 @@ export default function AddCustomer() {
       } else {
         // Reset the form to stay on the page and allow adding another customer
         form.reset({
-          companyName: "", country: "", city: "", address: "", crmId: "", crmDate: "", phone: "", companyType: "", title: "", personName: "", accountName: "", cnic: "", ntn: "", website: "", email: "", emails: [], mobile: "", mobiles: [], designation: "", comment: "", rcLink: "", source: "", grade: "", status: "New", serviceTypes: [], businessLine: "", abType: "", region: "",
+          companyName: "", country: "", city: "", address: "", crmId: "", crmDate: "", phone: "", companyType: "", title: "", personName: "", accountName: "", cnic: "", ntn: "", website: "", email: "", emails: [], mobile: "", mobiles: [], designation: "", comment: "", rcLink: "", source: "", grade: "", status: "New", serviceTypes: [], businessLine: "", abType: "", region: "Pakistan",
         });
         setEmailsList([""]);
         setMobilesList([""]);
@@ -882,10 +882,10 @@ export default function AddCustomer() {
           const missing = [];
           if (!rowData.company) missing.push("Company");
           if (!rowData.email) missing.push("Email");
-          if (!rowData.phone) missing.push("Phone");
-          if (!rowData.accountHolder) missing.push("Account Holder");
-          if (!rowData.grade) missing.push("Grade");
-          if (!rowData.region) missing.push("Region");
+          // Old DRM: only Company, Person (account holder), Email and Mobile are required.
+          if (!rowData.phone && !rowData.mobile) missing.push("Mobile");
+          if (!rowData.accountHolder && !rowData.personName) missing.push("Account Holder");
+          if (!rowData.accountHolder && rowData.personName) rowData.accountHolder = rowData.personName;
 
           if (missing.length > 0) {
             failCount++;

@@ -135,6 +135,9 @@ export default function AuthPage() {
       } else if (mode === "login") {
         const { token, user } = await api.login({ email, password });
         sessionStorage.setItem("token", token);
+        // A fresh login is never an impersonation (stale flag made the role switcher
+        // list every role and "Stop Impersonation" for normal users).
+        sessionStorage.removeItem("isImpersonating");
         if (user?.id) sessionStorage.setItem("userId", user.id);
         if (user?.fullName) sessionStorage.setItem("userName", user.fullName);
         if (user?.role) sessionStorage.setItem("userRole", user.role);

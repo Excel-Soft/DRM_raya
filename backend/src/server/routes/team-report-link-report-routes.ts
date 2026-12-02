@@ -4,6 +4,7 @@
  * Real, DB-backed. Mounted AFTER auth + IP + URL-permission middleware, so all
  * routes require an authenticated user. Access is additionally scoped here:
  *   - admin / super_hod / hod / account_manager -> all users in dropdown
+ *   - product_posting_manager -> Product Posting team (executives + managers)
  *   - everyone else -> self only (and cannot verify commission unless managerial)
  *
  * Base path:  /api/team-report/link-report
@@ -22,6 +23,8 @@ import {
   getLinkReportSummary,
 } from "./services/link-report.service";
 import { ActivityLogService } from "./services/activity-service";
+import { pool } from "../db";
+import { DEPARTMENT_TEAM_ROLES, listDepartmentTeamIds } from "../middleware/penalty-permission";
 
 /** Roles that may pick any user on Link Report (legacy linkreport.php admin/HOD/account view). */
 const LINK_REPORT_ALL_USERS_ROLES: string[] = [
@@ -61,7 +64,39 @@ async function getAllowedUserIds(req: Request): Promise<string[] | null> {
   if (!myId) return [];
   const role = getActiveRole(req);
   if (canListAllUsersForLinkReport(role)) return null;
+  if (role === ROLES.PRODUCT_POSTING_MANAGER) {
+    const team = await listProductPostingTeamIds();
+    return Array.from(new Set([String(myId), ...team]));
+  }
+  // Every other department manager (D&D, SEO/SMM, IT, Software) sees their own team — the same
+  // role-based team the Add Penalty and Task System pickers use.
+  const teamRoles = DEPARTMENT_TEAM_ROLES[role];
+  if (teamRoles) {
+    const team = await listDepartmentTeamIds(teamRoles);
+    return Array.from(new Set([String(myId), ...team]));
+  }
   return [String(myId)];
+}
+
+/**
+ * Product Posting team for the manager's Link Report: active users holding the
+ * Product Posting Executive or Product Posting Manager role — old DRM role ids
+ * 37 / 35 in users.role_id ("35,36,37") or the role keys.
+ */
+async function listProductPostingTeamIds(): Promise<string[]> {
+  const { rows } = await pool.query(
+    `SELECT id::text AS id
+       FROM drm.users
+      WHERE is_active = true
+        AND (
+          EXISTS (
+            SELECT 1 FROM unnest(string_to_array(coalesce(role_id, ''), ',')) AS r(v)
+             WHERE lower(btrim(r.v)) IN ('35', '37', 'product_posting_executive', 'product_posting_manager')
+          )
+          OR lower(coalesce(role, '')) IN ('product_posting_executive', 'product_posting_manager')
+        )`,
+  );
+  return rows.map((r: any) => String(r.id));
 }
 
 function canViewUser(allowed: string[] | null, userId: string): boolean {

@@ -16,7 +16,8 @@ export default function InvoicePool() {
     queryKey: ["/api/sales/invoice-pool"],
     queryFn: async () => {
       const res = await apiRequest("GET", "/api/sales/invoice-pool");
-      return res.json();
+      const data = await res.json();
+      return Array.isArray(data) ? data : [];
     }
   });
 

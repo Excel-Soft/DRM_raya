@@ -40,12 +40,21 @@ function sanitize(v: unknown, depth = 0): unknown {
   if (typeof v === "string") return v.length > 300 ? `${v.slice(0, 300)}…` : v;
   if (typeof v !== "object") return v;
   if (depth > 3) return "[…]";
+  // Raw uploads (e.g. 8 MB import chunks) arrive as a Buffer; enumerating its bytes
+  // blocked the server for ~13 s per request.
+  if (Buffer.isBuffer(v) || ArrayBuffer.isView(v) || v instanceof ArrayBuffer) {
+    return `[binary ${(v as ArrayBuffer).byteLength ?? 0} bytes]`;
+  }
   if (Array.isArray(v)) {
     const items = v.slice(0, 20).map((x) => sanitize(x, depth + 1));
     return v.length > 20 ? [...items, `… ${v.length - 20} more`] : items;
   }
   const out: Record<string, unknown> = {};
-  for (const [k, val] of Object.entries(v as Record<string, unknown>).slice(0, 60)) {
+  let n = 0;
+  for (const k in v as Record<string, unknown>) {
+    if (!Object.prototype.hasOwnProperty.call(v, k)) continue;
+    if (++n > 60) break;
+    const val = (v as Record<string, unknown>)[k];
     out[k] = SECRET_KEY.test(k) ? "[hidden]" : sanitize(val, depth + 1);
   }
   return out;

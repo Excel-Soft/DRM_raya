@@ -18,6 +18,7 @@ import { pool } from "../db";
 import { normalizeRole, isManagerialRole } from "../utils/role-utils";
 import { ActivityLogService } from "./services/activity-service";
 import { safePage, safePageSize } from "../utils/sql-safety";
+import { DEPARTMENT_TEAM_ROLES, listDepartmentTeamIds } from "../middleware/penalty-permission";
 
 const FULL_ACCESS_ROLES = ["admin", "super_hod"]; // super_admin normalizes to admin
 const HR_ROLES = ["hr", "hr_manager"];
@@ -74,9 +75,21 @@ async function getAllowedUserIds(req: Request): Promise<string[] | null> {
   const myId = getUserId(req);
   if (!myId) return [];
   const role = getActiveRole(req);
-  if (isFullAccess(role) || isHr(role)) return null;
+  // HOD and Account Manager see everyone (like admin / HR).
+  if (isFullAccess(role) || isHr(role) || isHod(role) || role === "account_manager") return null;
 
-  if (isHod(role) || isManagerialRole(role)) {
+  // Department managers (PP / D&D / SEO-SMM / IT / Software): their role-based team — the same
+  // team as Add Penalty / Task System / Link Report (users.department is often empty or wrong).
+  const teamRoles = DEPARTMENT_TEAM_ROLES[role];
+  if (teamRoles) {
+    try {
+      return Array.from(new Set([String(myId), ...(await listDepartmentTeamIds(teamRoles))]));
+    } catch {
+      return [String(myId)];
+    }
+  }
+
+  if (isManagerialRole(role)) {
     const dept = await getDepartment(String(myId));
     if (!dept) return [String(myId)];
     try {
@@ -126,6 +139,18 @@ export async function registerLateComingRoutes(app: Express) {
   await ensureLateComingTable();
 
   // GET /api/drm/late-coming — attendance-derived report UNION manual entries
+  // GET /api/drm/late-coming/allowed-users — ids the viewer may see / add for (null = everyone);
+  // the page filters its Person lists with it.
+  app.get("/api/drm/late-coming/allowed-users", async (req: Request, res: Response) => {
+    try {
+      if (!req.user) return res.status(401).json({ error: "Unauthorized" });
+      res.json({ userIds: await getAllowedUserIds(req) });
+    } catch (err) {
+      console.error("[late-coming] allowed-users error", err);
+      res.status(500).json({ error: "InternalError" });
+    }
+  });
+
   app.get("/api/drm/late-coming", async (req: Request, res: Response) => {
     try {
       if (!req.user) return res.status(401).json({ error: "Unauthorized" });

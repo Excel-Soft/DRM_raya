@@ -61,10 +61,19 @@ async function ensureProjectsSchema() {
         );
   `;
 
+  // lock_timeout: see ensureCustomersSchema — an ALTER queued behind a long read blocks
+  // every other query on the table, so give up after 3 s instead (columns already exist).
+  const client = await pool.connect();
   try {
-    await pool.query(alterSql);
+    await client.query("BEGIN");
+    await client.query("SET LOCAL lock_timeout = '3s'");
+    await client.query(alterSql);
+    await client.query("COMMIT");
   } catch (err) {
-    console.error("Failed to ensure projects schema (continuing):", err);
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("Failed to ensure projects schema (continuing):", (err as any)?.message ?? err);
+  } finally {
+    client.release();
   }
 
   try {

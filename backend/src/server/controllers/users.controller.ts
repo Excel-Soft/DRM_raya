@@ -83,7 +83,9 @@ export const createUserSchema = z.object({
   relaxationMinutes: z.string().optional(),
   increment: z.string().optional(),
   gender: z.string().optional(),
-  address: z.string().optional()
+  address: z.string().optional(),
+  // Comma-separated user ids (old DRM "Salary Distribution").
+  salaryDistribution: z.string().optional()
 });
 export const updateUserSchema = createUserSchema.partial().extend({
   isActive: z.boolean().optional()
@@ -461,6 +463,7 @@ static async getUser(req: Request | any, res: Response | any) {
         increment: u.increment || "",
         gender: u.gender || "",
         address: u.address || "",
+        salaryDistribution: u.salary_distribution || "",
         branch: u.branch,
         country: u.country,
         isActive: u.is_active !== false,
@@ -630,6 +633,11 @@ static async updateUser(req: Request | any, res: Response | any) {
     if (data.gender !== void 0) {
       query += `, gender = $${counter}`;
       values.push(data.gender);
+      counter++;
+    }
+    if (data.salaryDistribution !== void 0) {
+      query += `, salary_distribution = $${counter}`;
+      values.push(data.salaryDistribution);
       counter++;
     }
     if (data.address !== void 0) {

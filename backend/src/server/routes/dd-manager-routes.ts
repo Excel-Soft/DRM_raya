@@ -6,6 +6,7 @@ import { sql, eq, and, or, gte, lte } from "drizzle-orm";
 import { normalizeRole } from "../utils/role-utils";
 import { getStatsPeriodRange } from "./pms-routes";
 import { sqlDepartmentFamilyIn } from "@shared/project-department-variants";
+import { DEPARTMENT_TEAM_ROLES, listDepartmentTeamIds } from "../middleware/penalty-permission";
 
 const DND_DEPARTMENT_SQL = sqlDepartmentFamilyIn("p.department_type", "dnd");
 
@@ -101,6 +102,37 @@ async function fetchDdLegacyStatusCounts(): Promise<{
       depVerification: 0,
     };
   }
+}
+
+/**
+ * Old-DRM projects have no invoice link: like the old dashboard, show the company's latest old invoice
+ * that contains the project's service (webxl_invoice_item.item = project name) and that item's qty.
+ * Only fills rows that have no new-app invoice.
+ */
+async function fillLegacyInvoices(rows: any[]): Promise<void> {
+    const ids = Array.from(new Set(rows.filter((r) => !r.invoiceNumber && r.projectId).map((r) => String(r.projectId))));
+    if (ids.length === 0) return;
+    const { rows: found } = await pool.query(
+        `SELECT DISTINCT ON (lm.modern_id) lm.modern_id AS project_id, i._legacy_pk AS invoice, btrim(it.qty) AS qty
+           FROM migration_meta.migration_legacy_ids lm
+           JOIN legacy_archive.webxl_create_project cp
+             ON cp._source_table = 'webxl_create_project' AND cp._legacy_pk = lm.legacy_id
+           JOIN legacy_archive.webxl_invoice i ON btrim(i.com_id) = btrim(cp.com_id)
+           JOIN legacy_archive.webxl_invoice_item it
+             ON btrim(it.invoice_id) = i._legacy_pk AND lower(btrim(it.item)) = lower(btrim(cp.project))
+          WHERE lm.modern_table = 'projects' AND lm.modern_id = ANY($1::text[])
+          ORDER BY lm.modern_id, nullif(regexp_replace(i._legacy_pk, '[^0-9]', '', 'g'), '')::bigint DESC NULLS LAST`,
+        [ids],
+    );
+    const byId = new Map(found.map((f: any) => [String(f.project_id), f]));
+    for (const r of rows) {
+        if (r.invoiceNumber || !r.projectId) continue;
+        const f: any = byId.get(String(r.projectId));
+        if (!f) continue;
+        r.invoiceNumber = f.invoice;
+        const q = Number(String(f.qty || "").replace(/[^0-9.]/g, ""));
+        if (!r.qty && q > 0) r.qty = q;
+    }
 }
 
 const DD_EXEC_ROLE_SQL = `
@@ -381,93 +413,89 @@ export function registerDdManagerRoutes(app: Express) {
     });
 
     // 3. User Performance (Daily Activities List)
+    // Executive Performance (today): every D&D team executive — the same role-based team as Add
+    // Penalty / Task System — with today's assigned hours, tasks done / total (= percentage) and the
+    // task they're on. New-app tasks plus old-DRM webxl_task_assign rows (still worked in the old DRM).
     app.get("/api/dd-manager/user-performance", async (req, res) => {
         try {
-            const today = new Date();
-            today.setHours(0, 0, 0, 0);
-
-            const userPerformanceResult = await pool.query(
+            const teamIds = await listDepartmentTeamIds(DEPARTMENT_TEAM_ROLES.dd_manager);
+            const { rows } = await pool.query(
               `
-                WITH legacy_done AS (
-                  SELECT mli.modern_id AS user_id, count(*)::int AS legacy_completed
-                  FROM legacy_archive.webxl_task_assign a
-                  INNER JOIN migration_meta.migration_legacy_ids mli
-                    ON mli.modern_table = 'users' AND mli.legacy_id = trim(a.user_id)
-                  INNER JOIN legacy_archive.webxl_create_project cp ON trim(cp.pro_id) = trim(a.pro_id)
-                  LEFT JOIN legacy_archive.webxl_quotation_services qs ON trim(qs.name) = trim(cp.project)
-                  WHERE trim(coalesce(qs.dep_id, '')) = '10'
-                    AND lower(trim(coalesce(a.stauts, ''))) IN ('end', 'completed', 'done', 'finish', 'finished', 'closed')
-                    AND coalesce(
-                      NULLIF(trim(a.last_update), '')::timestamptz,
-                      NULLIF(trim(a.assign_date), '')::timestamptz
-                    ) >= $1
-                  GROUP BY mli.modern_id
+                WITH team AS (
+                  SELECT u.id, coalesce(nullif(trim(u.full_name), ''), nullif(trim(u.name), ''), u.username) AS name
+                    FROM drm.users u
+                   WHERE u.id::text = ANY($1::text[]) AND coalesce(u.is_active, true) = true
+                     AND lower(coalesce(u.role, '')) NOT LIKE '%manager%'
+                ),
+                modern AS (
+                  SELECT t.assigned_to_user_id AS user_id,
+                         count(*)::int AS total,
+                         count(*) FILTER (WHERE t.status IN ('READY_FOR_QA', 'Completed'))::int AS done,
+                         COALESCE(sum(substring(coalesce(t.notes, '') from '"duration"\\s*:\\s*"?([0-9]+)')::int), 0)::int AS assigned_min
+                    FROM drm.tasks t
+                   WHERE coalesce(t.is_deleted, false) = false AND t.created_at >= current_date
+                     AND t.assigned_to_user_id IN (SELECT id FROM team)
+                   GROUP BY 1
+                ),
+                spent AS (
+                  SELECT tl.user_id, COALESCE(sum(tl.duration_minutes), 0)::int AS spent_min
+                    FROM drm.task_time_logs tl
+                   WHERE tl.created_at >= current_date AND tl.user_id IN (SELECT id FROM team)
+                   GROUP BY 1
+                ),
+                legacy AS (
+                  SELECT mli.modern_id AS user_id,
+                         count(*)::int AS total,
+                         count(*) FILTER (WHERE lower(trim(coalesce(a.stauts, ''))) IN ('end', 'completed', 'done'))::int AS done,
+                         COALESCE(sum(
+                           COALESCE(NULLIF(regexp_replace(coalesce(a.hours, ''), '[^0-9]', '', 'g'), '')::int, 0) * 60
+                           + COALESCE(NULLIF(regexp_replace(coalesce(a.min, ''), '[^0-9]', '', 'g'), '')::int, 0)), 0)::int AS assigned_min
+                    FROM legacy_archive.webxl_task_assign a
+                    JOIN migration_meta.migration_legacy_ids mli
+                      ON mli.entity_type = 'user' AND mli.legacy_id = trim(a.user_id)
+                   WHERE left(coalesce(a.assign_date, ''), 10) = to_char(current_date, 'YYYY-MM-DD')
+                     AND mli.modern_id IN (SELECT id::text FROM team)
+                   GROUP BY 1
                 )
-                SELECT
-                    u.id::text,
-                    coalesce(nullif(trim(u.full_name), ''), nullif(trim(u.name), ''), u.username) AS name,
-                    u.role,
-                    COALESCE(tgt.target_total, 0)::int AS target_total,
-                    COUNT(DISTINCT t.id) FILTER (
-                      WHERE t.status = 'Completed' AND t.updated_at >= $1
-                        AND ${sqlDepartmentFamilyIn("p.department_type", "dnd")}
-                    )::int AS "completedTasks",
-                    COUNT(DISTINCT t.id) FILTER (
-                      WHERE t.status = 'InProgress'
-                        AND ${sqlDepartmentFamilyIn("p.department_type", "dnd")}
-                    )::int AS "runningTasks",
-                    COALESCE(ld.legacy_completed, 0)::int AS legacy_completed,
-                    COALESCE(SUM(ttl.duration_minutes) FILTER (WHERE ttl.created_at >= $1), 0)::int AS "totalTimeMinutes",
-                    (
-                      SELECT t2.title
-                      FROM drm.tasks t2
-                      INNER JOIN drm.projects p2 ON p2.id::text = t2.project_id::text
-                      WHERE t2.assigned_to_user_id::text = u.id::text
-                        AND coalesce(t2.is_deleted, false) = false
-                        AND ${sqlDepartmentFamilyIn("p2.department_type", "dnd")}
-                      ORDER BY
-                        CASE WHEN t2.status = 'InProgress' THEN 0 WHEN t2.status IN ('ToDo', 'Blocked') THEN 1 ELSE 2 END,
-                        t2.updated_at DESC NULLS LAST
-                      LIMIT 1
-                    ) AS current_task
-                FROM drm.users u
-                LEFT JOIN drm.tasks t ON t.assigned_to_user_id::text = u.id::text
-                LEFT JOIN drm.projects p ON p.id::text = t.project_id::text
-                LEFT JOIN drm.task_time_logs ttl ON ttl.user_id::text = u.id::text
-                LEFT JOIN legacy_done ld ON ld.user_id = u.id::text
-                LEFT JOIN LATERAL (
-                  SELECT COALESCE(SUM(ut.total), 0)::numeric AS target_total
-                  FROM drm.target_system_user_targets ut
-                  WHERE ut.user_id::text = u.id::text
-                    AND CURRENT_DATE BETWEEN ut.start_date::date AND ut.end_date::date
-                ) tgt ON true
-                WHERE coalesce(u.is_active, true) = true
-                  AND ${DD_EXEC_ROLE_SQL}
-                GROUP BY u.id, u.full_name, u.name, u.username, u.role, tgt.target_total, ld.legacy_completed
-                ORDER BY name NULLS LAST
+                SELECT tm.id::text, tm.name,
+                       COALESCE(m.total, 0) + COALESCE(l.total, 0) AS total,
+                       COALESCE(m.done, 0) + COALESCE(l.done, 0) AS done,
+                       COALESCE(m.assigned_min, 0) + COALESCE(l.assigned_min, 0) AS assigned_min,
+                       COALESCE(sp.spent_min, 0) AS spent_min,
+                       (SELECT t2.title FROM drm.tasks t2
+                         WHERE t2.assigned_to_user_id = tm.id AND coalesce(t2.is_deleted, false) = false
+                           AND t2.status IN ('InProgress', 'ToDo', 'Blocked')
+                         ORDER BY CASE WHEN t2.status = 'InProgress' THEN 0 ELSE 1 END, t2.updated_at DESC NULLS LAST
+                         LIMIT 1) AS current_task,
+                       EXISTS (SELECT 1 FROM drm.tasks t3 WHERE t3.assigned_to_user_id = tm.id AND t3.status = 'InProgress'
+                                 AND coalesce(t3.is_deleted, false) = false) AS running
+                  FROM team tm
+                  LEFT JOIN modern m ON m.user_id = tm.id
+                  LEFT JOIN legacy l ON l.user_id = tm.id::text
+                  LEFT JOIN spent sp ON sp.user_id = tm.id
+                 ORDER BY (COALESCE(m.total, 0) + COALESCE(l.total, 0)) DESC, tm.name
               `,
-              [today],
+              [teamIds],
             );
 
             res.json(
-              userPerformanceResult.rows.map((u) => {
-                const done = Number(u.completedTasks || 0) + Number(u.legacy_completed || 0);
-                const target = Number(u.target_total || 0);
-                const taskLabel =
-                  u.current_task ||
-                  (Number(u.runningTasks) > 0 ? "In Progress" : done > 0 ? "Completed today" : "—");
+              rows.map((u: any) => {
+                const total = Number(u.total) || 0;
+                const done = Number(u.done) || 0;
+                const percentage = total > 0 ? Math.round((done / total) * 100) : 0;
                 return {
+                  id: u.id,
                   name: u.name || "Unknown",
-                  method: taskLabel,
-                  methodColor:
-                    Number(u.runningTasks) > 0
-                      ? "bg-amber-500"
-                      : done > 0
-                        ? "bg-[#42a376]"
-                        : "bg-slate-400",
-                  target: target > 0 ? `${target} (${done})` : `0 (${done})`,
+                  method: u.current_task || (total > 0 && done === total ? "All tasks done today" : total > 0 ? "Working" : "No task today"),
+                  methodColor: u.running ? "bg-amber-500" : done > 0 ? "bg-[#42a376]" : "bg-slate-400",
+                  target: `${total} (${done})`,
                   targetVal: String(done),
-                  time: String(Math.round((u.totalTimeMinutes || 0) / 60)),
+                  totalTasks: total,
+                  doneTasks: done,
+                  percentage,
+                  // hours assigned today (allocated task time), one decimal
+                  time: String(Math.round(((Number(u.assigned_min) || 0) / 60) * 10) / 10),
+                  spentMinutes: Number(u.spent_min) || 0,
                   avatar: `https://ui-avatars.com/api/?name=${encodeURIComponent(u.name || "U")}&background=random`,
                 };
               }),
@@ -515,7 +543,10 @@ export function registerDdManagerRoutes(app: Express) {
             if (!userId) return res.status(401).json({ error: "User context not found" });
 
             const { statusType } = req.params;
+            // "waiting" = projects nobody has been given a task for yet; once a task is assigned the
+            // project (and its open ToDo / InProgress tasks) moves to the "assigned" tab.
             let statusSql = "(t.status = 'ToDo' OR t.status = 'InProgress')";
+            if (statusType === "waiting") statusSql = "false";
             if (statusType === "delay") statusSql = "t.status = 'Blocked'";
             if (statusType === "approved") statusSql = "t.status = 'Completed'";
 
@@ -523,13 +554,19 @@ export function registerDdManagerRoutes(app: Express) {
                 SELECT 
                     t.id,
                     t.title,
+                    p.id::text as "projectId",
                     p.name as "projectName",
                     (SELECT mli.legacy_id FROM migration_meta.migration_legacy_ids mli WHERE mli.modern_table = 'projects' AND mli.modern_id = p.id::text LIMIT 1) as "projectNumber",
                     t.status,
                     t.updated_at as "updatedAt",
+                    COALESCE(inv.invoice_number, rinv.invoice_number) as "invoiceNumber",
+                    (SELECT COALESCE(SUM((item->>'quantity')::numeric), 0)
+                       FROM jsonb_array_elements(COALESCE(rinv.items::jsonb, '[]'::jsonb)) AS item) as "qty",
                     'TASK' as "itemType"
                 FROM drm.tasks t
                 LEFT JOIN drm.projects p ON p.id::text = t.project_id::text
+                LEFT JOIN drm.product_posting_invoices inv ON inv.id = p.invoice_id
+                LEFT JOIN drm.invoices rinv ON rinv.id::text = p.legacy_source_id
                 WHERE ${statusSql}
                   AND (t.owner_user_id::text = $1::text OR t.assigned_to_user_id::text = $2::text)
                   AND ${DND_DEPARTMENT_SQL}
@@ -538,9 +575,12 @@ export function registerDdManagerRoutes(app: Express) {
 
             let combinedList = listResult.rows.map(t => ({
                 id: t.id,
+                projectId: t.projectId,
                 projectNumber: t.projectNumber,
                 company: t.projectName || "Unknown Project",
                 project: t.title,
+                invoiceNumber: t.invoiceNumber || null,
+                qty: t.qty != null && Number(t.qty) > 0 ? Number(t.qty) : null,
                 status: t.status,
                 time: t.updatedAt ? new Date(t.updatedAt).toLocaleDateString() : "-",
                 itemType: 'TASK'
@@ -548,7 +588,7 @@ export function registerDdManagerRoutes(app: Express) {
 
             // D&D workflow queue (minisite / listing / design-dev): only projects
             // whose department_type is in the D&D family — not Alibaba Product Posting.
-            if (statusType === "waiting" || statusType === "approved" || statusType === "delay") {
+            if (statusType === "waiting" || statusType === "assigned" || statusType === "approved" || statusType === "delay") {
                 // waiting: DATA_VERIFY (not yet started) OR RUNNING_PROJECT (executive
                 // has submitted and it's awaiting manager review) OR PENDING_PROJECT
                 // with a fresh re-uploaded doc.
@@ -557,7 +597,10 @@ export function registerDdManagerRoutes(app: Express) {
                 // 'PROJECT_OVERVIEW' — so the "approved" tab needs both to
                 // actually show anything (product-posting-dashboard.tsx
                 // already treats these two phases as equivalent elsewhere).
-                const phaseFilter = statusType === "waiting"
+                const isQueue = statusType === "waiting" || statusType === "assigned";
+                const hasTaskSql = `EXISTS (SELECT 1 FROM drm.tasks tx WHERE tx.project_id = p.id AND coalesce(tx.is_deleted, false) = false)`;
+                const taskSplitSql = statusType === "waiting" ? `AND NOT ${hasTaskSql}` : statusType === "assigned" ? `AND ${hasTaskSql}` : "";
+                const phaseFilter = isQueue
                     ? ["DATA_VERIFY", "RUNNING_PROJECT"]
                     : statusType === "delay"
                     ? ["RETURNED_FOR_CHANGE"]
@@ -570,6 +613,9 @@ export function registerDdManagerRoutes(app: Express) {
                         p.name as "projectName",
                         COALESCE(NULLIF(CASE WHEN p.name LIKE '%•%' THEN NULL ELSE p.name END, ''), inv.project_name, p.name) as "invoiceProject",
                         COALESCE(c.company_name, inv.company_name, p.name) as "company",
+                        COALESCE(inv.invoice_number, rinv.invoice_number) as "invoiceNumber",
+                        (SELECT COALESCE(SUM((item->>'quantity')::numeric), 0)
+                           FROM jsonb_array_elements(COALESCE(rinv.items::jsonb, '[]'::jsonb)) AS item) as "qty",
                         wf.current_phase as status,
                         COALESCE(wf.updated_at, p.updated_at, p.created_at) as "updatedAt",
                         (SELECT id FROM drm.project_documents WHERE project_id = p.id AND status IN ('PENDING', 'APPROVED') ORDER BY created_at DESC LIMIT 1) as "docId",
@@ -583,11 +629,12 @@ export function registerDdManagerRoutes(app: Express) {
                     -- PENDING_PROJECT so a real pending document always surfaces.
                     LEFT JOIN drm.product_posting_workflows wf ON wf.project_id = p.id
                     LEFT JOIN drm.product_posting_invoices inv ON inv.id = p.invoice_id
+                    LEFT JOIN drm.invoices rinv ON rinv.id::text = p.legacy_source_id
                     LEFT JOIN drm.customers c ON c.id = COALESCE(p.customer_id, inv.customer_id)
                     WHERE (
                         wf.current_phase = ANY($1::text[])
                         OR (
-                            $2::text = 'waiting'
+                            $2::text IN ('waiting', 'assigned')
                             AND (wf.current_phase = 'PENDING_PROJECT' OR wf.current_phase IS NULL)
                             AND EXISTS (
                                 SELECT 1 FROM drm.project_documents pd
@@ -605,6 +652,7 @@ export function registerDdManagerRoutes(app: Express) {
                       -- Kept as an OR fallback rather than removed, in case some
                       -- legacy row has department_type unset but matches by name.
                       AND ${DND_DEPARTMENT_SQL}
+                      ${taskSplitSql}
                     ORDER BY COALESCE(wf.updated_at, p.updated_at, p.created_at) DESC
                     LIMIT 50
                 `, [phaseFilter, statusType]);
@@ -612,21 +660,25 @@ export function registerDdManagerRoutes(app: Express) {
 
                 const ppList = ppResult.rows.map(p => ({
                     id: p.id,
+                    projectId: String(p.id),
                     projectNumber: p.projectNumber,
                     company: p.company,
                     project: p.invoiceProject || p.projectName,
-                    status: statusType === "approved" ? "Verified" : statusType === "delay" ? "Changing" : "Verification",
+                    invoiceNumber: p.invoiceNumber || null,
+                    qty: p.qty != null && Number(p.qty) > 0 ? Number(p.qty) : null,
+                    status: statusType === "approved" ? "Verified" : statusType === "delay" ? "Changing" : statusType === "assigned" ? "Assigned" : "Verification",
                     time: p.updatedAt ? new Date(p.updatedAt).toLocaleDateString() : "-",
                     itemType: 'PRODUCT_POSTING',
-                    isVerifiable: statusType === "waiting" && (!!p.docId || ['Alibaba Minisite', 'Listing Page'].includes(p.invoiceProject)),
+                    isVerifiable: isQueue && (!!p.docId || ['Alibaba Minisite', 'Listing Page'].includes(p.invoiceProject)),
                     docId: p.docId,
                     docCreatedAt: p.docCreatedAt
                 }));
 
-                combinedList = statusType === "waiting" ? [...ppList, ...combinedList] : [...combinedList, ...ppList];
+                combinedList = isQueue ? [...ppList, ...combinedList] : [...combinedList, ...ppList];
             }
 
 
+            await fillLegacyInvoices(combinedList);
             res.json(combinedList);
         } catch (error) {
             console.error("Error fetching tasks by status:", error);

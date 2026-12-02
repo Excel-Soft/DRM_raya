@@ -79,14 +79,17 @@ export class LoanRepository {
    * (drm.user_team_members where manager_id = managerId).
    * The manager's own loans are excluded — they must apply as executive role.
    */
-  async findByManagerTeam(managerId: string): Promise<LoanRequestWithUser[]> {
+  /** Loans of the manager's team: people who report to them (under_works) plus `teamUserIds`
+   *  (a department manager's role-based team — D&D, PP, SEO/SMM, IT, Software). */
+  async findByManagerTeam(managerId: string, teamUserIds: string[] = []): Promise<LoanRequestWithUser[]> {
     const res = await pool.query(
       `select lr.*, u.full_name
          from drm.loan_requests lr
          join drm.users u on u.id::text = lr.user_id::text
-        where u.under_works = $1
+        where (u.under_works = $1 or lr.user_id::text = any($2::text[]))
+          and lr.user_id::text <> $1::text
         order by lr.created_at desc`,
-      [managerId],
+      [managerId, teamUserIds],
     );
     return res.rows.map((r: any) => ({
       id: r.id,

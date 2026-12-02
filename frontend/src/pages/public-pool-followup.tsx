@@ -10,6 +10,7 @@ import { Loader2, Eye, MessageSquarePlus } from "lucide-react";
 import { Breadcrumb } from "@/components/breadcrumb";
 import { useToast } from "@/hooks/use-toast";
 import { FollowupModal } from "@/pages/service-private-pool";
+import { GlobalCompanyResults, GlobalCompanySearchInput } from "@/components/global-company-search";
 
 export default function PublicPoolFollowup() {
   const [, setLocation] = useLocation();
@@ -18,6 +19,10 @@ export default function PublicPoolFollowup() {
   const [selectedSubService, setSelectedSubService] = useState<string | null>(null);
   const [page, setPage] = useState(1);
   const [followTarget, setFollowTarget] = useState<{ id: string; name: string } | null>(null);
+  // Old global_followup.php "Search Any Customer in DRM": while searching, the
+  // service lists are replaced by the search results.
+  const [globalQuery, setGlobalQuery] = useState("");
+  const isSearching = globalQuery.trim().length >= 2;
 
   // 1. Fetch Main Services
   const { data: mainServices, isLoading: isLoadingMain } = useQuery({
@@ -94,9 +99,21 @@ export default function PublicPoolFollowup() {
           <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-zinc-100">Public Pool (Follow up)</h1>
           <p className="text-muted-foreground">View and follow-up with companies inactive for 60+ days.</p>
         </div>
+        <GlobalCompanySearchInput value={globalQuery} onChange={setGlobalQuery} className="w-full sm:w-[340px]" />
       </div>
 
-      <div className="space-y-6">
+      {isSearching && (
+        <GlobalCompanyResults
+          query={globalQuery}
+          renderAction={(c) => (
+            <Button size="sm" onClick={() => setFollowTarget({ id: c.id, name: c.cname || "Unknown" })}>
+              <MessageSquarePlus className="w-4 h-4 mr-1" /> Add Follow-up
+            </Button>
+          )}
+        />
+      )}
+
+      <div className={isSearching ? "hidden" : "space-y-6"}>
         {/* Main Services Card */}
         <Card>
           <CardHeader>
@@ -267,7 +284,8 @@ export default function PublicPoolFollowup() {
           }}
           customerId={followTarget.id}
           companyName={followTarget.name}
-          onBeforeSubmit={() => claimMutation.mutateAsync(followTarget.id).then(() => {})}
+          // 2026-11-30: following up an open service no longer re-assigns the company —
+          // it stays with its sales person (claimMutation kept unused for reference).
         />
       )}
     </div>

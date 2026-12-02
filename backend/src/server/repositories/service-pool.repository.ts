@@ -158,7 +158,147 @@ export class ServicePoolRepository {
     };
   }
 
-  async getSummary(userIds?: string[] | null, includeGmNotInPool?: boolean) {
+  // ─── Old-DRM tabs (func.php) on the migrated legacy tables ─────────────
+  // Dropout In 1-Year / More Than 1-Year: allUserCustomerServicePoolDropOutInOneYera
+  // / ...MoreThanInOneYera — webxl_gmaccount.endData (GM expiry) joined to
+  // webxl_servicepool, one row per legacy company (com_id), oldest expiry first.
+  // Duplicate Data: allServicePoolDublicates — servicepool companies with more
+  // than one row, parent rows only. Old DRM showed these company-wide; the
+  // caller passes scopeIds only to narrow them for non-managers.
+  private legacyDateSql(field: string) {
+    return `CASE WHEN (x.payload->>'${field}') ~ '^\\d{4}-\\d{2}-\\d{2}' AND (x.payload->>'${field}') NOT LIKE '0000%'
+                 THEN substr(x.payload->>'${field}', 1, 10)::date END`;
+  }
+
+  private legacyDropoutCte(category: "dropout_in_1_year" | "dropout_more_than_1_year") {
+    const today = `(now() AT TIME ZONE 'Asia/Karachi')::date`;
+    const range = category === "dropout_in_1_year"
+      ? `gm.end_date BETWEEN (${today} - interval '1 year')::date AND ${today}`
+      : `gm.end_date <= (${today} - interval '1 year')::date`;
+    return `
+      WITH gm AS (
+        SELECT x.payload->>'com_id' AS com_id, x.customer_id, x.sales_person_id,
+               ${this.legacyDateSql("startData")} AS start_date,
+               ${this.legacyDateSql("endData")} AS end_date
+          FROM drm.legacy_gm_accounts x
+      ),
+      rows AS (
+        SELECT DISTINCT ON (sp.payload->>'com_id')
+               sp.id, sp.payload->>'com_id' AS com_id,
+               coalesce(sp.customer_id, gm.customer_id) AS customer_id,
+               gm.sales_person_id, sp.user_id AS service_person_id, sp.ta_user_id,
+               gm.start_date, gm.end_date,
+               coalesce(CASE WHEN (sp.payload->>'create_date') ~ '^\\d{4}-\\d{2}-\\d{2}' AND (sp.payload->>'create_date') NOT LIKE '0000%'
+                        THEN substr(sp.payload->>'create_date', 1, 19)::timestamp END, sp.created_at) AS created_at,
+               nullif(regexp_replace(coalesce(sp.payload->>'id',''),'[^0-9]','','g'),'')::bigint AS legacy_sp_id
+          FROM gm
+          JOIN drm.legacy_servicepool sp ON sp.payload->>'com_id' = gm.com_id
+         WHERE ${range}
+         ORDER BY sp.payload->>'com_id', gm.end_date DESC, sp.created_at DESC
+      )`;
+  }
+
+  private legacyDuplicateCte() {
+    return `
+      WITH dup AS (
+        SELECT payload->>'com_id' AS com_id FROM drm.legacy_servicepool
+         GROUP BY 1 HAVING count(*) > 1
+      ),
+      rows AS (
+        SELECT sp.id, sp.payload->>'com_id' AS com_id, sp.customer_id,
+               NULL::uuid AS sales_person_id, sp.user_id AS service_person_id, sp.ta_user_id,
+               NULL::date AS start_date, NULL::date AS end_date,
+               coalesce(CASE WHEN (sp.payload->>'create_date') ~ '^\\d{4}-\\d{2}-\\d{2}' AND (sp.payload->>'create_date') NOT LIKE '0000%'
+                        THEN substr(sp.payload->>'create_date', 1, 19)::timestamp END, sp.created_at) AS created_at,
+               nullif(regexp_replace(coalesce(sp.payload->>'id',''),'[^0-9]','','g'),'')::bigint AS legacy_sp_id
+          FROM drm.legacy_servicepool sp
+          JOIN dup ON dup.com_id = sp.payload->>'com_id'
+         WHERE coalesce(sp.legacy_parent_id, '') IN ('', '0')
+      )`;
+  }
+
+  private legacyScopeSql(scopeIds: string[] | null, paramIndex: number) {
+    return scopeIds && scopeIds.length
+      ? ` AND (r.service_person_id::text = ANY($${paramIndex}::text[]) OR r.sales_person_id::text = ANY($${paramIndex}::text[]))`
+      : "";
+  }
+
+  async listLegacyTab(opts: {
+    tab: "dropout_in_1_year" | "dropout_more_than_1_year" | "duplicates";
+    search?: string;
+    page: number;
+    pageSize: number;
+    scopeIds: string[] | null;
+  }) {
+    const cte = opts.tab === "duplicates" ? this.legacyDuplicateCte() : this.legacyDropoutCte(opts.tab);
+    const params: any[] = [];
+    let where = "TRUE";
+    if (opts.search) {
+      params.push(`%${opts.search}%`);
+      where += ` AND (c.company_name ILIKE $${params.length} OR c.account_name ILIKE $${params.length} OR c.drm_id ILIKE $${params.length})`;
+    }
+    if (opts.scopeIds && opts.scopeIds.length) {
+      params.push(opts.scopeIds);
+      where += this.legacyScopeSql(opts.scopeIds, params.length);
+    }
+    const order = opts.tab === "duplicates"
+      ? `r.com_id, r.created_at`
+      : `r.end_date ASC, r.legacy_sp_id DESC NULLS LAST`;
+    const fromSql = `FROM rows r
+      LEFT JOIN drm.customers c ON c.id = r.customer_id
+      LEFT JOIN drm.users u_sales ON u_sales.id = r.sales_person_id
+      LEFT JOIN drm.users u_service ON u_service.id = r.service_person_id
+      LEFT JOIN drm.users u_ta ON u_ta.id = r.ta_user_id
+      WHERE ${where}`;
+
+    const countRes = await pool.query(`${cte} SELECT count(*)::int AS total ${fromSql}`, params);
+    const dataParams = [...params, opts.pageSize, (opts.page - 1) * opts.pageSize];
+    const rowsRes = await pool.query(
+      `${cte}
+       SELECT r.id,
+              r.customer_id AS "customerId",
+              c.drm_id AS "drmId",
+              coalesce(c.company_name, 'Company #' || r.com_id) AS "companyName",
+              NULL AS "serviceCode", NULL AS "subserviceCode",
+              coalesce(u_sales.full_name, u_sales.name) AS "salesPersonName",
+              coalesce(u_service.full_name, u_service.name) AS "servicePersonName",
+              r.service_person_id AS "servicePersonId",
+              coalesce(u_ta.full_name, u_ta.name) AS "taPersonName",
+              c.account_name AS "accountHolder",
+              c.phone AS "contactNo",
+              NULL AS "bvDate",
+              'legacy' AS status,
+              NULL AS "dropoutCategory",
+              to_char(r.start_date, 'DD-MM-YYYY') AS "startDate",
+              to_char(r.end_date, 'DD-MM-YYYY') AS "expireDate",
+              to_char(r.created_at, 'DD-MM-YYYY') AS "createDate",
+              r.created_at AS "startedAt",
+              r.created_at AS "updatedAt",
+              true AS "isLegacy"
+         ${fromSql}
+        ORDER BY ${order}
+        LIMIT $${dataParams.length - 1} OFFSET $${dataParams.length}`,
+      dataParams,
+    );
+    return { items: rowsRes.rows, total: Number(countRes.rows[0]?.total ?? 0) };
+  }
+
+  async getLegacyTabCounts(scopeIds: string[] | null) {
+    const params: any[] = scopeIds && scopeIds.length ? [scopeIds] : [];
+    const scope = this.legacyScopeSql(scopeIds, 1);
+    const count = async (cte: string) => {
+      const r = await pool.query(`${cte} SELECT count(*)::int AS n FROM rows r WHERE TRUE ${scope}`, params);
+      return Number(r.rows[0]?.n ?? 0);
+    };
+    const [dropoutIn1Year, dropoutMoreThan1Year, duplicateData] = await Promise.all([
+      count(this.legacyDropoutCte("dropout_in_1_year")),
+      count(this.legacyDropoutCte("dropout_more_than_1_year")),
+      count(this.legacyDuplicateCte()),
+    ]);
+    return { dropoutIn1Year, dropoutMoreThan1Year, duplicateData };
+  }
+
+  async getSummary(userIds?: string[] | null, includeGmNotInPool?: boolean, legacyScopeIds: string[] | null = null) {
     let whereClause = "";
     const params: any[] = [];
     if (userIds && userIds.length > 0) {
@@ -186,12 +326,14 @@ export class ServicePoolRepository {
     `;
     const res = await pool.query(query, params);
     const row = res.rows[0] || {};
+    // Dropout / duplicate tabs use the old-DRM formulas on the legacy tables.
+    const legacy = await this.getLegacyTabCounts(legacyScopeIds);
     const summary = {
       allInService: Number(row.allInService || 0),
-      dropoutIn1Year: Number(row.dropoutIn1Year || 0),
-      dropoutMoreThan1Year: Number(row.dropoutMoreThan1Year || 0),
+      dropoutIn1Year: legacy.dropoutIn1Year,
+      dropoutMoreThan1Year: legacy.dropoutMoreThan1Year,
       currentQ: Number(row.currentQ || 0),
-      duplicateData: Number(row.duplicateData || 0),
+      duplicateData: legacy.duplicateData,
     };
     if (!includeGmNotInPool) return summary;
     return { ...summary, gmNotInPoolCount: await this.getGmNotInPoolCount() };
@@ -210,6 +352,10 @@ export class ServicePoolRepository {
     LEFT JOIN drm.users u ON u.id = g.sales_person_id
     WHERE coalesce(g.is_deleted, false) = false
       AND lower(g.status::text) IN ('approved', 'completed')
+      -- Old DRM flow: a GM reaches the service pool only after BOTH Accounts and
+      -- HOD approved it; then the Service Manager assigns a service executive.
+      AND lower(coalesce(g.hod_status, '')) = 'approved'
+      AND lower(coalesce(g.account_manager_status, '')) = 'approved'
       AND NOT EXISTS (
         SELECT 1 FROM drm.service_pool_entries spe WHERE spe.customer_id = c.id
       )

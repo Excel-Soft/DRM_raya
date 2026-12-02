@@ -6437,6 +6437,128 @@ export function registerAccountRoutes(app: Express) {
         buyingDateWhere = ` AND date >= $1 AND date <= $2`;
       }
 
+      // AB Report (?section=ab-report) only needs the Dollar System section:
+      // client payments, dollar buys, AliBaba paid and the Full Report totals.
+      // Computed first, so that page returns without the wallet / tab / liability work.
+      const dollarBuys = await pool.query(`
+        SELECT id, date, paypal_email as "paypalEmail",
+               dollar_amount as "dollar", dollar_rate as "rate", pkr_amount as "received"
+        FROM drm.dollar_buying
+        WHERE ${DB_NOT_LEGACY("dollar_buying.id")} ${buyingDateWhere}
+        ORDER BY date DESC LIMIT 50
+      `, params);
+
+      let fullReportSummary: ReturnType<typeof buildLegacyFullReportSummary> | null = null;
+      let abDollarLegacy: Awaited<ReturnType<typeof fetchLegacyAbDollarSystem>> | null = null;
+      if (startDate && endDate) {
+        const fullReportRes = await pool.query(`
+          WITH client_gm AS (
+            SELECT
+              COALESCE(SUM(g.amount_pkr), 0) AS pkr,
+              COALESCE(SUM(COALESCE(g.customer_dollar, g.amount_usd)), 0) AS usd
+            FROM drm.gm_entries g
+            WHERE coalesce(g.is_deleted, false) = false
+              AND g.status = 'Approved'
+              AND (coalesce(g.is_partial_payment,0) <> 0) = false
+              AND g.payment_status IS DISTINCT FROM 'Customer Paid'
+              AND g.created_at >= $1 AND g.created_at <= $2
+              AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids lm WHERE lm.modern_table = 'gm_entries' AND lm.modern_id = g.id::text)
+          ),
+          client_partial AS (
+            SELECT
+              COALESCE(SUM(r.amount_pkr), 0) AS pkr,
+              COALESCE(SUM(r.amount_usd), 0) AS usd
+            FROM drm.gm_partial_receipts r
+            WHERE r.receipt_date >= $1 AND r.receipt_date <= $2
+              AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids lm WHERE lm.modern_table = 'gm_partial_receipts' AND lm.modern_id = r.id::text)
+          ),
+          buy_main AS (
+            SELECT
+              COALESCE(SUM(pkr_amount), 0) AS pkr,
+              COALESCE(SUM(dollar_amount), 0) AS usd
+            FROM drm.dollar_buying
+            WHERE ${DB_NOT_LEGACY("dollar_buying.id")} AND coalesce(martini, 'Show') = 'Show'
+              AND (cheque_id IS NULL OR btrim(cheque_id) = '')
+              AND date >= $1 AND date <= $2
+          ),
+          buy_cheque AS (
+            SELECT
+              COALESCE(SUM(pkr_amount), 0) AS pkr,
+              COALESCE(SUM(dollar_amount), 0) AS usd
+            FROM drm.dollar_buying
+            WHERE ${DB_NOT_LEGACY("dollar_buying.id")} AND coalesce(martini, 'Show') = 'Show'
+              AND cheque_id IS NOT NULL AND btrim(cheque_id) <> ''
+              AND lower(cheque_id) LIKE '%cheque%'
+              AND date >= $1 AND date <= $2
+          ),
+          buy_recovery AS (
+            SELECT
+              COALESCE(SUM(pkr_amount), 0) AS pkr,
+              COALESCE(SUM(dollar_amount), 0) AS usd
+            FROM drm.dollar_buying
+            WHERE ${DB_NOT_LEGACY("dollar_buying.id")} AND coalesce(martini, 'Show') = 'Show'
+              AND cheque_id IS NOT NULL AND btrim(cheque_id) <> ''
+              AND lower(cheque_id) LIKE '%recovery%'
+              AND date >= $1 AND date <= $2
+          ),
+          ab_paid AS (
+            SELECT
+              COALESCE(SUM(ap.amount_usd), 0) AS usd,
+              COALESCE(SUM(
+                CASE
+                  WHEN COALESCE(ap.amount_pkr, 0) > 0 THEN ap.amount_pkr
+                  ELSE ap.amount_usd * COALESCE(ap.rate, 0)
+                END
+              ), 0) AS pkr
+            FROM drm.ab_payments ap
+            WHERE coalesce(ap.is_deleted, false) = false
+              AND ap.status = 'paid'
+              AND (
+                (ap.paid_date IS NOT NULL AND ap.paid_date >= $1::date AND ap.paid_date <= $2::date)
+                OR (ap.paid_date IS NULL AND ap.created_at >= $1 AND ap.created_at <= $2)
+              )
+          )
+          SELECT
+            (SELECT pkr FROM client_gm) + (SELECT pkr FROM client_partial) AS client_pkr,
+            (SELECT usd FROM client_gm) + (SELECT usd FROM client_partial) AS client_usd,
+            (SELECT pkr FROM buy_main) AS buy_pkr,
+            (SELECT usd FROM buy_main) AS buy_usd,
+            (SELECT pkr FROM buy_cheque) AS buy_cheque_pkr,
+            (SELECT usd FROM buy_cheque) AS buy_cheque_usd,
+            (SELECT pkr FROM buy_recovery) AS buy_recovery_pkr,
+            (SELECT usd FROM buy_recovery) AS buy_recovery_usd,
+            (SELECT pkr FROM ab_paid) AS ab_pkr,
+            (SELECT usd FROM ab_paid) AS ab_usd
+        `, params);
+        const fr = fullReportRes.rows[0] || {};
+        // Old-DRM part of the AB Report "Dollar System" section (same formulas, archive data).
+        const ymdS = String(startDate).slice(0, 10), ymdE = String(endDate).slice(0, 10);
+        abDollarLegacy = /^\d{4}-\d{2}-\d{2}$/.test(ymdS) && /^\d{4}-\d{2}-\d{2}$/.test(ymdE)
+          ? await fetchLegacyAbDollarSystem(pool, ymdS, ymdE) : null;
+        const lt = abDollarLegacy?.totals;
+        fullReportSummary = buildLegacyFullReportSummary({
+          clientPkr: Number(fr.client_pkr || 0) + (lt?.clientPkr ?? 0),
+          clientUsd: Number(fr.client_usd || 0) + (lt?.clientUsd ?? 0),
+          buyPkr: Number(fr.buy_pkr || 0) + (lt?.buyPkr ?? 0),
+          buyUsd: Number(fr.buy_usd || 0) + (lt?.buyUsd ?? 0),
+          buyChequePkr: Number(fr.buy_cheque_pkr || 0) + (lt?.buyChequePkr ?? 0),
+          buyChequeUsd: Number(fr.buy_cheque_usd || 0) + (lt?.buyChequeUsd ?? 0),
+          buyRecoveryPkr: Number(fr.buy_recovery_pkr || 0) + (lt?.buyRecoveryPkr ?? 0),
+          buyRecoveryUsd: Number(fr.buy_recovery_usd || 0) + (lt?.buyRecoveryUsd ?? 0),
+          abPkr: Number(fr.ab_pkr || 0) + (lt?.abPkr ?? 0),
+          abUsd: Number(fr.ab_usd || 0) + (lt?.abUsd ?? 0),
+        });
+      }
+
+      if (req.query.section === "ab-report") {
+        return res.json({
+          clientPayments: [...(abDollarLegacy?.clientRows ?? [])],
+          dollarBuys: [...(abDollarLegacy?.buyRows ?? []), ...dollarBuys.rows],
+          abPaidLegacy: abDollarLegacy?.abRows ?? [],
+          fullReportSummary,
+        });
+      }
+
       // 1. Wallet Balances & Stats — real computed values
       const statsRes = await pool.query(`
         WITH gm_approved AS (
@@ -6517,6 +6639,26 @@ export function registerAccountRoutes(app: Express) {
       if (useLegacyFull) {
         const period = resolveWalletPeriod(quarterFilter);
         const legacyWallet = await computeLegacyWalletStats(pool, period);
+        // New-app dollar buys (Receive) were never in the legacy archive, so the
+        // C$/L$ wallet ignored them. Add their unspent balance the same way the old
+        // formula counts webxl_dollar_buyer_dollars: shown buys dated in the period.
+        const { rows: [nb] } = await pool.query(
+          `SELECT
+             coalesce(sum(coalesce(remaining_usd, dollar_amount)) FILTER (WHERE date::date BETWEEN $1::date AND $2::date), 0)::float AS c_usd,
+             coalesce(sum(coalesce(remaining_usd, dollar_amount) * coalesce(dollar_rate, 0)) FILTER (WHERE date::date BETWEEN $1::date AND $2::date), 0)::float AS c_pkr,
+             coalesce(sum(coalesce(remaining_usd, dollar_amount)) FILTER (WHERE date::date BETWEEN $3::date AND $4::date), 0)::float AS l_usd,
+             coalesce(sum(coalesce(remaining_usd, dollar_amount) * coalesce(dollar_rate, 0)) FILTER (WHERE date::date BETWEEN $3::date AND $4::date), 0)::float AS l_pkr
+           FROM drm.dollar_buying
+          WHERE ${DB_NOT_LEGACY("dollar_buying.id")}
+            AND coalesce(balance_status, martini, 'Show') = 'Show'
+            AND coalesce(remaining_usd, dollar_amount) <> 0`,
+          [period.start, period.end, period.loanStart, period.loanEnd],
+        );
+        legacyWallet.availableCash += Number(nb?.c_usd || 0);
+        legacyWallet.availableCashPkr += Number(nb?.c_pkr || 0);
+        legacyWallet.availableLoan += Number(nb?.l_usd || 0);
+        legacyWallet.availableLoanPkr += Number(nb?.l_pkr || 0);
+        legacyWallet.dollarBalance = legacyWallet.availableCash;
         walletStats = { ...statsRes.rows[0], ...legacyWallet };
       }
       const fullTabCount = useLegacyFull
@@ -6884,116 +7026,6 @@ export function registerAccountRoutes(app: Express) {
                 AND left(a.pay_date, 7) = m.ym) AS "monthAdvancePkr"
       `);
       const { monthBuying, monthBuyingPkr, monthPaidUsd, monthPaidPkr, monthAdvancePkr } = monthlyStatsRes.rows[0];
-
-      const dollarBuys = await pool.query(`
-        SELECT id, date, paypal_email as "paypalEmail",
-               dollar_amount as "dollar", dollar_rate as "rate", pkr_amount as "received"
-        FROM drm.dollar_buying
-        WHERE ${DB_NOT_LEGACY("dollar_buying.id")} ${buyingDateWhere}
-        ORDER BY date DESC LIMIT 50
-      `, params);
-
-      let fullReportSummary: ReturnType<typeof buildLegacyFullReportSummary> | null = null;
-      let abDollarLegacy: Awaited<ReturnType<typeof fetchLegacyAbDollarSystem>> | null = null;
-      if (startDate && endDate) {
-        const fullReportRes = await pool.query(`
-          WITH client_gm AS (
-            SELECT
-              COALESCE(SUM(g.amount_pkr), 0) AS pkr,
-              COALESCE(SUM(COALESCE(g.customer_dollar, g.amount_usd)), 0) AS usd
-            FROM drm.gm_entries g
-            WHERE coalesce(g.is_deleted, false) = false
-              AND g.status = 'Approved'
-              AND (coalesce(g.is_partial_payment,0) <> 0) = false
-              AND g.payment_status IS DISTINCT FROM 'Customer Paid'
-              AND g.created_at >= $1 AND g.created_at <= $2
-              AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids lm WHERE lm.modern_table = 'gm_entries' AND lm.modern_id = g.id::text)
-          ),
-          client_partial AS (
-            SELECT
-              COALESCE(SUM(r.amount_pkr), 0) AS pkr,
-              COALESCE(SUM(r.amount_usd), 0) AS usd
-            FROM drm.gm_partial_receipts r
-            WHERE r.receipt_date >= $1 AND r.receipt_date <= $2
-              AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids lm WHERE lm.modern_table = 'gm_partial_receipts' AND lm.modern_id = r.id::text)
-          ),
-          buy_main AS (
-            SELECT
-              COALESCE(SUM(pkr_amount), 0) AS pkr,
-              COALESCE(SUM(dollar_amount), 0) AS usd
-            FROM drm.dollar_buying
-            WHERE ${DB_NOT_LEGACY("dollar_buying.id")} AND coalesce(martini, 'Show') = 'Show'
-              AND (cheque_id IS NULL OR btrim(cheque_id) = '')
-              AND date >= $1 AND date <= $2
-          ),
-          buy_cheque AS (
-            SELECT
-              COALESCE(SUM(pkr_amount), 0) AS pkr,
-              COALESCE(SUM(dollar_amount), 0) AS usd
-            FROM drm.dollar_buying
-            WHERE ${DB_NOT_LEGACY("dollar_buying.id")} AND coalesce(martini, 'Show') = 'Show'
-              AND cheque_id IS NOT NULL AND btrim(cheque_id) <> ''
-              AND lower(cheque_id) LIKE '%cheque%'
-              AND date >= $1 AND date <= $2
-          ),
-          buy_recovery AS (
-            SELECT
-              COALESCE(SUM(pkr_amount), 0) AS pkr,
-              COALESCE(SUM(dollar_amount), 0) AS usd
-            FROM drm.dollar_buying
-            WHERE ${DB_NOT_LEGACY("dollar_buying.id")} AND coalesce(martini, 'Show') = 'Show'
-              AND cheque_id IS NOT NULL AND btrim(cheque_id) <> ''
-              AND lower(cheque_id) LIKE '%recovery%'
-              AND date >= $1 AND date <= $2
-          ),
-          ab_paid AS (
-            SELECT
-              COALESCE(SUM(ap.amount_usd), 0) AS usd,
-              COALESCE(SUM(
-                CASE
-                  WHEN COALESCE(ap.amount_pkr, 0) > 0 THEN ap.amount_pkr
-                  ELSE ap.amount_usd * COALESCE(ap.rate, 0)
-                END
-              ), 0) AS pkr
-            FROM drm.ab_payments ap
-            WHERE coalesce(ap.is_deleted, false) = false
-              AND ap.status = 'paid'
-              AND (
-                (ap.paid_date IS NOT NULL AND ap.paid_date >= $1::date AND ap.paid_date <= $2::date)
-                OR (ap.paid_date IS NULL AND ap.created_at >= $1 AND ap.created_at <= $2)
-              )
-          )
-          SELECT
-            (SELECT pkr FROM client_gm) + (SELECT pkr FROM client_partial) AS client_pkr,
-            (SELECT usd FROM client_gm) + (SELECT usd FROM client_partial) AS client_usd,
-            (SELECT pkr FROM buy_main) AS buy_pkr,
-            (SELECT usd FROM buy_main) AS buy_usd,
-            (SELECT pkr FROM buy_cheque) AS buy_cheque_pkr,
-            (SELECT usd FROM buy_cheque) AS buy_cheque_usd,
-            (SELECT pkr FROM buy_recovery) AS buy_recovery_pkr,
-            (SELECT usd FROM buy_recovery) AS buy_recovery_usd,
-            (SELECT pkr FROM ab_paid) AS ab_pkr,
-            (SELECT usd FROM ab_paid) AS ab_usd
-        `, params);
-        const fr = fullReportRes.rows[0] || {};
-        // Old-DRM part of the AB Report "Dollar System" section (same formulas, archive data).
-        const ymdS = String(startDate).slice(0, 10), ymdE = String(endDate).slice(0, 10);
-        abDollarLegacy = /^\d{4}-\d{2}-\d{2}$/.test(ymdS) && /^\d{4}-\d{2}-\d{2}$/.test(ymdE)
-          ? await fetchLegacyAbDollarSystem(pool, ymdS, ymdE) : null;
-        const lt = abDollarLegacy?.totals;
-        fullReportSummary = buildLegacyFullReportSummary({
-          clientPkr: Number(fr.client_pkr || 0) + (lt?.clientPkr ?? 0),
-          clientUsd: Number(fr.client_usd || 0) + (lt?.clientUsd ?? 0),
-          buyPkr: Number(fr.buy_pkr || 0) + (lt?.buyPkr ?? 0),
-          buyUsd: Number(fr.buy_usd || 0) + (lt?.buyUsd ?? 0),
-          buyChequePkr: Number(fr.buy_cheque_pkr || 0) + (lt?.buyChequePkr ?? 0),
-          buyChequeUsd: Number(fr.buy_cheque_usd || 0) + (lt?.buyChequeUsd ?? 0),
-          buyRecoveryPkr: Number(fr.buy_recovery_pkr || 0) + (lt?.buyRecoveryPkr ?? 0),
-          buyRecoveryUsd: Number(fr.buy_recovery_usd || 0) + (lt?.buyRecoveryUsd ?? 0),
-          abPkr: Number(fr.ab_pkr || 0) + (lt?.abPkr ?? 0),
-          abUsd: Number(fr.ab_usd || 0) + (lt?.abUsd ?? 0),
-        });
-      }
 
       const packTx = (items: any[]) => ({
         count: items.length,
@@ -7957,10 +7989,19 @@ export function registerAccountRoutes(app: Express) {
   app.post("/api/account/dollar-system/allocate-payment", requireFinancialPermission(FINANCIAL_ACTIONS.abPaymentCreate), async (req, res) => {
     try {
       const {
-        gmEntryId, gmDrmId, companyName, memberId, orderId,
+        gmEntryId: rawGmEntryId, gmDrmId, companyName, memberId, orderId,
         targetDollar, customerPaidPkr, customDollarRate, dollarRate, profitOrLoss,
         type, detail, allocations, partialReceiptId,
       } = req.body;
+      // Full-tab rows from the old DRM carry the old webxl_verify_gm id (e.g. "5444");
+      // gm_entries / ab_payments.gm_entry_id are uuids, so map it to the migrated GM.
+      let gmEntryId: string | null = rawGmEntryId ? String(rawGmEntryId) : null;
+      if (gmEntryId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(gmEntryId)) {
+        gmEntryId = (await resolveGmIds(gmEntryId)).modernId;
+        if (!gmEntryId) {
+          return res.status(400).json({ error: `GM ${rawGmEntryId} was not found in the new DRM.` });
+        }
+      }
 
       const target = Number(targetDollar);
       if (!target || target <= 0) {
@@ -8472,18 +8513,42 @@ export function registerAccountRoutes(app: Express) {
           cb(null, `proof_${Date.now()}${ext}`);
         }
       });
-      const upload = multer({ storage, limits: { fileSize: 10 * 1024 * 1024 } });
+      // JPG / PNG / WEBP images, max 10 MB (shown on the upload field).
+      const upload = multer({
+        storage,
+        limits: { fileSize: 10 * 1024 * 1024 },
+        fileFilter: (_req: any, file: any, cb: any) => {
+          const ok = /^image\/(jpe?g|png|webp)$/i.test(file.mimetype) || /\.(jpe?g|jfif|png|webp)$/i.test(file.originalname);
+          cb(ok ? null : new Error("Only JPG, PNG or WEBP images are allowed"), ok);
+        },
+      });
 
       upload.single("file")(req as any, res as any, async (err: any) => {
-        if (err) return res.status(400).json({ error: "Upload failed: " + err.message });
-        const file = (req as any).file;
-        if (!file) return res.status(400).json({ error: "No file uploaded" });
-        const entryId = req.body.entryId;
-        if (!entryId) return res.status(400).json({ error: "entryId required" });
+        try {
+          if (err) {
+            const msg = err?.code === "LIMIT_FILE_SIZE" ? "Image is larger than 10 MB" : err.message;
+            return res.status(400).json({ error: "Upload failed: " + msg });
+          }
+          const file = (req as any).file;
+          if (!file) return res.status(400).json({ error: "No file uploaded" });
+          let entryId: string | null = req.body.entryId ? String(req.body.entryId) : null;
+          if (!entryId) return res.status(400).json({ error: "entryId required" });
+          // Old-DRM rows carry the old webxl_verify_gm id — map to the migrated GM.
+          if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(entryId)) {
+            entryId = (await resolveGmIds(entryId)).modernId;
+          }
 
-        const proofUrl = `/uploads/dollar-proofs/${file.filename}`;
-        await pool.query(`UPDATE drm.gm_entries SET proof_url = $1 WHERE id = $2`, [proofUrl, entryId]);
-        res.json({ success: true, proofUrl });
+          const proofUrl = `/uploads/dollar-proofs/${file.filename}`;
+          // The column is payment_proof_url (proof_url never existed, so the old update
+          // threw an unhandled error and the request never answered — "Uploading…" forever).
+          if (entryId) {
+            await pool.query(`UPDATE drm.gm_entries SET payment_proof_url = $1, updated_at = now() WHERE id = $2`, [proofUrl, entryId]);
+          }
+          res.json({ success: true, proofUrl });
+        } catch (e: any) {
+          console.error("dollar-system attach failed:", e);
+          if (!res.headersSent) res.status(500).json({ error: "Attach failed" });
+        }
       });
     } catch (err) {
       res.status(500).json({ error: "Attach failed" });

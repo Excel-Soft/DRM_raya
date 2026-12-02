@@ -145,11 +145,13 @@ export const routeRegistry: RouteEntry[] = [
   { path: "/sales/performance-evaluation", component: "PerformanceEvaluation", title: "Performance Evaluation", module: "Customer", sidebarVisible: false, isInternal: true, allowedRoles: ALL_STAFF },
   { path: "/sales/customers/a-minus", component: "AMinusCustomersPage", title: "A- Customers", module: "Customer", sidebarVisible: false, isInternal: true, allowedRoles: ALL_STAFF },
   { path: "/sales/quotation", component: "QuotationPage", title: "Quotation", module: "Customer", sidebarVisible: false, isInternal: true, allowedRoles: ALL_STAFF },
+  { path: "/sales/global-quotation", component: "GlobalQuotationPage", title: "Global Quotation", module: "Customer", sidebarVisible: false, isInternal: true, allowedRoles: ALL_STAFF, notes: "Old global_quotation.php: search any customer, then Add Quotation." },
   { path: "/sales/create-invoice/:customerId", component: "CreateInvoice", title: "Create Invoice", module: "Customer", sidebarVisible: false, isDynamic: true, isInternal: true, allowedRoles: ALL_STAFF, notes: "Dynamic: validates customerId; loading / not-found states." },
   { path: "/social-media", component: "SocialMedia", title: "Social Media Posting", module: "Social Media", sidebarVisible: true, sidebarGroup: "Social Media Posting", permissionKey: "Social Media Posting", allowedRoles: ["admin", "hod", "super_hod", "marketing_manager"] },
 
   // ── Lead ──────────────────────────────────────────────────────────────
   { path: "/sales/lead-pools", component: "LeadPools", title: "Lead Pool", module: "Lead", sidebarVisible: true, sidebarGroup: "Lead", permissionKey: "LEAD", allowedRoles: ALL_STAFF },
+  { path: "/sales/active-clients", component: "ActiveClientsPage", title: "Active Clients", module: "Customer", sidebarVisible: true, sidebarGroup: "Customer", permissionKey: "Customer", allowedRoles: ALL_STAFF },
   { path: "/customers/gmbv-pool", component: "LeadPools", title: "GM BV Pool", module: "Lead", sidebarVisible: true, sidebarGroup: "Lead", permissionKey: "LEAD", allowedRoles: ALL_STAFF },
 
   // ── Attendance / HR ───────────────────────────────────────────────────
@@ -162,6 +164,8 @@ export const routeRegistry: RouteEntry[] = [
   // ── PMS ───────────────────────────────────────────────────────────────
   { path: "/pms/task-templates", component: "PmsTaskTemplates", title: "Task Templates", module: "PMS", sidebarVisible: true, sidebarGroup: "PMS", permissionKey: "PMS", allowedRoles: ALL_STAFF },
   { path: "/pms/tasks", component: "PmsTasks", title: "Task System", module: "PMS", sidebarVisible: true, sidebarGroup: "PMS", permissionKey: "PMS", allowedRoles: ALL_STAFF },
+  { path: "/pms/performance-report", component: "PmsPerformanceReport", title: "Performance System", module: "PMS", sidebarVisible: false, isInternal: true, allowedRoles: ALL_STAFF, notes: "Old DRM Performance System for a manager's team; opened from the D&D dashboard quick links." },
+  { path: "/pms/dep-projects", component: "PmsDepProjects", title: "Dep Projects", module: "PMS", sidebarVisible: false, isInternal: true, allowedRoles: ALL_STAFF, notes: "Old DRM Department Project report; opened from the manager dashboards' Projects Overview." },
   { path: "/pms/status", component: "PmsStatus", title: "Project Report", module: "PMS", sidebarVisible: true, sidebarGroup: "PMS", permissionKey: "PMS", allowedRoles: ALL_STAFF },
   {
     path: "/pms/overall-projects",
@@ -219,14 +223,14 @@ export const routeRegistry: RouteEntry[] = [
   { path: "/drm/online-form", component: "OnlineForm", title: "Online Form", module: "DRM/DD", sidebarVisible: true, sidebarGroup: "DRM Setting", permissionKey: "DRM Setting", allowedRoles: ADMIN_ONLY },
   { path: "/drm/fb-post", component: "FbPost", title: "FB Post", module: "DRM/DD", sidebarVisible: true, sidebarGroup: "DRM Setting", permissionKey: "DRM Setting", allowedRoles: ADMIN_ONLY },
   { path: "/drm/monthly-complete-project", component: "MonthlyCompleteProject", title: "Monthly Complete Project", module: "DRM/DD", sidebarVisible: false, isInternal: true, allowedRoles: ADMIN_ONLY },
-  { path: "/drm/overall-report", component: "OverallReportPage", title: "Overall Report", module: "DRM/DD", sidebarVisible: false, isInternal: true, allowedRoles: ADMIN_ONLY },
+  { path: "/drm/overall-report", component: "OverallReportPage", title: "Overall Report", module: "DRM/DD", sidebarVisible: false, isInternal: true, allowedRoles: [...ADMIN_ONLY, "hod", "account_manager", "product_posting_manager", "posting_assistant_manager", "dd_manager", "dd_assistant_manager", "seo_smm_manager", "it_manager", "software_manager"], notes: "Department managers see only their own department (server-side)." },
   { path: "/drm/today-post", component: "TodayPostPage", title: "Today Post", module: "DRM/DD", sidebarVisible: false, isInternal: true, allowedRoles: ADMIN_ONLY },
   { path: "/drm/add-penalty", component: "AddPenaltyPage", title: "Add Penalty", module: "DRM/DD", sidebarVisible: true, sidebarGroup: "Reports", permissionKey: "Add Penalty", allowedRoles: ["admin", "super_admin", "super_hod", "hod", "hr", "hr_manager", "account_manager", "sales_manager", "sales_assistant_manager", "service_manager", "service_assistant_manager", "qa_manager", "verification_manager", "product_posting_manager", "dd_manager", "it_manager", "reception_manager", "seo_smm_manager", "software_manager", "lead_manager", "marketing_manager"], notes: "Backend canCreate() already allows any managerial role (isManagerialRole) plus HOD/full-access — this list mirrors that so every manager with a team can actually reach the page, not just the handful originally whitelisted here." },
   { path: "/drm/commission-verification", component: "CommissionVerificationPage", title: "Commission Verification", module: "DRM/DD", sidebarVisible: false, isInternal: true, allowedRoles: ADMIN_ONLY },
   { path: "/drm/all-social-accounts", component: "AllSocialAccountsPage", title: "All Social Accounts", module: "DRM/DD", sidebarVisible: false, isInternal: true, allowedRoles: ADMIN_ONLY },
-  { path: "/drm/increment", component: "IncrementPage", title: "Increment", module: "DRM/DD", sidebarVisible: true, sidebarGroup: "Reports", permissionKey: "Increment", allowedRoles: ["admin", "super_admin", "super_hod", "hod", "manager"] },
+  { path: "/drm/increment", component: "IncrementPage", title: "Increment", module: "DRM/DD", sidebarVisible: true, sidebarGroup: "Reports", permissionKey: "Increment", allowedRoles: ["admin", "super_admin", "super_hod", "hod", "manager", "product_posting_manager", "posting_assistant_manager", "dd_manager", "dd_assistant_manager", "seo_smm_manager", "it_manager", "software_manager"], notes: "Department managers see only their team (server-side)." },
   { path: "/drm/performance", component: "PerformancePage", title: "Performance", module: "DRM/DD", sidebarVisible: false, isInternal: true, allowedRoles: ADMIN_ONLY },
-  { path: "/drm/late-coming", component: "LateComingPage", title: "Late Coming", module: "DRM/DD", sidebarVisible: false, isInternal: true, allowedRoles: ADMIN_ONLY },
+  { path: "/drm/late-coming", component: "LateComingPage", title: "Late Coming", module: "DRM/DD", sidebarVisible: false, isInternal: true, allowedRoles: [...ADMIN_ONLY, "hod", "account_manager", "hr", "hr_manager", "product_posting_manager", "posting_assistant_manager", "dd_manager", "dd_assistant_manager", "seo_smm_manager", "it_manager", "software_manager"], notes: "Department managers see their team; HOD / Account Manager / admin everyone (server-side)." },
 
   // ── Accounts ──────────────────────────────────────────────────────────
   { path: "/account/gm-entries", component: "AccountGmEntries", title: "Create GM", module: "Accounts", sidebarVisible: true, sidebarGroup: "Account", permissionKey: "Account", allowedRoles: ALL_STAFF, notes: "Canonical GM entries route." },

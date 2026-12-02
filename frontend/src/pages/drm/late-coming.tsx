@@ -71,7 +71,18 @@ export default function LateComingPage() {
         queryKey: ["/api/users"],
         queryFn: () => apiRequestJson<UsersResult>("GET", "/api/users"),
     });
-    const users = usersQuery.data?.users ?? [];
+    // Person lists: a department manager only gets their team (HOD / Account Manager / admin: everyone).
+    const allowedQuery = useQuery<{ userIds: string[] | null }>({
+        queryKey: ["/api/drm/late-coming/allowed-users"],
+        queryFn: () => apiRequestJson("GET", "/api/drm/late-coming/allowed-users"),
+    });
+    const users = useMemo(() => {
+        const all = usersQuery.data?.users ?? [];
+        const ids = allowedQuery.data?.userIds;
+        if (!ids) return all;
+        const set = new Set(ids.map(String));
+        return all.filter((u) => set.has(String(u.id)));
+    }, [usersQuery.data, allowedQuery.data]);
     const departments = useMemo(() => {
         const set = new Set<string>();
         for (const u of users) if (u.department) set.add(u.department);

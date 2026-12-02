@@ -54,7 +54,7 @@ function SideLink({ label, href }: { label: string; href: string }) {
 export function ProductPostingExecutiveWidget() {
     const [, setLocation] = useLocation();
     const { toast } = useToast();
-    const [assignedTab, setAssignedTab] = useState<"today" | "waiting">("today");
+    const [assignedTab, setAssignedTab] = useState<"today" | "waiting" | "complete">("today");
     const [activityPeriod, setActivityPeriod] = useState("TD");
     const [dailyReportPeriod, setDailyReportPeriod] = useState("daily");
     const [topSellingPeriod, setTopSellingPeriod] = useState("LD");
@@ -220,18 +220,19 @@ export function ProductPostingExecutiveWidget() {
         }
     });
 
-    const todayTasks = tasks.filter((t: any) => {
-        if (!t.createdAt) return false;
-        const taskDate = new Date(t.createdAt).toDateString();
-        return taskDate === new Date().toDateString();
-    });
-
-    const waitingTasks = tasks.filter((t: any) => {
-        if (!t.createdAt) return true;
-        const taskDate = new Date(t.createdAt).toDateString();
-        return taskDate !== new Date().toDateString();
-    });
-    const assignedRows = assignedTab === "today" ? todayTasks : waitingTasks;
+    // Today = assigned today and still open; Waiting = assigned on an earlier date and still
+    // open; Complete = the executive has finished it (submitted to the manager or completed).
+    const isExecutiveDone = (t: any) => t.status === "READY_FOR_QA" || t.status === "Completed";
+    const isAssignedToday = (t: any) => !!t.createdAt && new Date(t.createdAt).toDateString() === new Date().toDateString();
+    const openTasks = tasks.filter((t: any) => !isExecutiveDone(t));
+    const todayTasks = openTasks.filter(isAssignedToday);
+    const waitingTasks = openTasks.filter((t: any) => !isAssignedToday(t));
+    const completeTasks = tasks
+        .filter(isExecutiveDone)
+        .sort((a: any, b: any) => new Date(b.completedAt || 0).getTime() - new Date(a.completedAt || 0).getTime());
+    const assignedRows = assignedTab === "today" ? todayTasks : assignedTab === "waiting" ? waitingTasks : completeTasks;
+    const statusLabel = (t: any) =>
+        t.status === "READY_FOR_QA" ? "Submitted" : t.status === "ToDo" ? "Pending" : t.status === "InProgress" ? "Running" : (t.phaseLabel || t.status || "Active");
 
     const totalTask = pmsStats?.tasks?.total || 0;
     const pendingTask = pmsStats?.tasks?.toDo || 0;
@@ -306,6 +307,12 @@ export function ProductPostingExecutiveWidget() {
                             >
                                 Waiting
                             </button>
+                            <button
+                                onClick={() => setAssignedTab("complete")}
+                                className={`px-5 py-1.5 text-[12px] font-semibold transition-colors border-l ${assignedTab === "complete" ? "bg-[#00a65a] text-white" : "bg-white dark:bg-zinc-900 text-gray-600 dark:text-slate-300 hover:bg-gray-50 dark:hover:bg-zinc-800"}`}
+                            >
+                                Complete Project
+                            </button>
                         </div>
                     </div>
                     <div className="overflow-x-auto">
@@ -316,6 +323,7 @@ export function ProductPostingExecutiveWidget() {
                                     <th className="px-4 py-2.5 text-left font-semibold text-gray-600 dark:text-zinc-300">Company</th>
                                     <th className="px-4 py-2.5 text-left font-semibold text-gray-600 dark:text-zinc-300">Project</th>
                                     <th className="px-4 py-2.5 text-left font-semibold text-gray-600 dark:text-zinc-300">Status</th>
+                                    <th className="px-4 py-2.5 text-left font-semibold text-gray-600 dark:text-zinc-300">{assignedTab === "complete" ? "Completed On" : "Assigned On"}</th>
                                     <th className="px-4 py-2.5 text-left font-semibold text-gray-600 dark:text-zinc-300">Time</th>
                                     <th className="px-4 py-2.5 text-left font-semibold text-gray-600 dark:text-zinc-300">Action</th>
                                 </tr>
@@ -323,8 +331,8 @@ export function ProductPostingExecutiveWidget() {
                             <tbody>
                                 {assignedRows.length === 0 ? (
                                     <tr>
-                                        <td colSpan={6} className="px-4 py-8 text-center text-gray-400">
-                                            No assigned projects found.
+                                        <td colSpan={7} className="px-4 py-8 text-center text-gray-400">
+                                            {assignedTab === "complete" ? "No completed projects yet." : "No assigned projects found."}
                                         </td>
                                     </tr>
                                 ) : (
@@ -334,9 +342,15 @@ export function ProductPostingExecutiveWidget() {
                                             <td className="px-4 py-2.5 font-medium text-gray-700 dark:text-zinc-400">{task.companyName || task.workSpace || "N/A"}</td>
                                             <td className="px-4 py-2.5 text-gray-600 dark:text-zinc-300">{task.title || task.name || "—"}</td>
                                             <td className="px-4 py-2.5">
-                                                <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                                    {task.phaseLabel || task.status || "Active"}
+                                                <span className={`px-2 py-0.5 rounded text-[11px] font-medium border ${isExecutiveDone(task) ? "bg-emerald-50 text-emerald-700 border-emerald-200" : task.status === "Blocked" ? "bg-red-50 text-red-700 border-red-200" : "bg-amber-50 text-amber-700 border-amber-200"}`}>
+                                                    {statusLabel(task)}
                                                 </span>
+                                            </td>
+                                            <td className="px-4 py-2.5 text-gray-500 dark:text-zinc-400 whitespace-nowrap">
+                                                {(() => {
+                                                    const d = assignedTab === "complete" ? task.completedAt : task.createdAt;
+                                                    return d ? new Date(d).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }) : "—";
+                                                })()}
                                             </td>
                                             <td className="px-4 py-2.5 text-gray-500 dark:text-zinc-400">
                                                 {task.timerStartedAt

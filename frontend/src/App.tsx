@@ -25,6 +25,7 @@ import { useRouteProtection } from "@/hooks/useRouteProtection";
 // Feature-flag helpers (not components) — kept as a static import since they
 // run synchronously while choosing which route component to render below.
 // ---------------------------------------------------------------------------
+import { isChunkLoadError, reloadForNewBuild } from "@/lib/chunk-reload";
 import { isSupportModuleEnabled, isBotSystemEnabled, isOnlineFormEnabled, isFbPostEnabled } from "@/lib/feature-flags";
 
 // ---------------------------------------------------------------------------
@@ -86,12 +87,14 @@ const ChequeSystem = lazy(() => import("@/pages/cheque-system"));
 const BusinessCustomers = lazy(() => import("@/pages/business-customers"));
 const GmPoolAddGm = lazy(() => import("@/pages/gm-pool-add-gm"));
 const QuotationPage = lazy(() => import("@/pages/quotation"));
+const GlobalQuotationPage = lazy(() => import("@/pages/global-quotation"));
 const CustomersVerification = lazy(() => import("@/pages/customers-verification"));
 const TracingPage = lazy(() => import("@/pages/tracing"));
 const TracingViewPage = lazy(() => import("@/pages/tracing-view"));
 const CustomerAttributePage = lazy(() => import("@/pages/customer-attribute-page"));
 const AddUser = lazy(() => import("@/pages/add-user"));
 const CreateInvoice = lazy(() => import("@/pages/sales/create-invoice"));
+const ActiveClientsPage = lazy(() => import("@/pages/active-clients"));
 const CreateTarget = lazy(() => import("./pages/create-target"));
 const SetTarget = lazy(() => import("./pages/set-target"));
 const ViewTarget = lazy(() => import("./pages/view-target"));
@@ -237,6 +240,8 @@ const ServicePrivatePool = lazy(() => import("@/pages/service-private-pool"));
 // PMS
 const PmsTasks = lazy(() => import("@/pages/pms-tasks"));
 const PmsStatus = lazy(() => import("@/pages/pms-status"));
+const PmsDepProjects = lazy(() => import("@/pages/pms-dep-projects"));
+const PmsPerformanceReport = lazy(() => import("@/pages/pms-performance-report"));
 const PmsRunningProjects = lazy(() => import("@/pages/pms-running-projects"));
 const PmsOverallProjects = lazy(() => import("@/pages/pms-overall-projects"));
 const PmsCompletedProjects = lazy(() => import("@/pages/pms-completed-projects"));
@@ -280,6 +285,11 @@ function PageLoader() {
 }
 
 function RouteErrorFallback({ error, resetErrorBoundary }: FallbackProps) {
+  // A stale tab after a deploy asks for chunk files that no longer exist —
+  // reload once to pick up the new build instead of showing this error.
+  const staleBuild = isChunkLoadError(error);
+  const [reloading] = useState(() => staleBuild && reloadForNewBuild());
+  if (reloading) return null;
   return (
     <div className="flex min-h-[40vh] flex-col items-center justify-center gap-4 p-8 text-center">
       <p className="text-sm font-medium text-destructive">This page failed to load.</p>
@@ -356,6 +366,7 @@ function Router() {
       <Route path="/customers/public-pool" component={DynamicPublicPool} />
       <Route path="/customers/public-pool-followup" component={PublicPoolFollowup} />
       <Route path="/sales/lead-pools" component={LeadPools} />
+      <Route path="/sales/active-clients" component={ActiveClientsPage} />
       <Route path="/sales/invoice-pool" component={InvoicePool} />
       <Route path="/drm/attributes" component={AttributesPage} />
       {/* Branches are managed in DRM Setting -> Attributes -> Company Branch; old links land there. */}
@@ -374,6 +385,8 @@ function Router() {
       <Route path="/projects">{() => <Redirect to="/drm/delay-project" />}</Route>
       <Route path="/pms/task-templates" component={PmsTaskTemplates} />
       <Route path="/pms/status" component={PmsStatus} />
+      <Route path="/pms/dep-projects" component={PmsDepProjects} />
+      <Route path="/pms/performance-report" component={PmsPerformanceReport} />
       <Route path="/drm/delay-project" component={DelayProjectPage} />
       <Route path="/drm/delay-projects-new" component={DelayProjectsNewPage} />
       <Route path="/drm/pms-setting" component={PmsSettingPage} />
@@ -495,6 +508,7 @@ function Router() {
       <Route path="/office/cheques" component={ChequeSystem} />
       <Route path="/office/business-customers" component={BusinessCustomers} />
       <Route path="/sales/quotation" component={QuotationPage} />
+      <Route path="/sales/global-quotation" component={GlobalQuotationPage} />
       <Route path="/reports/bv/new" component={BvReportNew} />
       <Route path="/reports/loan/new" component={LoanReportNew} />
       <Route path="/reports/loan/:id/edit" component={LoanReportEdit} />
@@ -596,11 +610,21 @@ function AppContent() {
 
     // Authoritatively validate the session against the server before showing
     // any private page. Stale sessionStorage values are NOT trusted on their own.
-    fetch("/api/auth/me", { headers, credentials: "include" })
-      .then(async (res) => {
-        if (!res.ok) throw new Error("unauthenticated");
-        return res.json();
-      })
+    // Only a 401/403 means the session is invalid. A 5xx or network error (server busy,
+    // restart, flaky connection) is retried instead of logging the user out.
+    const fetchMe = async (): Promise<any> => {
+      for (let attempt = 0; ; attempt++) {
+        let res: Response | null = null;
+        try {
+          res = await fetch("/api/auth/me", { headers, credentials: "include" });
+        } catch { /* network error -> retry */ }
+        if (res?.ok) return res.json();
+        if (res && (res.status === 401 || res.status === 403)) throw new Error("unauthenticated");
+        if (cancelled || attempt >= 5) throw new Error("unauthenticated");
+        await new Promise((r) => setTimeout(r, Math.min(15000, 2000 * 2 ** attempt)));
+      }
+    };
+    fetchMe()
       .then((data) => {
         if (cancelled) return;
         if (data?.fullName) {
@@ -629,6 +653,7 @@ function AppContent() {
         sessionStorage.removeItem("userName");
         sessionStorage.removeItem("userRole");
         sessionStorage.removeItem("userRoles");
+    sessionStorage.removeItem("isImpersonating");
         sessionStorage.setItem("authMessage", "Your session has expired. Please sign in again.");
         queryClient.clear();
         setAuthStatus("unauthed");
@@ -652,6 +677,7 @@ function AppContent() {
     sessionStorage.removeItem("userName");
     sessionStorage.removeItem("userRole");
     sessionStorage.removeItem("userRoles");
+    sessionStorage.removeItem("isImpersonating");
     // Clear the query cache to ensure subsequent logins do not see cached data
     queryClient.clear();
     setAuthStatus("unauthed");

@@ -2,6 +2,45 @@ import type { Pool } from "pg";
 
 const NUM = (col: string) => `coalesce(nullif(btrim(${col}), '')::numeric, 0)`;
 
+/**
+ * Old-DRM GM (alias v) that has NOT been paid to Alibaba in the new DRM. Pay Alibaba
+ * in the new app creates drm.ab_payments for the migrated GM, but legacy_archive is
+ * read-only (webxl_pay_status stays 'Pending'), so without this the GM stayed in the
+ * Full / Partial "to pay" lists, Required Balance and AB Liabilities after it had
+ * already moved to Paid Alibaba.
+ */
+// The three filters below are uncorrelated (the small set of paid ids is built once
+// per query from drm.ab_payments via the indexed (modern_table, modern_id) lookup),
+// so they cost a few ms instead of a mapping lookup per legacy row.
+export const LEGACY_GM_NOT_PAID_IN_NEW_APP = `v.id::text NOT IN (
+  SELECT m_ab.legacy_id FROM drm.ab_payments ap_ab
+  JOIN migration_meta.migration_legacy_ids m_ab
+    ON m_ab.modern_table = 'gm_entries' AND m_ab.modern_id = ap_ab.gm_entry_id::text
+   AND m_ab.legacy_table = 'webxl_verify_gm'
+ WHERE ap_ab.gm_entry_id IS NOT NULL AND coalesce(ap_ab.is_deleted, false) = false)`;
+
+/**
+ * Installment (Partial) GMs are paid to Alibaba one installment at a time, so the GM
+ * only leaves the "to pay" lists once the new-app AB payments cover its full price.
+ */
+export const LEGACY_PARTIAL_GM_NOT_FULLY_PAID = `v.id::text NOT IN (
+  SELECT m_ab.legacy_id FROM drm.ab_payments ap_ab
+  JOIN migration_meta.migration_legacy_ids m_ab
+    ON m_ab.modern_table = 'gm_entries' AND m_ab.modern_id = ap_ab.gm_entry_id::text
+   AND m_ab.legacy_table = 'webxl_verify_gm'
+  JOIN legacy_archive.webxl_verify_gm v_ab ON v_ab.id::text = m_ab.legacy_id
+ WHERE ap_ab.gm_entry_id IS NOT NULL AND coalesce(ap_ab.is_deleted, false) = false
+ GROUP BY m_ab.legacy_id, v_ab.price
+ HAVING sum(ap_ab.amount_usd) >= ${NUM("v_ab.price")} - 0.01)`;
+
+/** Old installment row (webxl_verify_gm_delay_amount, given alias) not yet paid to Alibaba in the new DRM. */
+export const legacyInstallmentNotPaidInNewApp = (alias: string) => `${alias}.id::text NOT IN (
+  SELECT m_pr.legacy_id FROM drm.ab_payments ap_pr
+  JOIN migration_meta.migration_legacy_ids m_pr
+    ON m_pr.modern_table = 'gm_partial_receipts' AND m_pr.modern_id = ap_pr.partial_receipt_id::text
+   AND m_pr.legacy_table = 'webxl_verify_gm_delay_amount'
+ WHERE ap_pr.partial_receipt_id IS NOT NULL AND coalesce(ap_pr.is_deleted, false) = false)`;
+
 export async function legacyDollarHistoryAvailable(pool: Pool): Promise<boolean> {
   const t = await pool.query(`
     SELECT 1 FROM information_schema.tables
@@ -74,7 +113,8 @@ export async function fetchLegacyDollarDailyTx(pool: Pool): Promise<{
                  WHERE btrim(d.show_ab) = 'Show' AND ${num("d.dollars")} <> 0
                    -- slots copied into drm.dollar_buying are listed as new-app rows
                    AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids m
-                                    WHERE m.legacy_table = 'webxl_dollar_buyer_dollars' AND m.legacy_id = d._legacy_pk)
+                                    WHERE m.entity_type = 'dollar_buying' AND m.legacy_table = 'webxl_dollar_buyer_dollars'
+                                      AND m.legacy_id = d._legacy_pk)
                  ORDER BY d.buy_date DESC`),
     pool.query(`SELECT ${cols("h", "h.show_ab")}, 'buy' AS "txType"
                   FROM legacy_archive.webxl_dollars_received_history h ${userJoin("h")}
@@ -182,6 +222,7 @@ export async function fetchLegacyDollarFullPayments(
     `coalesce(v.acc_disc_status, '') = 'Approved'`,
     `coalesce(v.ceo_disc_status, '') = 'Approved'`,
     `(v.webxl_behalf IS DISTINCT FROM 'Installment')`,
+    LEGACY_GM_NOT_PAID_IN_NEW_APP,
   ];
 
   if (/^\d{4}-\d{2}-\d{2}$/.test(start)) {
@@ -303,6 +344,7 @@ export async function countLegacyDollarFullPayments(pool: Pool): Promise<number>
       AND coalesce(v.acc_disc_status, '') = 'Approved'
       AND coalesce(v.ceo_disc_status, '') = 'Approved'
       AND (v.webxl_behalf IS DISTINCT FROM 'Installment')
+      AND ${LEGACY_GM_NOT_PAID_IN_NEW_APP}
   `);
   return Number(rows[0]?.c ?? 0);
 }
@@ -334,6 +376,7 @@ function legacyPartialModeSql(mode: "cleared" | "pending"): string[] {
       `coalesce(v.acc_disc_status, '') = 'Approved'`,
       `coalesce(v.ceo_disc_status, '') = 'Approved'`,
       `coalesce(v.webxl_behalf, '') = 'Installment'`,
+      LEGACY_PARTIAL_GM_NOT_FULLY_PAID,
     ];
   }
   return [
@@ -565,13 +608,15 @@ const FULL_LIABILITY_BASE = `
   coalesce(v.webxl_pay_status, '') = 'Pending'
   AND coalesce(v.acc_disc_status, '') = 'Approved'
   AND coalesce(v.ceo_disc_status, '') = 'Approved'
-  AND (v.webxl_behalf IS DISTINCT FROM 'Installment')`;
+  AND (v.webxl_behalf IS DISTINCT FROM 'Installment')
+  AND ${LEGACY_GM_NOT_PAID_IN_NEW_APP}`;
 
 const PARTIAL_GM_LIABILITY_BASE = `
   coalesce(v.webxl_pay_status, '') = 'Pending'
   AND coalesce(v.acc_disc_status, '') = 'Approved'
   AND coalesce(v.ceo_disc_status, '') = 'Approved'
-  AND coalesce(v.webxl_behalf, '') = 'Installment'`;
+  AND coalesce(v.webxl_behalf, '') = 'Installment'
+  AND ${LEGACY_PARTIAL_GM_NOT_FULLY_PAID}`;
 
 /** Mirrors dollarsystem.php AB Liabilities block + func.php cash_in_hand_* helpers. */
 export type WalletPeriod = {
@@ -706,20 +751,22 @@ export async function computeLegacyWalletStats(pool: Pool, period: WalletPeriod)
     ),
     pool.query(
       `SELECT coalesce(sum(${NUM("price")}), 0)::float AS usd
-         FROM legacy_archive.webxl_verify_gm
+         FROM legacy_archive.webxl_verify_gm v
         WHERE coalesce(webxl_pay_status, '') = 'Pending'
           AND coalesce(acc_disc_status, '') = 'Approved'
           AND coalesce(ceo_disc_status, '') = 'Approved'
-          AND (webxl_behalf IS DISTINCT FROM 'Installment')`,
+          AND (webxl_behalf IS DISTINCT FROM 'Installment')
+          AND ${LEGACY_GM_NOT_PAID_IN_NEW_APP}`,
     ),
     pool.query(
       `SELECT coalesce(sum(${NUM("current_dollar_pay")}), 0)::float AS usd
-         FROM legacy_archive.webxl_verify_gm_delay_amount
+         FROM legacy_archive.webxl_verify_gm_delay_amount d_req
         WHERE coalesce(cash_status, '') <> 'Customer Paid'
           AND coalesce(delay_dollar_status, '') = 'Installment'
           AND coalesce(acc_status, '') = 'Paid'
           AND coalesce(alibaba, '') = 'Pending'
-          AND (ab_confirm_status IS NULL OR btrim(ab_confirm_status::text) = '')`,
+          AND (ab_confirm_status IS NULL OR btrim(ab_confirm_status::text) = '')
+          AND ${legacyInstallmentNotPaidInNewApp("d_req")}`,
     ),
     pool.query(
       `SELECT coalesce(sum(${NUM("d.delay_dollars")}), 0)::float AS usd
@@ -843,7 +890,22 @@ export async function computeLegacyWalletStats(pool: Pool, period: WalletPeriod)
   };
 }
 
-export async function computeLegacyDollarAbLiabilities(pool: Pool): Promise<LegacyDollarAbLiabilities> {
+export async function computeLegacyDollarAbLiabilities(poolIn: Pool): Promise<LegacyDollarAbLiabilities> {
+  // These legacy_archive filters (coalesce(col,'') = '...') get 1-row estimates, so
+  // Postgres picked nested loops that rescanned the tables hundreds of times
+  // (~9 s, the main reason Dollar System loaded slowly). With nested loops off on
+  // this one connection the same queries return identical totals in ~0.1 s.
+  const client = await poolIn.connect();
+  let chain: Promise<unknown> = Promise.resolve();
+  const pool = {
+    query: (sql: string, params?: unknown[]) => {
+      const run = chain.then(() => client.query(sql, params as any[]));
+      chain = run.then(() => undefined, () => undefined);
+      return run;
+    },
+  };
+  try {
+  await client.query("SET enable_nestloop = off");
   const fullMode = async (accPayStatus: string) => {
     const isCust = accPayStatus === "Customer Paid";
     const usdExpr = isCust ? NUM("v.extra_discount") : NUM("v.customer_dollars");
@@ -1020,6 +1082,10 @@ export async function computeLegacyDollarAbLiabilities(pool: Pool): Promise<Lega
     vendorOutstandingPkr: Number(vendor?.pkr || 0),
     vendorOutstandingCount: Number(vendor?.c || 0),
   };
+  } finally {
+    await client.query("RESET enable_nestloop").catch(() => {});
+    client.release();
+  }
 }
 
 

@@ -30,6 +30,19 @@ export function registerServicePoolRoutes(app: Express) {
                     ? await getDepartmentFilterUserIds(req)
                     : [req.user.userId];
 
+            // Old-DRM tabs: company-wide for managers (as in old DRM), own rows otherwise.
+            const legacyScope = isManager ? null : [req.user.userId];
+            if (showDuplicates || dropoutCategory === "dropout_in_1_year" || dropoutCategory === "dropout_more_than_1_year") {
+                const legacy = await servicePoolRepository.listLegacyTab({
+                    tab: showDuplicates ? "duplicates" : (dropoutCategory as "dropout_in_1_year" | "dropout_more_than_1_year"),
+                    search,
+                    page,
+                    pageSize,
+                    scopeIds: legacyScope,
+                });
+                return res.json(legacy);
+            }
+
             const result = await servicePoolRepository.list({
                 search,
                 status,
@@ -59,7 +72,7 @@ export function registerServicePoolRoutes(app: Express) {
                 : isManager
                     ? await getDepartmentFilterUserIds(req)
                     : [req.user.userId];
-            const summary = await servicePoolRepository.getSummary(allowedUserIds, isManager);
+            const summary = await servicePoolRepository.getSummary(allowedUserIds, isManager, isManager ? null : [req.user.userId]);
             res.json(summary);
         } catch (err) {
             console.error("Error fetching service pool summary:", err);

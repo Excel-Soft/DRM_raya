@@ -357,6 +357,51 @@ COMMIT;
 # key, label, legacy table, drm table, mapping entity_type, transform, id expression for new
 # rows, columns copied on insert, columns kept in sync by the 3-way update (subset of insert).
 GENERIC_MODULES: list[dict] = [
+    # follow-up service lines (create-sync-tf-followup-services.sql) — runs after follow-ups, so a
+    # new old follow-up is already mapped. Feeds the Public Pool (Follow up) 60-day per-service rule.
+    # follow_up_id / customer_id / attribute_id / legacy ids & created date are insert-only.
+    {"key": "followup_service_line", "label": "Follow-up services", "legacy": "webxl_follow_up_services",
+     "modern": "follow_up_service_lines", "entity": "follow_up_service_line", "tf": "tf_follow_up_service_line",
+     "new_id": "gen_random_uuid()",
+     "insert": ["follow_up_id", "legacy_service_id", "attribute_id", "service_type", "service_grade", "service_comment",
+                "manager_id", "manager_comment", "sm_id", "sm_comment", "hod_id", "hod_comment", "purpose", "method",
+                "next_date", "note", "talk_time", "added_by", "legacy_created_at", "legacy_updated_at", "customer_id"],
+     "update": ["service_type", "service_grade", "service_comment", "manager_id", "manager_comment", "sm_id",
+                "sm_comment", "hod_id", "hod_comment", "purpose", "method", "next_date", "note", "talk_time",
+                "legacy_updated_at"]},
+    # GM entries (create-sync-tf-gm.sql = run-gm-transform.mjs + every later legacy-GM fix). Insert-only:
+    # created_by/created_at/customer_id/drm_id/company_name (company follows the customer). A GM the new
+    # app already has for the same customer + real order id is skipped (never a duplicate GM).
+    # Installments / receipts follow in gm_installments_sql().
+    {"key": "gm_entry", "label": "GM entries", "legacy": "webxl_verify_gm", "modern": "gm_entries",
+     "entity": "gm_entry", "tf": "tf_gm_entry", "new_id": "gen_random_uuid()",
+     "insert": ["gm_type", "drm_id", "member_id", "order_id", "company_name", "sales_person_id", "sales_person_name",
+                "added_by_name", "package_type", "entry_type", "amount_usd", "customer_dollar", "dollar_rate",
+                "alibaba_discount_usd", "extra_discount_usd", "extra_discount_pkr", "payment_status", "status", "notes",
+                "created_by", "created_at", "is_loan", "is_partial_payment", "alibaba_status", "amount_pkr",
+                "payment_proof_url", "package_price_usd", "account_manager_status", "hod_status", "approval_status",
+                "expiry_date", "customer_id"],
+     "update": ["member_id", "order_id", "sales_person_id", "sales_person_name", "added_by_name", "package_type",
+                "entry_type", "amount_usd", "customer_dollar", "dollar_rate", "alibaba_discount_usd",
+                "extra_discount_usd", "extra_discount_pkr", "payment_status", "status", "notes", "is_loan",
+                "is_partial_payment", "alibaba_status", "amount_pkr", "payment_proof_url", "package_price_usd",
+                "account_manager_status", "hod_status", "approval_status", "expiry_date"],
+     "touch_updated_at": True,
+     "exists": """r.customer_id IS NOT NULL AND r.order_id ~ '[0-9]' AND length(r.order_id) >= 8
+                  AND EXISTS (SELECT 1 FROM drm.gm_entries x
+                               WHERE coalesce(x.is_deleted, false) = false AND x.customer_id = r.customer_id
+                                 AND btrim(x.order_id) = btrim(r.order_id)
+                                 AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids lx
+                                                  WHERE lx.modern_table = 'gm_entries' AND lx.modern_id = x.id::text))"""},
+    # projects (create-sync-tf-projects.sql = run-wave7-batch-transform.mjs create_project + department
+    # backfill). project_type / status / dates are insert-only (the app drives status); PMS task
+    # assignments and project status stay in the archive (read directly by the app).
+    {"key": "project", "label": "Projects", "legacy": "webxl_create_project", "modern": "projects",
+     "entity": "create_project_row", "tf": "tf_project", "new_id": "gen_random_uuid()",
+     "insert": ["customer_id", "name", "description", "owner_user_id", "project_type", "department_type",
+                "service_type", "status", "start_date", "created_at", "updated_at"],
+     "update": ["customer_id", "name", "description", "owner_user_id", "department_type", "service_type"],
+     "touch_updated_at": True},
     # attendance (create-sync-tf-attendance.sql). created_at/updated_at/late_minutes belong to the app;
     # a day the app already recorded for that user is skipped (no unique key on attendance).
     {"key": "attendance", "label": "Attendance", "legacy": "webxl_attendance", "modern": "attendance",
@@ -431,6 +476,70 @@ GENERIC_MODULES: list[dict] = [
                 "quotation_type", "amount"], "touch_updated_at": True},
 ]
 
+
+
+# users (create-sync-tf-users.sql = run-users-transform.mjs + later user fixes + profile backfill).
+# Runs FIRST: customers / GM / projects / attendance map their people through the user mapping.
+# email / username / password_hash / is_active are insert-only (a password changed in the new app is
+# never overwritten; a user without an old login gets an unusable password -> admin resets it).
+USERS_MODULE: dict = {
+    "key": "user", "label": "Users", "legacy": "webxl_user", "modern": "users",
+    "entity": "user", "tf": "tf_user", "new_id": "gen_random_uuid()",
+    "insert": ["name", "full_name", "username", "email", "password_hash", "role_id", "role", "roles", "branch",
+               "country", "phone", "is_active", "attendance_id", "father_husband_name", "passport_cnic",
+               "guardian_mobile", "facebook_id", "date_of_birth", "join_date", "gender", "address", "under_works",
+               "shift_time_in", "shift_time_out", "basic_salary", "daily_allowance", "mobile_allowance",
+               "admin_allowance", "conveyance_allowance", "relaxation_minutes", "increment", "salary_distribution"],
+    "update": ["name", "full_name", "role_id", "role", "roles", "branch", "country", "phone", "attendance_id",
+               "father_husband_name", "passport_cnic", "guardian_mobile", "facebook_id", "date_of_birth", "join_date",
+               "gender", "address", "under_works", "shift_time_in", "shift_time_out", "basic_salary",
+               "daily_allowance", "mobile_allowance", "admin_allowance", "conveyance_allowance",
+               "relaxation_minutes", "increment", "salary_distribution"],
+    "touch_updated_at": True,
+}
+
+
+def users_link_sql(run: str) -> str:
+    """A new old-DRM user whose e-mail already belongs to a user created in the new app is linked to
+    that user (mapping only, nothing inserted or changed), so no duplicate account is made."""
+    return f"""
+SET lock_timeout = '15s';
+BEGIN;
+CREATE TEMP TABLE ul ON COMMIT DROP AS
+  SELECT DISTINCT ON (u.id) h.legacy_pk, u.id::text AS mid
+    FROM migration_meta.import_row_history h
+    JOIN legacy_archive.webxl_user a ON a._archive_row_id = h.archive_row_id
+    JOIN drm.users u ON lower(u.email) = lower(btrim(a.email))
+   WHERE h.run_id = {_ql(run)}::uuid AND h.table_name = 'webxl_user' AND h.action = 'insert'
+     AND nullif(btrim(a.email), '') IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids x
+                      WHERE x.entity_type = 'user' AND x.legacy_table = 'webxl_user' AND x.legacy_id = h.legacy_pk)
+     AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids x
+                      WHERE x.entity_type = 'user' AND x.legacy_table = 'webxl_user' AND x.modern_id = u.id::text)
+   ORDER BY u.id, h.legacy_pk;
+INSERT INTO migration_meta.migration_legacy_ids (entity_type, legacy_table, legacy_id, modern_id, modern_table)
+SELECT 'user', 'webxl_user', legacy_pk, mid, 'users' FROM ul;
+INSERT INTO migration_meta.import_modern_history (run_id, modern_table, modern_id, legacy_table, legacy_id, action)
+-- modern_table 'user_links' (not 'users'): the users rollback must never delete a linked account
+SELECT {_ql(run)}::uuid, 'user_links', mid, 'webxl_user', legacy_pk, 'insert' FROM ul;
+SELECT json_build_object('module', 'userLinks', 'label', 'Users linked by e-mail', 'linked', (SELECT count(*) FROM ul),
+  'samples', (SELECT coalesce(json_agg(json_build_object('legacyId', legacy_pk, 'userId', mid)), '[]') FROM (SELECT * FROM ul LIMIT 20) x));
+COMMIT;
+"""
+
+
+def users_link_rollback_sql(run: str) -> str:
+    return f"""
+SET lock_timeout = '15s';
+BEGIN;
+WITH d AS (
+  DELETE FROM migration_meta.migration_legacy_ids m USING migration_meta.import_modern_history h
+   WHERE h.run_id = {_ql(run)}::uuid AND h.modern_table = 'user_links' AND h.action = 'insert'
+     AND m.entity_type = 'user' AND m.legacy_table = 'webxl_user' AND m.legacy_id = h.legacy_id AND m.modern_id = h.modern_id
+  RETURNING 1)
+SELECT json_build_object('table', 'user_links', 'unlinked', (SELECT count(*) FROM d));
+COMMIT;
+"""
 
 def generic_sql(run: str, m: dict) -> str:
     """Insert new old rows and 3-way update changed ones for one generic module. Values are
@@ -685,6 +794,121 @@ COMMIT;
 """
 
 
+
+def gm_installments_sql(run: str) -> str:
+    """Loan / Partial GM installments (= migrate-legacy-gm-installments.sql) for the GMs this import
+    touched: GM rows inserted/changed and every GM whose webxl_verify_gm_delay_amount rows changed.
+      schedule (gm_entries.installments): rebuilt from the old rows when it is empty or still purely
+               old-DRM built (every element has legacyId); a schedule edited in the new app is kept
+               and reported as a conflict.
+      receipts (drm.gm_partial_receipts): one per old installment now Paid / Recoverd, once."""
+    return f"""
+SET lock_timeout = '15s';
+BEGIN;
+CREATE TEMP TABLE gi ON COMMIT DROP AS
+  SELECT DISTINCT lg FROM (
+    SELECT h.legacy_pk AS lg FROM migration_meta.import_row_history h
+     WHERE h.run_id = {_ql(run)}::uuid AND h.table_name = 'webxl_verify_gm'
+    UNION
+    SELECT a.gmid FROM migration_meta.import_row_history h
+      JOIN legacy_archive.webxl_verify_gm_delay_amount a ON a._archive_row_id = h.archive_row_id
+     WHERE h.run_id = {_ql(run)}::uuid AND h.table_name = 'webxl_verify_gm_delay_amount') x
+   WHERE lg IS NOT NULL;
+CREATE TEMP TABLE gsch ON COMMIT DROP AS
+  SELECT gi.lg, g.id::text AS mid, g.installments AS cur, migration_meta.mig_gm_schedule(gi.lg) AS t1,
+         (jsonb_array_length(coalesce(g.installments, '[]'::jsonb)) = 0
+          OR NOT EXISTS (SELECT 1 FROM jsonb_array_elements(g.installments) e WHERE NOT (e ? 'legacyId'))) AS legacy_built
+    FROM gi
+    JOIN migration_meta.migration_legacy_ids mm
+      ON mm.entity_type = 'gm_entry' AND mm.legacy_table = 'webxl_verify_gm' AND mm.legacy_id = gi.lg
+    JOIN drm.gm_entries g ON g.id = mm.modern_id::uuid;
+-- createdAt of an undated old row is "now", so compare schedules without it
+CREATE TEMP TABLE gsch2 ON COMMIT DROP AS
+  SELECT *, (SELECT jsonb_agg(e - 'createdAt') FROM jsonb_array_elements(coalesce(cur, '[]'::jsonb)) e)
+              IS DISTINCT FROM (SELECT jsonb_agg(e - 'createdAt') FROM jsonb_array_elements(t1) e) AS differs
+    FROM gsch WHERE t1 IS NOT NULL;
+WITH upd AS (
+  UPDATE drm.gm_entries g SET installments = s.t1, updated_at = now()
+    FROM gsch2 s WHERE g.id::text = s.mid AND s.legacy_built AND s.differs
+  RETURNING g.id::text AS id, s.lg, s.cur, s.t1)
+INSERT INTO migration_meta.import_modern_history (run_id, modern_table, modern_id, legacy_table, legacy_id, action, old_values, new_values)
+SELECT {_ql(run)}::uuid, 'gm_entries', id, 'webxl_verify_gm_delay_amount', lg, 'update',
+       jsonb_build_object('installments', coalesce(cur, 'null'::jsonb)), jsonb_build_object('installments', t1) FROM upd;
+CREATE TEMP TABLE grc ON COMMIT DROP AS
+  SELECT d.id AS legacy_id, g.id::text AS gm_id, gen_random_uuid()::text AS new_id,
+         NULLIF(regexp_replace(coalesce(d.delay_dollars, ''), '[^0-9.]', '', 'g'), '')::numeric AS due_usd,
+         NULLIF(regexp_replace(coalesce(d.delay_pkr, ''), '[^0-9.]', '', 'g'), '')::numeric AS due_pkr,
+         NULLIF(regexp_replace(coalesce(d.current_dollar_pay, ''), '[^0-9.]', '', 'g'), '')::numeric AS paid_usd,
+         NULLIF(regexp_replace(coalesce(d.current_pkr, ''), '[^0-9.]', '', 'g'), '')::numeric AS paid_pkr,
+         NULLIF(regexp_replace(coalesce(d.current_dollar_rate, ''), '[^0-9.]', '', 'g'), '')::numeric AS paid_rate,
+         CASE WHEN d.pay_date ~ '^\\d{{4}}-\\d{{2}}-\\d{{2}}' AND d.pay_date NOT LIKE '0000%' THEN left(d.pay_date, 10) END AS due_date,
+         CASE WHEN d.current_pay_date ~ '^\\d{{4}}-\\d{{2}}-\\d{{2}}' AND d.current_pay_date NOT LIKE '0000%' THEN d.current_pay_date::date END AS paid_date,
+         CASE WHEN d.create_at ~ '^\\d{{4}}-\\d{{2}}-\\d{{2}}' AND d.create_at NOT LIKE '0000%' THEN d.create_at::timestamp END AS created_at,
+         NULLIF(btrim(d.cash_status), '') AS cash_status,
+         lower(btrim(coalesce(d.acc_status, ''))) AS acc_status,
+         NULLIF(btrim(d.recovery_type), '') AS recovery_type,
+         d.pay_by
+    FROM legacy_archive.webxl_verify_gm_delay_amount d
+    JOIN gi ON gi.lg = d.gmid
+    JOIN migration_meta.migration_legacy_ids m
+      ON m.entity_type = 'gm_entry' AND m.legacy_table = 'webxl_verify_gm' AND m.legacy_id = d.gmid
+    JOIN drm.gm_entries g ON g.id = m.modern_id::uuid
+   WHERE lower(btrim(coalesce(d.acc_status, ''))) IN ('paid', 'recoverd')
+     AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids x
+                      WHERE x.entity_type = 'gm_partial_receipt' AND x.legacy_table = 'webxl_verify_gm_delay_amount'
+                        AND x.legacy_id = d.id);
+INSERT INTO drm.gm_partial_receipts (id, gm_id, amount_usd, amount_pkr, dollar_rate, receipt_date, method, reference, notes, collected_by, created_at)
+SELECT r.new_id, r.gm_id, COALESCE(r.paid_usd, r.due_usd, 0), COALESCE(r.paid_pkr, r.due_pkr), r.paid_rate,
+       COALESCE(r.paid_date::timestamp, r.due_date::timestamp, r.created_at, now()), r.cash_status,
+       'Old DRM installment #' || r.legacy_id,
+       NULLIF(concat_ws(' · ', r.recovery_type, CASE WHEN r.acc_status = 'recoverd' THEN 'Recovered' END), ''),
+       (SELECT um.modern_id::uuid FROM migration_meta.migration_legacy_ids um
+         WHERE um.entity_type = 'user' AND um.legacy_table = 'webxl_user' AND um.legacy_id = r.pay_by
+           AND EXISTS (SELECT 1 FROM drm.users u WHERE u.id = um.modern_id::uuid) LIMIT 1),
+       COALESCE(r.created_at, now())
+  FROM grc r;
+INSERT INTO migration_meta.migration_legacy_ids (entity_type, legacy_table, legacy_id, modern_id, modern_table)
+SELECT 'gm_partial_receipt', 'webxl_verify_gm_delay_amount', legacy_id, new_id, 'gm_partial_receipts' FROM grc;
+INSERT INTO migration_meta.import_modern_history (run_id, modern_table, modern_id, legacy_table, legacy_id, action)
+SELECT {_ql(run)}::uuid, 'gm_partial_receipts', new_id, 'webxl_verify_gm_delay_amount', legacy_id, 'insert' FROM grc;
+SELECT json_build_object('module', 'gmInstallments', 'label', 'GM installments',
+  'gmsAffected', (SELECT count(*) FROM gsch),
+  'schedulesUpdated', (SELECT count(*) FROM gsch2 WHERE legacy_built AND differs),
+  'conflicts', (SELECT count(*) FROM gsch2 WHERE NOT legacy_built AND differs),
+  'conflictSamples', (SELECT coalesce(json_agg(json_build_object('legacyId', lg, 'field', 'installments',
+        'oldDrm_now', left(t1::text, 120), 'newApp', left(cur::text, 120))), '[]')
+     FROM (SELECT * FROM gsch2 WHERE NOT legacy_built AND differs LIMIT {CONFLICT_SAMPLES}) x),
+  'receiptsInserted', (SELECT count(*) FROM grc));
+COMMIT;
+"""
+
+
+def gm_installments_rollback_sql(run: str) -> str:
+    return f"""
+SET lock_timeout = '15s';
+BEGIN;
+WITH d AS (
+  DELETE FROM drm.gm_partial_receipts r USING migration_meta.import_modern_history h
+   WHERE h.run_id = {_ql(run)}::uuid AND h.modern_table = 'gm_partial_receipts' AND h.action = 'insert'
+     AND r.id::text = h.modern_id
+  RETURNING r.id::text AS id),
+dm AS (
+  DELETE FROM migration_meta.migration_legacy_ids m USING d
+   WHERE m.entity_type = 'gm_partial_receipt' AND m.legacy_table = 'webxl_verify_gm_delay_amount' AND m.modern_id = d.id
+  RETURNING 1),
+s AS (
+  UPDATE drm.gm_entries g SET installments = CASE WHEN h.old_values->'installments' = 'null'::jsonb THEN NULL
+                                                  ELSE h.old_values->'installments' END, updated_at = now()
+    FROM migration_meta.import_modern_history h
+   WHERE h.run_id = {_ql(run)}::uuid AND h.modern_table = 'gm_entries' AND h.action = 'update'
+     AND h.legacy_table = 'webxl_verify_gm_delay_amount' AND g.id::text = h.modern_id
+     AND g.installments IS NOT DISTINCT FROM h.new_values->'installments'
+  RETURNING 1)
+SELECT json_build_object('table', 'gm_installments', 'removedReceipts', (SELECT count(*) FROM d),
+                         'restoredSchedules', (SELECT count(*) FROM s));
+COMMIT;
+"""
+
 def quotation_items_rollback_sql(run: str) -> str:
     return f"""
 SET lock_timeout = '15s';
@@ -767,8 +991,47 @@ def _set_clause(fields: dict[str, str], extra: dict[str, str]) -> str:
     ) + ",\n         updated_at = now()"
 
 
+
+# Extra module groups (modules_<group>.py: MODULES in GENERIC_MODULES schema + optional CUSTOM_STEPS
+# {key, label, after, sql(run), rollback(run)}). Run after GENERIC_MODULES in this order; a custom step
+# runs right after the module named in "after" (or at the end of its group). Rollback is the reverse.
+EXTRA_GROUPS = ("hr", "sales", "gm", "misc")
+
+
+def _extra_groups() -> list[tuple[str, list[dict], list[dict]]]:
+    import importlib
+    out = []
+    for g in EXTRA_GROUPS:
+        try:
+            mod = importlib.import_module(f"modules_{g}")
+        except ModuleNotFoundError:
+            continue
+        out.append((g, list(getattr(mod, "MODULES", [])), list(getattr(mod, "CUSTOM_STEPS", []))))
+    return out
+
+
+def _extra_plan() -> list[tuple[str, dict]]:
+    """Ordered list of ("module", dict) / ("step", dict) for every extra group."""
+    plan: list[tuple[str, dict]] = []
+    for _g, modules, steps in _extra_groups():
+        placed = set()
+        for m in modules:
+            plan.append(("module", m))
+            for st in steps:
+                if st.get("after") == m["key"]:
+                    plan.append(("step", st))
+                    placed.add(st["key"])
+        for st in steps:
+            if st["key"] not in placed:
+                plan.append(("step", st))
+    return plan
+
 def run_sync(run: str, psql_file: Callable[[str], str], progress: Callable[[str], None], work: Path) -> list[dict]:
     out = []
+    progress("Updating new system: users (linking by e-mail)")
+    out.append(_last_json(psql_file(_write(work, "sync_user_links.sql", users_link_sql(run)))))
+    progress("Updating new system: Users")
+    out.append(_last_json(psql_file(_write(work, "sync_user.sql", generic_sql(run, USERS_MODULE)))))
     for label, sql in (("customers", customers_sql(run)), ("last follow-ups", last_followup_sql(run)),
                        ("follow-ups", followups_sql(run)), ("private pool", pool_sql(run))):
         progress(f"Updating new system: {label}")
@@ -776,7 +1039,12 @@ def run_sync(run: str, psql_file: Callable[[str], str], progress: Callable[[str]
     for m in GENERIC_MODULES:
         progress(f"Updating new system: {m['label']}")
         out.append(_last_json(psql_file(_write(work, f"sync_{m['key']}.sql", generic_sql(run, m)))))
-    for label, sql in (("invoice items", invoice_items_sql(run)), ("quotation items", quotation_items_sql(run))):
+    for kind, item in _extra_plan():
+        progress(f"Updating new system: {item['label']}")
+        sql = generic_sql(run, item) if kind == "module" else item["sql"](run)
+        out.append(_last_json(psql_file(_write(work, f"sync_{item['key']}.sql", sql))))
+    for label, sql in (("gm installments", gm_installments_sql(run)), ("invoice items", invoice_items_sql(run)),
+                       ("quotation items", quotation_items_sql(run))):
         progress(f"Updating new system: {label}")
         out.append(_last_json(psql_file(_write(work, f"sync_{label.replace(' ', '_')}.sql", sql))))
     return out
@@ -786,9 +1054,19 @@ def run_rollback(run: str, psql_file: Callable[[str], str], progress: Callable[[
     res = []
     progress("Rolling back new system: quotation items")
     res.append(_last_json(psql_file(_write(work, "rb_quotation_items.sql", quotation_items_rollback_sql(run)))))
+    for kind, item in reversed(_extra_plan()):
+        progress(f"Rolling back new system: {item['label']}")
+        sql = generic_rollback_sql(run, item) if kind == "module" else (item.get("rollback") or item["rollback_sql"])(run)
+        lines = json_lines(psql_file(_write(work, f"rb_{item['key']}.sql", sql)))
+        merged = {}
+        for l in lines:
+            merged.update(l)
+        res.append(merged)
+    progress("Rolling back new system: GM installments")
+    res.append(_last_json(psql_file(_write(work, "rb_gm_installments.sql", gm_installments_rollback_sql(run)))))
     for m in reversed(GENERIC_MODULES):
         progress(f"Rolling back new system: {m['label']}")
-        lines = [json.loads(l) for l in psql_file(_write(work, f"rb_{m['key']}.sql", generic_rollback_sql(run, m))).splitlines() if l.startswith("{")]
+        lines = json_lines(psql_file(_write(work, f"rb_{m['key']}.sql", generic_rollback_sql(run, m))))
         merged = {}
         for l in lines:
             merged.update(l)
@@ -797,11 +1075,19 @@ def run_rollback(run: str, psql_file: Callable[[str], str], progress: Callable[[
     for table, fields, extra in (("follow_ups", FOLLOWUP_FIELDS, {}), ("customers", CUSTOMER_FIELDS, extra_c)):
         progress(f"Rolling back new system: {table}")
         sql = rollback_sql(run, table).replace("SET (SELECT_COLUMNS_PLACEHOLDER)", "SET " + _set_clause(fields, extra))
-        lines = [json.loads(l) for l in psql_file(_write(work, f"rb_{table}.sql", sql)).splitlines() if l.startswith("{")]
+        lines = json_lines(psql_file(_write(work, f"rb_{table}.sql", sql)))
         merged = {}
         for l in lines:
             merged.update(l)
         res.append(merged)
+    progress("Rolling back new system: Users")
+    lines = json_lines(psql_file(_write(work, "rb_user.sql", generic_rollback_sql(run, USERS_MODULE))))
+    merged = {}
+    for l in lines:
+        merged.update(l)
+    res.append(merged)
+    progress("Rolling back new system: user links")
+    res.append(_last_json(psql_file(_write(work, "rb_user_links.sql", users_link_rollback_sql(run)))))
     return res
 
 
@@ -811,6 +1097,31 @@ def _write(work: Path, name: str, sql: str) -> str:
     return str(p)
 
 
+def json_lines(text: str) -> list[dict]:
+    """JSON objects printed by psql, one per statement. A value may span several lines
+    (json_agg over rows puts a newline between elements), so a line starting with "{"
+    is joined with the following lines until it parses."""
+    out: list[dict] = []
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        if not lines[i].startswith("{"):
+            i += 1
+            continue
+        buf, j = lines[i], i
+        while True:
+            try:
+                out.append(json.loads(buf))
+                break
+            except json.JSONDecodeError:
+                j += 1
+                if j >= len(lines):
+                    raise
+                buf += "\n" + lines[j]
+        i = j + 1
+    return out
+
+
 def _last_json(text: str) -> dict:
-    lines = [l for l in text.splitlines() if l.startswith("{")]
-    return json.loads(lines[-1]) if lines else {}
+    lines = json_lines(text)
+    return lines[-1] if lines else {}

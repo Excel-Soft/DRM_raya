@@ -30,6 +30,8 @@ import {
 } from "@/components/ui/dialog";
 import { ChevronsUpDown, Check, Loader2 } from "lucide-react";
 import { apiRequest, queryClient } from "@/lib/queryClient";
+import { Skeleton } from "@/components/ui/skeleton";
+import { PerformanceEvaluationForm } from "@/components/performance-evaluation-form";
 import { useToast } from "@/hooks/use-toast";
 
 // ─── Types (match server/services/increment.service.ts shapes) ───────────────
@@ -570,13 +572,18 @@ function DetailModal({
 
   return (
     <Dialog open={!!employeeId} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-w-3xl max-h-[85vh] overflow-y-auto">
+      <DialogContent className="max-w-6xl max-h-[90vh] overflow-y-auto">
         <DialogHeader>
-          <DialogTitle className="text-[15px]">Increment Detail</DialogTitle>
+          <DialogTitle className="text-[15px]">Performance Evaluation</DialogTitle>
         </DialogHeader>
+        {employeeId && startDate && endDate && (
+          <PerformanceEvaluationForm employeeId={employeeId} startDate={startDate} endDate={endDate} />
+        )}
+        <details className="mt-6 border-t pt-4 dark:border-zinc-800">
+        <summary className="cursor-pointer text-[13px] font-semibold text-[#495057] dark:text-zinc-300 mb-3">More Detail</summary>
         {isLoading && (
-          <div className="py-10 text-center text-[13px] text-gray-500">
-            <Loader2 className="inline h-4 w-4 animate-spin mr-2" /> Loading detail...
+          <div className="space-y-2 py-2">
+            {Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} className="h-5 w-full" />)}
           </div>
         )}
         {isError && (
@@ -674,6 +681,7 @@ function DetailModal({
             )}
           </div>
         )}
+        </details>
       </DialogContent>
     </Dialog>
   );

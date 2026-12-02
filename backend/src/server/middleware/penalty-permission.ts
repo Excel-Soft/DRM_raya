@@ -106,12 +106,54 @@ export async function getDepartment(userId: string): Promise<string | null> {
  * voiding someone else's department's penalty is a different, narrower
  * authority than merely being allowed to flag one against them).
  */
+/**
+ * Department managers see their department's team by role, not by users.department
+ * (often empty or a sales value for multi-role staff, and the manager's own department
+ * when an admin is "acting as" the manager). Old-DRM role ids and role keys both count.
+ */
+export const DEPARTMENT_TEAM_ROLES: Record<string, string[]> = {
+  product_posting_manager: ["35", "36", "37", "product_posting_manager", "posting_assistant_manager", "product_posting_executive"],
+  dd_manager: ["39", "40", "41", "dd_manager", "dd_assistant_manager", "dd_executive"],
+  seo_smm_manager: ["34", "38", "seo_smm_manager", "seo_smm_executive"],
+  it_manager: ["45", "46", "it_manager", "it_executive"],
+  software_manager: ["63", "64", "software_manager", "software_executive"],
+};
+
+export async function listDepartmentTeamIds(roleKeys: string[]): Promise<string[]> {
+  const { rows } = await pool.query(
+    `SELECT id::text AS id
+       FROM drm.users
+      WHERE is_active = true
+        -- admins / HODs hold many roles but are not part of a department team
+        AND lower(coalesce(role, '')) NOT IN ('admin', 'super_admin', 'hod', 'super_hod')
+        AND (
+          EXISTS (
+            SELECT 1 FROM unnest(string_to_array(coalesce(role_id, ''), ',')) AS r(v)
+             WHERE lower(btrim(r.v)) = ANY($1::text[])
+          )
+          OR lower(coalesce(role, '')) = ANY($1::text[])
+          OR EXISTS (SELECT 1 FROM unnest(coalesce(roles, '{}'::text[])) AS x(v) WHERE lower(btrim(x.v)) = ANY($1::text[]))
+        )`,
+    [roleKeys],
+  );
+  return rows.map((r: any) => String(r.id));
+}
+
 export async function getAllowedEmployeeIds(req: Request, purpose: "view" | "decide" = "view"): Promise<string[] | null> {
   const myId = getUserId(req);
   if (!myId) return [];
   const role = getActiveRole(req);
   if (isFullAccess(role) || isHr(role)) return null;
   if (purpose === "view" && COMPANY_WIDE_VIEW_ROLES.includes(role)) return null;
+
+  const teamRoles = DEPARTMENT_TEAM_ROLES[role];
+  if (teamRoles) {
+    try {
+      return Array.from(new Set([String(myId), ...(await listDepartmentTeamIds(teamRoles))]));
+    } catch {
+      return [String(myId)];
+    }
+  }
 
   if (isHod(role) || isManagerialRole(role)) {
     const dept = await getDepartment(String(myId));

@@ -271,7 +271,10 @@ export function requireManualInvoiceCreator(options: ManualInvoiceCreatorOptions
       if (roles.has(r)) return next();
     }
 
-    // service_executive is admitted only when the config flag is on.
+    // service_executive is admitted only when the config flag is on. When it is off we must NOT deny
+    // yet: a user who ALSO holds sales_executive (many do) may still create an invoice from their own
+    // HOD-approved quotation below — denying here blocked every such user.
+    let serviceExecDenied = false;
     if (roles.has(ROLES.SERVICE_EXECUTIVE)) {
       let config: GmSalesConfig;
       try {
@@ -280,9 +283,7 @@ export function requireManualInvoiceCreator(options: ManualInvoiceCreatorOptions
         return sendError(res, 503, "CONFIG_UNAVAILABLE", "Workflow configuration is unavailable");
       }
       if (config.serviceExecutiveCanCreateManualInvoice) return next();
-      return auditedDeny(
-        "Service Executive manual invoice creation is disabled (serviceExecutiveCanCreateManualInvoice=false)",
-      );
+      serviceExecDenied = true;
     }
 
     if (roles.has(ROLES.SALES_EXECUTIVE)) {
@@ -312,6 +313,11 @@ export function requireManualInvoiceCreator(options: ManualInvoiceCreatorOptions
       );
     }
 
+    if (serviceExecDenied) {
+      return auditedDeny(
+        "Service Executive manual invoice creation is disabled (serviceExecutiveCanCreateManualInvoice=false)",
+      );
+    }
     return auditedDeny(`Roles [${Array.from(roles).join(", ")}] may not create manual invoices`);
   };
 }

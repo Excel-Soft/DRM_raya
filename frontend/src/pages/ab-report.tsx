@@ -768,6 +768,8 @@ export default function AbReport() {
         queryKey: ["/api/account/dollar-system/list", appliedDateRange],
         queryFn: async () => {
             const url = new URL("/api/account/dollar-system/list", window.location.origin);
+            // Only the Dollar System section data — skips wallet / tabs / liabilities.
+            url.searchParams.append("section", "ab-report");
             if (appliedDateRange.from) url.searchParams.append("startDate", appliedDateRange.from);
             if (appliedDateRange.to) url.searchParams.append("endDate", appliedDateRange.to);
             const res = await fetch(url.toString(), { credentials: "include" });

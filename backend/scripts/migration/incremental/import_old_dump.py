@@ -17,6 +17,8 @@ Modes (one run = one migration_meta.import_runs row):
   check     parse + compare, write the per-table report; no data change
   apply     check, then insert/update table by table (each table in its own transaction)
   rollback  undo an applied run from migration_meta.import_row_history
+  sync      continue a failed apply whose archive part finished: run only the new-system
+            sync (idempotent: rows already synced are skipped, never added twice)
 
 Usage:
   DATABASE_URL=... python3 import_old_dump.py --run-id <uuid> --mode check|apply|rollback [--file dump.sql]
@@ -324,7 +326,7 @@ def run_compare(run_id: str, dump: Path, schema: str, work: Path, only: set[str]
         f = work / f"{b.table}.sql"
         f.write_text(table_sql(schema, b, run_id, apply), encoding="utf-8")
         out = psql("", file=f).strip().splitlines()
-        rep = json.loads([l for l in out if l.startswith("{")][-1])
+        rep = sync_modern.json_lines("\n".join(out))[-1]
         rep["skippedRows"] = b.bad_rows
         tables.append(rep)
         b.path.unlink(missing_ok=True)
@@ -377,7 +379,7 @@ SELECT json_build_object('table', {ql(table)}, 'removed', (SELECT count(*) FROM 
 COMMIT;
 """, encoding="utf-8")
         try:
-            lines = [json.loads(l) for l in psql("", file=sql_file).splitlines() if l.startswith("{")]
+            lines = sync_modern.json_lines(psql("", file=sql_file))
         finally:
             sql_file.unlink(missing_ok=True)
         done.append({"table": table, "restored": lines[0]["restored"], "removed": lines[1]["removed"]})
@@ -389,7 +391,7 @@ COMMIT;
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--run-id", required=True)
-    ap.add_argument("--mode", required=True, choices=["check", "apply", "rollback"])
+    ap.add_argument("--mode", required=True, choices=["check", "apply", "rollback", "sync"])
     ap.add_argument("--file")
     ap.add_argument("--schema", default="legacy_archive")
     ap.add_argument("--tables", help="comma-separated table filter (testing)")
@@ -401,9 +403,9 @@ def main() -> None:
     if not IDENT_RE.match(args.schema):
         raise SystemExit("bad schema name")
     run_id = args.run_id
-    busy = {"check": "checking", "apply": "applying", "rollback": "rolling_back"}[args.mode]
-    final = {"check": "checked", "apply": "applied", "rollback": "rolled_back"}[args.mode]
-    stamp = {"check": "checked_at", "apply": "applied_at", "rollback": "rolled_back_at"}[args.mode]
+    busy = {"check": "checking", "apply": "applying", "rollback": "rolling_back", "sync": "applying"}[args.mode]
+    final = {"check": "checked", "apply": "applied", "rollback": "rolled_back", "sync": "applied"}[args.mode]
+    stamp = {"check": "checked_at", "apply": "applied_at", "rollback": "rolled_back_at", "sync": "applied_at"}[args.mode]
     set_run(run_id, status=busy, error=None)
     work = Path(args.work_dir or tempfile.mkdtemp(prefix=f"drm-import-{run_id[:8]}-"))
     work.mkdir(parents=True, exist_ok=True)
@@ -415,6 +417,16 @@ def main() -> None:
             modern = sync_modern.run_rollback(run_id, run_file, lambda t: progress(run_id, t), work) if sync else []
             report = run_rollback(run_id, args.schema)
             report["modernRollback"] = modern
+        elif args.mode == "sync":
+            # Continue a failed apply: the archive part finished (report mode "apply",
+            # all tables), only the new-system sync is left.
+            out = psql(f"SELECT report FROM migration_meta.import_runs WHERE id = {ql(run_id)}::uuid").strip()
+            report = json.loads(out) if out else None
+            if not report or report.get("mode") != "apply" or "modernSync" in report:
+                raise RuntimeError("Only an import that stopped after the old data was imported can be continued")
+            if not sync:
+                raise RuntimeError("New-system sync is disabled for this schema")
+            report["modernSync"] = sync_modern.run_sync(run_id, run_file, lambda t: progress(run_id, t), work)
         else:
             if not args.file or not Path(args.file).is_file():
                 raise RuntimeError("Dump file not found on the server")

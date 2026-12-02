@@ -1,0 +1,24 @@
+-- Rollback for create-sync-tf-misc.sql
+BEGIN;
+DROP FUNCTION IF EXISTS migration_meta.tf_target_def(jsonb);
+DROP FUNCTION IF EXISTS migration_meta.tf_user_target(jsonb);
+DROP FUNCTION IF EXISTS migration_meta.tf_day_target(jsonb);
+DROP FUNCTION IF EXISTS migration_meta.tf_kwa_record(jsonb);
+DROP FUNCTION IF EXISTS migration_meta.tf_kwa_history(jsonb);
+DROP FUNCTION IF EXISTS migration_meta.tf_posting_data(jsonb);
+DROP FUNCTION IF EXISTS migration_meta.tf_posting_keyword(jsonb);
+DROP FUNCTION IF EXISTS migration_meta.tf_posting_mimg(jsonb);
+DROP FUNCTION IF EXISTS migration_meta.tf_event(jsonb);
+DROP FUNCTION IF EXISTS migration_meta.tf_event_speaker(jsonb);
+DROP FUNCTION IF EXISTS migration_meta.tf_event_menu(jsonb);
+DROP FUNCTION IF EXISTS migration_meta.tf_event_duty(jsonb);
+DROP FUNCTION IF EXISTS migration_meta.tf_event_attendee(jsonb);
+DROP FUNCTION IF EXISTS migration_meta.tf_task_assign(jsonb);
+DROP FUNCTION IF EXISTS migration_meta.tf_it_domain(text, uuid);
+DROP FUNCTION IF EXISTS migration_meta.mig_misc_event(text);
+DROP FUNCTION IF EXISTS migration_meta.mig_misc_usermap(text);
+DROP FUNCTION IF EXISTS migration_meta.mig_misc_user(text);
+DROP FUNCTION IF EXISTS migration_meta.mig_misc_int(text);
+DROP FUNCTION IF EXISTS migration_meta.mig_misc_num(text);
+DROP FUNCTION IF EXISTS migration_meta.mig_misc_ts(text);
+COMMIT;

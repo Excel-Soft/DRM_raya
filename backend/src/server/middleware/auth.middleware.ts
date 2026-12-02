@@ -129,7 +129,16 @@ export async function authMiddleware(req: Request, res: Response, next: NextFunc
     }
 
     // Admin "Force Logout": tokens issued before drm.users.sessions_revoked_at stop working.
-    if (await isTokenRevoked(String(userId), (payload as any).iat)) {
+    // The token itself is valid here; if the DB can't answer (pool / connection timeout)
+    // reply 503 so the client retries — a 401 would log the user out for a DB hiccup.
+    let revoked: boolean;
+    try {
+      revoked = await isTokenRevoked(String(userId), (payload as any).iat);
+    } catch (e) {
+      console.warn(`[AUTH] 503 ${req.method} ${req.originalUrl} reason=revocation-check-failed userId=${userId} message=${(e as Error)?.message ?? "unknown"}`);
+      return res.status(503).json({ error: "The server is busy. Please try again in a moment.", code: "AUTH_CHECK_UNAVAILABLE" });
+    }
+    if (revoked) {
       console.warn(`[AUTH] 401 ${req.method} ${req.originalUrl} reason=session-revoked userId=${userId}`);
       return res.status(401).json({ error: "Your session was ended by admin. Please log in again.", code: "SESSION_REVOKED" });
     }

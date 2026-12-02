@@ -22,6 +22,48 @@ import { DatabaseBackup, FileUp, Loader2, RotateCcw, Search, Trash2, Upload, Che
 const BASE = "/api/admin/legacy-import";
 const CHUNK = 8 * 1024 * 1024;
 const BUSY = ["uploading", "checking", "applying", "rolling_back"];
+// Server-side jobs; only one runs at a time. An upload doesn't block them.
+const JOB_BUSY = ["checking", "applying", "rolling_back"];
+const CHUNK_TIMEOUT_MS = 120_000;
+const CHUNK_ATTEMPTS = 8;
+// An upload whose last chunk is older than this is treated as stopped (resumable).
+const STALLED_MS = 3 * 60_000;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+class UploadError extends Error {}
+
+/** Sends one chunk; retries network errors, time-outs and 5xx. Returns bytes the server now has. */
+async function putChunk(id: string, offset: number, blob: Blob): Promise<number> {
+  let lastProblem = "network problem";
+  for (let attempt = 0; attempt < CHUNK_ATTEMPTS; attempt++) {
+    if (attempt > 0) await sleep(Math.min(30_000, 2_000 * 2 ** (attempt - 1)));
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), CHUNK_TIMEOUT_MS);
+    try {
+      const res = await fetch(`${BASE}/uploads/${id}/chunk?offset=${offset}`, {
+        method: "PUT",
+        headers: { ...getAuthHeader(), "Content-Type": "application/octet-stream" },
+        credentials: "include",
+        body: blob,
+        signal: ctrl.signal,
+      });
+      const body = await res.json().catch(() => ({} as any));
+      if (res.ok && typeof body?.received === "number") return body.received;
+      // Out of order: the server says where it is; continue from there.
+      if (res.status === 409 && typeof body?.received === "number") return body.received;
+      if (res.status < 500 && res.status !== 408 && res.status !== 429) {
+        throw new UploadError(body?.error || `Upload failed (${res.status})`);
+      }
+      lastProblem = body?.error || `server error ${res.status}`;
+    } catch (e: any) {
+      if (e instanceof UploadError) throw e;
+      lastProblem = e?.name === "AbortError" ? "the server did not answer in time" : "network problem";
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new UploadError(`Upload stopped (${lastProblem}). Click Resume on the import and choose the same file to continue.`);
+}
 
 type Totals = {
   dumpRows?: number; new?: number; changed?: number; same?: number;
@@ -29,10 +71,11 @@ type Totals = {
   restored?: number; removed?: number;
 };
 type Run = {
+  receivedBytes?: number; lastChunkAt?: string | null;
   id: string; fileName: string; fileSize: string | number; status: string; progress: string | null;
   error: string | null; createdAt: string; checkedAt: string | null; appliedAt: string | null;
   rolledBackAt: string | null; totals: Totals | null; reportMode: string | null;
-  createdByName: string | null; appliedByName: string | null; hasChanges?: boolean;
+  createdByName: string | null; appliedByName: string | null; hasChanges?: boolean; canContinue?: boolean;
 };
 type ModernModule = {
   module?: string; label?: string; table?: string; newInArchive?: number; inserted?: number; insertedPrivate?: number;
@@ -82,17 +125,26 @@ export default function LegacyImportPage() {
   const { toast } = useToast();
   const fileRef = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState<File | null>(null);
-  const [upload, setUpload] = useState<{ pct: number; name: string } | null>(null);
+  const [upload, setUpload] = useState<{ pct: number; name: string; id?: string } | null>(null);
+  const resumeRef = useRef<HTMLInputElement>(null);
+  const [resumeRun, setResumeRun] = useState<Run | null>(null);
   const [viewId, setViewId] = useState<string | null>(null);
-  const [confirm, setConfirm] = useState<{ run: Run; action: "apply" | "rollback" | "discard" } | null>(null);
+  const [confirm, setConfirm] = useState<{ run: Run; action: "apply" | "rollback" | "discard" | "continue" } | null>(null);
 
   const runsQuery = useQuery<Run[]>({
     queryKey: [`${BASE}/runs`],
     queryFn: () => call("GET", `${BASE}/runs`),
-    refetchInterval: (q) => ((q.state.data ?? []).some((r) => BUSY.includes(r.status)) ? 3000 : false),
+    refetchInterval: (q) => ((q.state.data ?? []).some((r) => JOB_BUSY.includes(r.status) || (r.status === "uploading" && !isStalled(r))) ? 3000 : false),
   });
   const runs = runsQuery.data ?? [];
-  const anyBusy = runs.some((r) => BUSY.includes(r.status)) || !!upload;
+  const jobBusy = runs.some((r) => JOB_BUSY.includes(r.status));
+  const anyBusy = jobBusy || !!upload;
+  // Uploading on the server but not from this tab, and no chunk for a while -> stopped.
+  function isStalled(r: Run) {
+    if (r.status !== "uploading" || upload?.id === r.id) return false;
+    const last = r.lastChunkAt ? new Date(r.lastChunkAt).getTime() : new Date(r.createdAt).getTime();
+    return Date.now() - last > STALLED_MS;
+  }
 
   const actionMutation = useMutation({
     mutationFn: ({ id, action }: { id: string; action: string }) => call("POST", `${BASE}/runs/${id}/${action}`),
@@ -100,33 +152,52 @@ export default function LegacyImportPage() {
     onError: (e: any) => toast({ title: "Action failed", description: e?.message, variant: "destructive" }),
   });
 
+  /** Sends file from byte `start` to the end, then asks the server to check it. */
+  const sendFile = async (id: string, f: File, start: number) => {
+    let offset = start;
+    let stuck = 0;
+    setUpload({ pct: Math.floor((offset / f.size) * 100), name: f.name, id });
+    while (offset < f.size) {
+      const received = await putChunk(id, offset, f.slice(offset, offset + CHUNK));
+      if (received <= offset) {
+        if (++stuck > 3) throw new UploadError("The server is not accepting this file. Delete the import and upload again.");
+      } else stuck = 0;
+      offset = received;
+      setUpload({ pct: Math.min(100, Math.floor((offset / f.size) * 100)), name: f.name, id });
+    }
+    await call("POST", `${BASE}/uploads/${id}/complete`);
+    toast({ title: "File uploaded", description: "Checking it against the old data now. Nothing is changed until you click Import." });
+  };
+
   const startUpload = async () => {
     if (!file) return;
     try {
       setUpload({ pct: 0, name: file.name });
       const { id } = await call("POST", `${BASE}/uploads`, { fileName: file.name, fileSize: file.size });
-      for (let offset = 0; offset < file.size; offset += CHUNK) {
-        const blob = file.slice(offset, offset + CHUNK);
-        let ok = false;
-        for (let attempt = 0; attempt < 3 && !ok; attempt++) {
-          const res = await fetch(`${BASE}/uploads/${id}/chunk?offset=${offset}`, {
-            method: "PUT",
-            headers: { ...getAuthHeader(), "Content-Type": "application/octet-stream" },
-            credentials: "include",
-            body: blob,
-          });
-          if (res.ok) ok = true;
-          else if (attempt === 2) {
-            const body = await res.json().catch(() => ({}));
-            throw new Error(body?.error || `Upload failed (${res.status})`);
-          }
-        }
-        setUpload({ pct: Math.min(100, Math.round(((offset + blob.size) / file.size) * 100)), name: file.name });
-      }
-      await call("POST", `${BASE}/uploads/${id}/complete`);
-      toast({ title: "File uploaded", description: "Checking it against the old data now. Nothing is changed until you click Import." });
+      await sendFile(id, file, 0);
       setFile(null);
       if (fileRef.current) fileRef.current.value = "";
+    } catch (e: any) {
+      toast({ title: "Upload failed", description: e?.message, variant: "destructive" });
+    } finally {
+      setUpload(null);
+      qc.invalidateQueries({ queryKey: [`${BASE}/runs`] });
+    }
+  };
+
+  // Resume a stopped upload: the admin picks the same file again and it continues
+  // from the bytes the server already has.
+  const resumeUpload = async (run: Run, f: File) => {
+    if (f.name !== run.fileName || f.size !== Number(run.fileSize)) {
+      toast({
+        title: "Not the same file",
+        description: `Choose ${run.fileName} (${mb(run.fileSize)}). The selected file is ${f.name} (${mb(f.size)}).`,
+        variant: "destructive",
+      });
+      return;
+    }
+    try {
+      await sendFile(run.id, f, Number(run.receivedBytes ?? 0));
     } catch (e: any) {
       toast({ title: "Upload failed", description: e?.message, variant: "destructive" });
     } finally {
@@ -156,7 +227,7 @@ export default function LegacyImportPage() {
             <li>Export the old DRM MySQL database (phpMyAdmin → Export → SQL) and upload the <b>.sql</b> file here.</li>
             <li>The server compares it with the old data already in the new system and shows a report: <b>new</b> rows, <b>changed</b> rows (e.g. payment status) and rows that are the same. Nothing is changed yet.</li>
             <li>Review the report, then click <b>Import</b>. New rows are added and changed rows are updated; the same rows are never added twice.</li>
-            <li>The new system's copies are updated too: <b>Customers</b> (incl. Private pool owner and last follow-up), <b>Follow-ups</b>, <b>Attendance</b>, <b>Task logs / links</b> and <b>Invoices, payments, quotations</b>. A field edited in the new app is never overwritten — it is listed as a conflict.</li>
+            <li>The new system's copies are updated too: <b>Users</b>, <b>Customers</b> (incl. contacts, Private pool owner and last follow-up), <b>Follow-ups &amp; follow-up services</b>, <b>Leads</b>, <b>Meetings</b>, <b>Complaints</b>, <b>GM entries</b> (incl. installments, Temp / Refund GM, GM accounts, cash, dollar pay, VAS commission), <b>Projects &amp; task assignments</b>, <b>Attendance</b>, <b>Leave, overtime, penalties, loans / advance salary, donations</b>, <b>Expenses &amp; cheques</b>, <b>Targets &amp; KWA</b>, <b>Product posting</b>, <b>Events</b>, <b>IT domains</b>, <b>Service pool</b> and <b>Invoices, payments, quotations</b>. Nothing is added twice; a field edited in the new app is never overwritten — it is listed as a conflict.</li>
             <li>If something looks wrong, <b>Rollback</b> puts every row back exactly as it was before that import.</li>
           </ol>
           <div className="flex flex-wrap items-center gap-3">
@@ -183,9 +254,22 @@ export default function LegacyImportPage() {
               <p className="text-xs text-slate-500">Keep this page open until the upload finishes.</p>
             </div>
           )}
-          {anyBusy && !upload && (
+          {jobBusy && !upload && (
             <p className="text-xs text-amber-700">An import job is running. A new upload can start when it finishes.</p>
           )}
+          <input
+            ref={resumeRef}
+            type="file"
+            accept=".sql"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              const run = resumeRun;
+              e.target.value = "";
+              setResumeRun(null);
+              if (f && run) resumeUpload(run, f);
+            }}
+          />
         </CardContent>
       </Card>
 
@@ -214,7 +298,8 @@ export default function LegacyImportPage() {
                   <TableRow><TableCell colSpan={7} className="py-8 text-center text-slate-500">No imports yet.</TableCell></TableRow>
                 ) : runs.map((r) => {
                   const st = STATUS[r.status] ?? { label: r.status, cls: "bg-slate-100" };
-                  const busy = BUSY.includes(r.status);
+                  const stalled = isStalled(r);
+                  const busy = BUSY.includes(r.status) && !stalled;
                   const t = r.totals ?? {};
                   const isRollback = r.reportMode === "rollback";
                   return (
@@ -225,9 +310,14 @@ export default function LegacyImportPage() {
                       </TableCell>
                       <TableCell className="whitespace-nowrap">{when(r.createdAt)}</TableCell>
                       <TableCell>
-                        <Badge className={`${st.cls} font-semibold shadow-none`}>
-                          {busy && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}{st.label}
+                        <Badge className={`${stalled ? "bg-orange-100 text-orange-800" : st.cls} font-semibold shadow-none`}>
+                          {busy && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}{stalled ? "Upload stopped" : st.label}
                         </Badge>
+                        {stalled && (
+                          <div className="mt-1 max-w-[260px] text-xs text-slate-500">
+                            {mb(r.receivedBytes)} of {mb(r.fileSize)} received ({Math.floor((Number(r.receivedBytes ?? 0) / Number(r.fileSize || 1)) * 100)}%). Click Resume and choose the same file.
+                          </div>
+                        )}
                         {busy && r.progress && <div className="mt-1 max-w-[260px] text-xs text-slate-500">{r.progress}</div>}
                         {r.status === "failed" && r.error && <div className="mt-1 max-w-[320px] text-xs text-red-600">{r.error}</div>}
                         {r.status === "applied" && <div className="mt-1 text-xs text-slate-500">{when(r.appliedAt)}{r.appliedByName ? ` · ${r.appliedByName}` : ""}</div>}
@@ -242,13 +332,25 @@ export default function LegacyImportPage() {
                               <Search className="mr-1 h-3.5 w-3.5" />Report
                             </Button>
                           )}
+                          {stalled && (
+                            <Button size="sm" className="h-8 bg-emerald-600 hover:bg-emerald-700" disabled={!!upload}
+                              onClick={() => { setResumeRun(r); resumeRef.current?.click(); }}>
+                              <Upload className="mr-1 h-3.5 w-3.5" />Resume
+                            </Button>
+                          )}
                           {r.status === "checked" && (
                             <Button size="sm" className="h-8 bg-emerald-600 hover:bg-emerald-700" disabled={anyBusy}
                               onClick={() => setConfirm({ run: r, action: "apply" })}>
                               <CheckCircle2 className="mr-1 h-3.5 w-3.5" />Import
                             </Button>
                           )}
-                          {["failed", "rolled_back", "uploaded"].includes(r.status) && (
+                          {r.canContinue && (
+                            <Button size="sm" className="h-8 bg-emerald-600 hover:bg-emerald-700" disabled={anyBusy}
+                              onClick={() => setConfirm({ run: r, action: "continue" })}>
+                              <CheckCircle2 className="mr-1 h-3.5 w-3.5" />Continue import
+                            </Button>
+                          )}
+                          {["failed", "rolled_back", "uploaded"].includes(r.status) && !r.canContinue && (
                             <Button size="sm" variant="outline" className="h-8" disabled={anyBusy}
                               onClick={() => actionMutation.mutate({ id: r.id, action: "check" })}>
                               <FileUp className="mr-1 h-3.5 w-3.5" />Check again
@@ -283,7 +385,7 @@ export default function LegacyImportPage() {
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              {confirm?.action === "apply" ? "Import this data?" : confirm?.action === "rollback" ? "Roll back this import?" : "Delete this file?"}
+              {confirm?.action === "apply" ? "Import this data?" : confirm?.action === "continue" ? "Continue this import?" : confirm?.action === "rollback" ? "Roll back this import?" : "Delete this file?"}
             </AlertDialogTitle>
             <AlertDialogDescription asChild>
               <div className="space-y-2 text-sm">
@@ -291,6 +393,12 @@ export default function LegacyImportPage() {
                   <>
                     <p><b>{n(confirm.run.totals?.new)}</b> new rows will be added and <b>{n(confirm.run.totals?.changed)}</b> changed rows will be updated. {n(confirm.run.totals?.same)} rows are the same and will be skipped.</p>
                     <p>Every updated row keeps its previous version, so this can be rolled back.</p>
+                  </>
+                )}
+                {confirm?.action === "continue" && (
+                  <>
+                    <p>The old data of this file is already imported. This finishes the step that stopped: updating the new system's copies (users, customers, follow-ups, GM entries and the rest).</p>
+                    <p>Rows that were already updated are skipped, so nothing is added twice. It can still be rolled back.</p>
                   </>
                 )}
                 {confirm?.action === "rollback" && (
@@ -303,10 +411,10 @@ export default function LegacyImportPage() {
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction
-              className={confirm?.action === "apply" ? "bg-emerald-600 hover:bg-emerald-700" : "bg-red-600 hover:bg-red-700"}
+              className={confirm?.action === "apply" || confirm?.action === "continue" ? "bg-emerald-600 hover:bg-emerald-700" : "bg-red-600 hover:bg-red-700"}
               onClick={() => { if (confirm) actionMutation.mutate({ id: confirm.run.id, action: confirm.action }); setConfirm(null); }}
             >
-              {confirm?.action === "apply" ? "Import" : confirm?.action === "rollback" ? "Rollback" : "Delete"}
+              {confirm?.action === "apply" ? "Import" : confirm?.action === "continue" ? "Continue import" : confirm?.action === "rollback" ? "Rollback" : "Delete"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

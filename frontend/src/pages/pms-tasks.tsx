@@ -5,6 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { CalendarIcon, Play, ArrowUpCircle, Clock, PlayCircle, Eye, Plus, Briefcase, Download, FileText, TimerReset, Upload, Paperclip } from "lucide-react";
 import { roleCanExecutePmsTasks, roleCanAssignPmsTasks } from "@/lib/pms-task-permissions";
+import { PredefineTaskModal, PredefinedTaskTitleInput, templateDepartmentOf } from "@/components/predefined-tasks";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
@@ -130,6 +131,7 @@ export default function PmsTasks() {
     const NEW_TASK_INITIAL_STATE = { title: "", description: "", assignedToUserId: "unassigned", priority: "Medium", dueDate: "", duration: "" };
     const [isAddTaskFormOpen, setIsAddTaskFormOpen] = useState(false);
     const [newTaskForm, setNewTaskForm] = useState(NEW_TASK_INITIAL_STATE);
+    const [isPredefineModalOpen, setIsPredefineModalOpen] = useState(false);
 
     const [elapsedTimes, setElapsedTimes] = useState<Record<string, number>>({});
     const [tickerBaselines, setTickerBaselines] = useState<Record<string, { serverElapsed: number; capturedAtLocal: number }>>({});
@@ -183,7 +185,8 @@ export default function PmsTasks() {
 
     const { data: taskMeta } = useQuery<{ users: { id: string; name: string | null }[] }>({
         queryKey: ["/api/pms/tasks/meta"],
-        enabled: isDetailsModalOpen,
+        // The Add Task form (Assign To) needs it too, not only the details modal.
+        enabled: isDetailsModalOpen || isAddTaskFormOpen,
         queryFn: async () => apiRequestJson("GET", "/api/pms/tasks/meta"),
     });
 
@@ -344,6 +347,10 @@ export default function PmsTasks() {
     };
 
     const selectedProjectInfo = projects.find(p => p.id === selectedProjectId);
+    // Department whose predefined tasks the Add Task title lists (PP projects may only carry the invoice flag).
+    const selectedProjectTemplateDept = templateDepartmentOf(
+        (selectedProjectInfo as any)?.departmentType || ((selectedProjectInfo as any)?.isProductPosting ? "PRODUCT_POSTING" : ""),
+    );
 
     // Enforce one-active-timer-at-a-time on the client before hitting the backend
     const handleToggleTimer = (task: any) => {
@@ -640,14 +647,29 @@ export default function PmsTasks() {
                                 {selectedProjectInfo?.company || "PROJECT"} - TASKS
                             </h2>
                             {canAssignTasks && (
-                                <button
-                                    onClick={() => setIsAddTaskFormOpen((v) => !v)}
-                                    className="flex items-center gap-1.5 bg-[#00a65a] hover:bg-[#008d4c] text-white px-3 py-1.5 rounded text-[12px] font-bold"
-                                >
-                                    <Plus className="h-3 w-3" />
-                                    Add Task
-                                </button>
+                                <div className="flex items-center gap-2">
+                                    <button
+                                        onClick={() => setIsPredefineModalOpen(true)}
+                                        className="flex items-center gap-1.5 border border-[#00a65a] text-[#00a65a] hover:bg-emerald-50 px-3 py-1.5 rounded text-[12px] font-bold dark:hover:bg-zinc-800"
+                                        data-testid="button-predefine-task"
+                                    >
+                                        <Plus className="h-3 w-3" />
+                                        Predefine Task
+                                    </button>
+                                    <button
+                                        onClick={() => setIsAddTaskFormOpen((v) => !v)}
+                                        className="flex items-center gap-1.5 bg-[#00a65a] hover:bg-[#008d4c] text-white px-3 py-1.5 rounded text-[12px] font-bold"
+                                    >
+                                        <Plus className="h-3 w-3" />
+                                        Add Task
+                                    </button>
+                                </div>
                             )}
+                            <PredefineTaskModal
+                                open={isPredefineModalOpen}
+                                onOpenChange={setIsPredefineModalOpen}
+                                defaultDepartment={selectedProjectTemplateDept}
+                            />
                         </div>
 
                         <div className="flex-1 overflow-y-auto p-4 md:p-6 custom-scrollbar">
@@ -656,12 +678,19 @@ export default function PmsTasks() {
                                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                     <div className="space-y-1.5 md:col-span-2">
                                         <label className="text-[13px] font-bold text-gray-600 dark:text-zinc-300">Task Title *</label>
-                                        <Input
+                                        {/* Predefined tasks of this project's department fill time + detail; a custom title still works. */}
+                                        <PredefinedTaskTitleInput
                                             value={newTaskForm.title}
-                                            onChange={(e) => setNewTaskForm((f) => ({ ...f, title: e.target.value }))}
-                                            placeholder="e.g., Design homepage banner"
-                                            className="h-10 text-[13px] border-gray-200 dark:border-zinc-800"
-                                            data-testid="input-new-task-title"
+                                            onChange={(v) => setNewTaskForm((f) => ({ ...f, title: v }))}
+                                            onPick={(t) =>
+                                                setNewTaskForm((f) => ({
+                                                    ...f,
+                                                    title: t.name,
+                                                    duration: t.time ? String(t.time) : f.duration,
+                                                    description: t.detail || f.description,
+                                                }))
+                                            }
+                                            department={selectedProjectTemplateDept}
                                         />
                                     </div>
                                     <div className="space-y-1.5">

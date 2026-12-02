@@ -1,6 +1,9 @@
 import { createRoot } from "react-dom/client";
 import App from "./App";
 import "./index.css";
+import { installChunkReloadHandler } from "./lib/chunk-reload";
+
+installChunkReloadHandler();
 
 // Global fetch wrapper to ensure auth headers + credentials on all requests
 if (typeof window !== "undefined" && typeof window.fetch === "function") {

@@ -302,12 +302,15 @@ export default function CreateInvoice() {
                       // re-deriving it here.
                       const lineTotalUsd =
                           it.itemTotal != null ? Number(it.itemTotal) : (Number(it.unitPrice) || 0) * (Number(it.quantity) || 1);
+                      // Show the real breakdown: Unit Price = per-unit dollar price, Quantity = count
+                      // (unit price x quantity = line total, so the grand total is unchanged).
+                      const qty = Number(it.quantity) > 0 ? Number(it.quantity) : 1;
                       return {
                           id: Math.random().toString(36).substr(2, 9),
                           productId: it.productId || "",
                           detail: it.detail || "",
-                          unitPrice: 1,
-                          quantity: lineTotalUsd,
+                          unitPrice: Math.round((lineTotalUsd / qty) * 100) / 100,
+                          quantity: qty,
                           totalPkr: lineTotalUsd * qRate,
                           discount: 0,
                       };
@@ -641,8 +644,13 @@ export default function CreateInvoice() {
                                             updateItemProduct={(itemId: string, productId: string, selectedProduct: any) => {
                                                 setItems(items.map(it => {
                                                     if (it.id === itemId) {
-                                                        const quantity = selectedProduct ? Number(selectedProduct.price || 0) : (it.quantity > 0 ? it.quantity : 1);
-                                                        const unitPrice = 1;
+                                                        // Unit Price = product's dollar price, Quantity = 1. "Xlserp - Free Website"
+                                                        // keeps its old quantity-based formula (quantity / 90 x 25600).
+                                                        const isXlserpPick = selectedProduct?.name === 'Xlserp - Free Website';
+                                                        const quantity = isXlserpPick
+                                                            ? Number(selectedProduct.price || 0)
+                                                            : (selectedProduct ? 1 : (it.quantity > 0 ? it.quantity : 1));
+                                                        const unitPrice = isXlserpPick ? 1 : (selectedProduct ? Number(selectedProduct.price || 0) : it.unitPrice);
                                                         return {
                                                             ...it,
                                                             productId,

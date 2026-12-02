@@ -11,6 +11,7 @@ import { apiRequestJson } from "@/lib/queryClient";
 import { normalizeTaskLinkKey } from "@/lib/task-link-utils";
 import { departmentTypeInQaPipeline, departmentTypeMatchesFamily } from "@/lib/project-department-variants";
 import { useToast } from "@/hooks/use-toast";
+import { PpCompleteTaskModal, type PpCompleteTaskTarget } from "@/components/pp-complete-task-modal";
 
 interface TaskStatusHistoryRecord {
     id: string;
@@ -31,6 +32,9 @@ interface TaskStatusHistoryRecord {
     linkApprovedQty?: number;
     linkTotalQty?: number;
     linkPendingQty?: number;
+    linkSentQty?: number;
+    linkRejectedQty?: number;
+    qaLinkRevise?: boolean;
     task?: { id: string; title: string | null } | null;
     user?: { id: string; name: string | null } | null;
 }
@@ -248,7 +252,11 @@ export default function PmsTaskHistory() {
 
     const { data: userData } = useQuery({ queryKey: ["/api/auth/me"] });
     const userRoleName = (sessionStorage.getItem("userRole") || "").toLowerCase().replace(/\s+/g, "_");
-    const currentRole = ((userData as any)?.role || userRoleName).toLowerCase();
+    const currentRole = ((userData as any)?.activeRoleId || (userData as any)?.role || userRoleName).toLowerCase();
+    // Product Posting: an executive's submission is auto-approved into Completed Projects, so its
+    // manager has no "Pending My Review" queue — the review is the Send to QA modal below.
+    const isProductPostingManager = currentRole.startsWith("product_posting") || currentRole.startsWith("posting_");
+    const [ppCompleteTarget, setPpCompleteTarget] = useState<PpCompleteTaskTarget>(null);
     // QA / Verification are "manager" roles but they must not see the
     // department manager's READY_FOR_QA "Pending My Review" queue — that
     // only opens after Manager approve + Send to QA / Send to Verification.
@@ -394,7 +402,9 @@ export default function PmsTaskHistory() {
 
     const history = useMemo(() => {
         return (historyRecords || []).map((record, idx) => {
-            const userName = record.user?.name || "Unknown";
+            // Name column = the team member who did the task (assignee), not whoever made the
+            // last status change (e.g. the manager who approved / sent it to QA).
+            const userName = (record as any).assigneeName || record.user?.name || "Unknown";
 
             // `notes` is sometimes a plain remark, sometimes a JSON blob like
             // {"links": [...]} written by the submission/complete-task flows.
@@ -406,7 +416,13 @@ export default function PmsTaskHistory() {
             if (record.notes) {
                 try {
                     const parsed = JSON.parse(record.notes);
-                    if (parsed.qaReturn) {
+                    if (parsed.managerComplete) {
+                        detailText = parsed.stage ? `Sent to QA · Stage: ${parsed.stage}` : "Sent to QA";
+                    } else if (parsed.autoManagerApproved) {
+                        detailText = "Auto-approved";
+                    } else if (parsed.managerChanging) {
+                        detailText = parsed.reason ? `Changing: ${parsed.reason}` : "Sent back for changes";
+                    } else if (parsed.qaReturn) {
                         detailText = parsed.reason ? `QA Return: ${parsed.reason}` : "QA Returned Project";
                     } else if (parsed.verificationReturn) {
                         detailText = parsed.reason ? `Verification Return: ${parsed.reason}` : "Verification Returned Project";
@@ -472,12 +488,15 @@ export default function PmsTaskHistory() {
                 isQaReturn,
                 isChanging,
                 project: record.task?.title || "—",
+                projectName: (record as any).projectName || null,
+                taskTitle: (record as any).taskTitle || record.task?.title || null,
+                taskDetail: (record as any).taskDetail || null,
                 taskDesc: record.fromStatus
                     ? `${record.fromStatus} → ${record.toStatus ?? ""}`
                     : record.toStatus ?? "",
                 detail: detailText,
-                free: "",
-                taskTime: "",
+                free: (record as any).freeToday != null ? String((record as any).freeToday) : "",
+                taskTime: (record as any).allocatedMinutes ? formatDuration(Number((record as any).allocatedMinutes)) : "",
                 status: record.toStatus || "",
                 run: "",
                 spent: formatDuration(record.timeSpentMinutes || 0),
@@ -492,6 +511,9 @@ export default function PmsTaskHistory() {
                 linkApprovedQty: Number(record.linkApprovedQty) || 0,
                 linkTotalQty: Number(record.linkTotalQty) || 0,
                 linkPendingQty: Number(record.linkPendingQty) || 0,
+                linkSentQty: Number(record.linkSentQty) || 0,
+                linkRejectedQty: Number(record.linkRejectedQty) || 0,
+                qaLinkRevise: record.qaLinkRevise === true,
             };
         });
     }, [historyRecords]);
@@ -555,7 +577,7 @@ export default function PmsTaskHistory() {
             {/* Pending My Review — department managers only (not QA / VM).
                 Sequence: Executive submit → Manager approve → Manager Send to QA
                 → QA → VM. Backend returns [] for QA/Verification roles too. */}
-            {isManager && (
+            {isManager && !isProductPostingManager && (
                 <Card className="border-t-4 border-t-[#008d4c] shadow-sm mb-6">
                     <CardHeader className="pb-2 flex flex-row items-center gap-2">
                         <ClipboardCheck className="w-4 h-4 text-[#008d4c]" />
@@ -805,9 +827,9 @@ export default function PmsTaskHistory() {
                                         </div>
                                     </td>
                                     <td className="px-4 py-3">
-                                        <div className="flex items-center gap-3">
-                                            <img src={row.avatar} alt="avatar" className="w-[30px] h-[30px] rounded-full object-cover shadow-sm bg-gray-100 dark:bg-zinc-900" />
-                                            <span className="text-[13px] text-[#495057] dark:text-zinc-400">{row.name}</span>
+                                        <div className="flex items-center gap-2 max-w-[150px]">
+                                            <img src={row.avatar} alt="avatar" className="w-[28px] h-[28px] shrink-0 rounded-full object-cover shadow-sm bg-gray-100 dark:bg-zinc-900" />
+                                            <span className="text-[12.5px] text-[#495057] dark:text-zinc-400 whitespace-normal leading-tight break-words" title={row.name}>{row.name}</span>
                                         </div>
                                     </td>
                                     <td className="px-4 py-3">
@@ -822,8 +844,12 @@ export default function PmsTaskHistory() {
                                     <td className="px-4 py-3">
                                         <div className="flex items-start gap-2 py-1">
                                             <div className="flex flex-col">
-                                                <span className="text-[14px] font-bold text-[#343a40] leading-tight dark:text-zinc-100">{row.project}</span>
-                                                <span className="text-[11.5px] font-semibold text-[#6c757d] mt-1"><span className="opacity-80">Task:</span> {row.taskDesc}</span>
+                                                <span className="text-[14px] font-bold text-[#343a40] leading-tight dark:text-zinc-100">{row.projectName || row.project}</span>
+                                                <span className="text-[11.5px] font-semibold text-[#6c757d] mt-1"><span className="opacity-80">Task:</span> {row.taskTitle || row.project}</span>
+                                                <span className="text-[11.5px] font-semibold text-[#878a99] whitespace-normal max-w-[260px]">
+                                                    <span className="opacity-80">Detail:</span> {row.taskDetail ? (row.taskDetail.length > 80 ? `${row.taskDetail.slice(0, 80)}…` : row.taskDetail) : "N/A"}
+                                                </span>
+                                                <span className="text-[11px] font-semibold text-[#adb5bd] mt-0.5"><span className="opacity-80">Status:</span> {row.taskDesc}</span>
                                                 {row.detail ? (
                                                     <span className="text-[11.5px] font-semibold text-[#878a99] line-clamp-2 max-w-[220px]">
                                                         <span className="opacity-80">Detail:</span> {row.detail.length > 80 ? `${row.detail.slice(0, 80)}…` : row.detail}
@@ -881,14 +907,18 @@ export default function PmsTaskHistory() {
                                     <td className="px-4 py-3 text-center">
                                         <span
                                             className={`inline-flex text-white text-[10.5px] px-2.5 py-1 rounded-[4px] font-bold shadow-sm leading-none ${
-                                                row.isChanging
+                                                row.qaLinkRevise
+                                                    ? "bg-orange-500"
+                                                    : row.isChanging
                                                     ? "bg-amber-500"
                                                     : row.status === "Blocked"
                                                       ? "bg-rose-500"
                                                       : "bg-[#2bc18c]"
                                             }`}
                                         >
-                                            {row.isChanging && row.status !== "Blocked" ? "Changing" : row.status}
+                                            {row.qaLinkRevise
+                                                ? "QA Link Revise"
+                                                : row.isChanging && row.status !== "Blocked" ? "Changing" : row.status}
                                         </span>
                                     </td>
                                     <td className="px-4 py-3 text-center">
@@ -945,6 +975,18 @@ export default function PmsTaskHistory() {
                                                     Send to Verification
                                                 </Button>
                                             )
+                                        ) : row.qaLinkRevise ? (
+                                            <div className="inline-flex flex-col items-center gap-1">
+                                                <span className="text-[11px] font-bold text-orange-600" title="QA rejected these links — fix and resubmit them">
+                                                    {row.linkRejectedQty} link(s) rejected by QA
+                                                </span>
+                                                <a
+                                                    href="/product-posting/manager"
+                                                    className="h-7 inline-flex items-center px-3 rounded text-[11px] font-semibold border border-orange-400 text-orange-600 bg-orange-50 hover:bg-orange-100"
+                                                >
+                                                    Fix Rejected Links
+                                                </a>
+                                            </div>
                                         ) : row.sentToQaAt ? (
                                             <span
                                                 className="inline-flex items-center justify-center gap-1 text-[11px] font-bold text-emerald-600"
@@ -954,20 +996,21 @@ export default function PmsTaskHistory() {
                                             </span>
                                         ) : (() => {
                                             // Product Posting: whole-task Send to QA stays locked
-                                            // until every submitted link is QA-approved.
+                                            // until every submitted link has been sent to QA.
                                             const isProductPosting = departmentTypeMatchesFamily(
                                                 row.departmentType,
                                                 "product_posting",
                                             );
                                             const linkTotal = Number(row.linkTotalQty) || 0;
                                             const linkApproved = Number(row.linkApprovedQty) || 0;
-                                            const linkPending = Number(row.linkPendingQty) || Math.max(0, linkTotal - linkApproved);
-                                            const linksReady = !isProductPosting || (linkTotal > 0 && linkPending === 0);
+                                            const linkSent = Number(row.linkSentQty) || 0;
+                                            const linkUnsent = Math.max(0, linkTotal - linkSent);
+                                            const linksReady = !isProductPosting || (linkTotal > 0 && linkUnsent === 0);
                                             return (
                                                 <div className="inline-flex flex-col items-center gap-1">
                                                     {isProductPosting && (
-                                                        <span className="text-[11px] font-bold tabular-nums" title="QA-approved links / total links">
-                                                            <span className="text-emerald-600">{linkApproved}</span>
+                                                        <span className="text-[11px] font-bold tabular-nums" title={`Links sent to QA / total links (${linkApproved} approved by QA)`}>
+                                                            <span className="text-emerald-600">{linkSent}</span>
                                                             <span className="text-gray-400 mx-0.5">/</span>
                                                             <span className="text-red-600">{linkTotal}</span>
                                                         </span>
@@ -983,13 +1026,17 @@ export default function PmsTaskHistory() {
                                                         onClick={() => {
                                                             if (!linksReady) {
                                                                 toast({
-                                                                    title: "Links pending QA approval",
+                                                                    title: "Links not sent to QA yet",
                                                                     description:
                                                                         linkTotal === 0
-                                                                            ? "No links submitted yet. All Product Posting links must be QA-approved before Send to QA."
-                                                                            : `${linkPending} of ${linkTotal} link(s) still pending QA approval. Approve all links first.`,
+                                                                            ? "No links submitted yet. All Product Posting links must be sent to QA before Send to QA."
+                                                                            : `${linkUnsent} of ${linkTotal} link(s) not sent to QA yet. Send all links to QA first.`,
                                                                     variant: "destructive",
                                                                 });
+                                                                return;
+                                                            }
+                                                            if (isProductPosting) {
+                                                                setPpCompleteTarget({ taskId: String(row.taskId), company: row.company, project: row.projectName || row.project });
                                                                 return;
                                                             }
                                                             sendToQaMutation.mutate(row.taskId);
@@ -1035,6 +1082,12 @@ export default function PmsTaskHistory() {
                 </div>
             </div>
 
+
+            <PpCompleteTaskModal
+                target={ppCompleteTarget}
+                onClose={() => setPpCompleteTarget(null)}
+                onDone={() => queryClient.invalidateQueries({ queryKey: [TASK_HISTORY_KEY] })}
+            />
 
             {/* Reject reason — required before a Pending My Review task can be
                 sent back (Blocked) to its executive for rework. */}

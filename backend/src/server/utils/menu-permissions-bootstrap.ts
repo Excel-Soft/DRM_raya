@@ -77,6 +77,24 @@ export async function ensureMenuPermissionsTable(client: PoolClient): Promise<vo
     `);
 }
 
+/**
+ * Run a one-time sub-URL backfill. Without this the backfill re-ran on every
+ * GET /api/drm/permissions and re-added items an admin had removed in the
+ * DRM Permission screen (e.g. "Team Workspace → work-spaces" under PMS).
+ */
+async function runMenuBackfillOnce(client: PoolClient, key: string, fn: () => Promise<void>): Promise<void> {
+    await client.query(`
+        CREATE TABLE IF NOT EXISTS drm.menu_permission_backfills (
+            key text PRIMARY KEY,
+            applied_at timestamptz NOT NULL DEFAULT now()
+        );
+    `);
+    const done = await client.query(`SELECT 1 FROM drm.menu_permission_backfills WHERE key = $1`, [key]);
+    if (done.rows.length) return;
+    await fn();
+    await client.query(`INSERT INTO drm.menu_permission_backfills (key) VALUES ($1) ON CONFLICT DO NOTHING`, [key]);
+}
+
 const PMS_SUB_URL_ITEMS = [
     "Task System → pms-task-create",
     "Project Report → pms-projects",
@@ -91,6 +109,10 @@ const PMS_SUB_URL_ITEMS = [
 
 /** Keep PMS permission row sub-URLs in sync with the live sidebar (DRM Permission UI). */
 export async function ensurePmsMenuSubUrls(client: PoolClient): Promise<void> {
+    await runMenuBackfillOnce(client, "pms-sub-urls-v1", () => syncPmsMenuSubUrls(client));
+}
+
+async function syncPmsMenuSubUrls(client: PoolClient): Promise<void> {
     const row = await client.query(
         `SELECT id, sub_urls FROM drm.menu_permissions WHERE name = 'PMS' LIMIT 1`,
     );
@@ -109,6 +131,10 @@ export async function ensurePmsMenuSubUrls(client: PoolClient): Promise<void> {
 
 /** Ensure DRM Setting submenu includes Bot system (for permission UI + parity with legacy). */
 export async function ensureDrmSettingBotPermission(client: PoolClient): Promise<void> {
+    await runMenuBackfillOnce(client, "drm-setting-bot-v1", () => syncDrmSettingBotPermission(client));
+}
+
+async function syncDrmSettingBotPermission(client: PoolClient): Promise<void> {
     const row = await client.query(
         `SELECT id, sub_urls FROM drm.menu_permissions WHERE name = 'DRM Setting' LIMIT 1`,
     );

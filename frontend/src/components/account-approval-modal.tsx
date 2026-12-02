@@ -1,3 +1,4 @@
+import { compressImageForUpload, IMAGE_UPLOAD_ACCEPT, IMAGE_UPLOAD_HINT, IMAGE_UPLOAD_MAX_MB } from "@/lib/compress-image";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -105,10 +106,16 @@ export function AccountApprovalModal({
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file || !gmEntry?.id) return;
+    if (file.size > IMAGE_UPLOAD_MAX_MB * 1024 * 1024 && !/^image\/(jpe?g|png|webp)$/i.test(file.type)) {
+      toast({ title: "File too large", description: IMAGE_UPLOAD_HINT, variant: "destructive" });
+      return;
+    }
     setUploadingScreenshot(true);
     try {
+      const upload = await compressImageForUpload(file);
+      if (upload.size > IMAGE_UPLOAD_MAX_MB * 1024 * 1024) throw new Error(`Image is larger than ${IMAGE_UPLOAD_MAX_MB} MB`);
       const fd = new FormData();
-      fd.append("file", file);
+      fd.append("file", upload);
       fd.append("entryId", String(gmEntry.id));
       const res = await fetch("/api/account/dollar-system/attach", {
         method: "POST",
@@ -246,11 +253,12 @@ export function AccountApprovalModal({
                 </Label>
                 <Input
                   type="file"
-                  accept="image/*"
+                  accept={IMAGE_UPLOAD_ACCEPT}
                   className="mt-1"
                   disabled={uploadingScreenshot}
                   onChange={handleScreenshotChange}
                 />
+                <p className="text-[11px] text-muted-foreground mt-1">{IMAGE_UPLOAD_HINT}</p>
                 {uploadingScreenshot && (
                   <p className="text-xs text-muted-foreground mt-1">Uploading…</p>
                 )}

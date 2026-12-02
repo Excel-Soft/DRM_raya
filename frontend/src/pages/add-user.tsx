@@ -438,6 +438,7 @@ export default function AddUser() {
                                 name="roleType"
                                 render={({ field }) => {
                                     const [roleDropdownOpen, setRoleDropdownOpen] = useState(false);
+                                    const [roleSearch, setRoleSearch] = useState("");
                                     const roleDropdownRef = useRef<HTMLDivElement>(null);
 
                                     // Close dropdown when clicking outside
@@ -452,7 +453,9 @@ export default function AddUser() {
                                     }, []);
 
                                     const selectedValues = field.value || [];
-                                    const availableRoles = allRoles.filter((r: any) => !selectedValues.includes(r.value));
+                                    const roleQ = roleSearch.trim().toLowerCase();
+                                    const availableRoles = allRoles.filter((r: any) => !selectedValues.includes(r.value)
+                                        && (!roleQ || String(r.label).toLowerCase().includes(roleQ) || String(r.group).toLowerCase().includes(roleQ)));
                                     const availableGroups = availableRoles.reduce((acc: any, role: any) => {
                                         if (!acc[role.group]) acc[role.group] = [];
                                         acc[role.group].push(role);
@@ -466,7 +469,7 @@ export default function AddUser() {
                                                 {/* Tags input area */}
                                                 <div
                                                     className="flex flex-wrap items-center gap-1.5 min-h-[40px] border rounded-md px-2 py-1.5 cursor-pointer bg-background hover:border-primary/50 transition-colors"
-                                                    onClick={() => setRoleDropdownOpen(!roleDropdownOpen)}
+                                                    onClick={() => { setRoleDropdownOpen(!roleDropdownOpen); setRoleSearch(""); }}
                                                 >
                                                     {selectedValues.map((val: string) => {
                                                         const roleInfo = allRoles.find((r: any) => r.value === val);
@@ -497,9 +500,19 @@ export default function AddUser() {
 
                                                 {/* Dropdown */}
                                                 {roleDropdownOpen && (
-                                                    <div className="absolute z-50 w-full mt-1 bg-popover border rounded-md shadow-lg max-h-[220px] overflow-y-auto">
+                                                    <div className="absolute z-50 w-full mt-1 bg-popover border rounded-md shadow-lg max-h-[260px] overflow-y-auto">
+                                                        <div className="sticky top-0 z-10 bg-popover p-2 border-b">
+                                                            <Input
+                                                                autoFocus
+                                                                placeholder="Search role..."
+                                                                value={roleSearch}
+                                                                onChange={(e) => setRoleSearch(e.target.value)}
+                                                                onKeyDown={(e) => { e.stopPropagation(); if (e.key === "Enter") e.preventDefault(); }}
+                                                                className="h-8 text-sm"
+                                                            />
+                                                        </div>
                                                         {Object.keys(availableGroups).length === 0 ? (
-                                                            <div className="px-3 py-2 text-sm text-muted-foreground">All roles selected</div>
+                                                            <div className="px-3 py-2 text-sm text-muted-foreground">{roleQ ? "No roles found" : "All roles selected"}</div>
                                                         ) : (
                                                             Object.entries(availableGroups).map(([groupName, roles]: [string, any]) => (
                                                                 <div key={groupName}>
@@ -511,7 +524,11 @@ export default function AddUser() {
                                                                             key={role.value}
                                                                             className="px-4 py-2 text-sm cursor-pointer hover:bg-emerald-600 hover:text-white transition-colors"
                                                                             onClick={() => {
-                                                                                field.onChange([...selectedValues, role.value]);
+                                                                                // Close after each pick (see user-list.tsx): stops repeated clicks
+                                                                                // adding every role as the list shifts under the cursor.
+                                                                                if (!selectedValues.includes(role.value)) field.onChange([...selectedValues, role.value]);
+                                                                                setRoleDropdownOpen(false);
+                                                                                setRoleSearch("");
                                                                             }}
                                                                             data-testid={`role-option-${role.value}`}
                                                                         >

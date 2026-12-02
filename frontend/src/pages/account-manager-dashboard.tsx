@@ -1710,7 +1710,7 @@ export default function AccountManagerDashboard() {
                                 <QuickLink label="Gm Checking" href="/analytics/gm" />
                                 <QuickLink label="Settings" href="/account/settings" />
                                 <QuickLink label="BV Checking" href="/reports/bv/new" />
-                                <QuickLink label="Add Penalty" href="#" />
+                                <QuickLink label="Add Penalty" href="/drm/add-penalty" />
                                 <QuickLink label="Over Time" href="/hr/overtime" />
                                 <QuickLink label="Loan Application" href="/hr/loan" />
                                 <QuickLink label="Due Payment" href="/reports/due-payment" />

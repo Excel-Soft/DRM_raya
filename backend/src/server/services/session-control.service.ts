@@ -13,10 +13,18 @@ async function revokedAtMs(userId: string): Promise<number | null> {
   const now = Date.now();
   const hit = revokedCache.get(userId);
   if (hit && hit.until > now) return hit.revokedAtMs;
-  const { rows } = await pool.query(
-    "SELECT sessions_revoked_at FROM drm.users WHERE id::text = $1",
-    [userId],
-  );
+  let rows: any[];
+  try {
+    ({ rows } = await pool.query(
+      "SELECT sessions_revoked_at FROM drm.users WHERE id::text = $1",
+      [userId],
+    ));
+  } catch (err) {
+    // DB busy / connection timeout: a known (expired) answer is better than failing the
+    // request. With nothing cached the caller decides (it must not log the user out).
+    if (hit) return hit.revokedAtMs;
+    throw err;
+  }
   const v = rows[0]?.sessions_revoked_at ? new Date(rows[0].sessions_revoked_at).getTime() : null;
   revokedCache.set(userId, { revokedAtMs: v, until: now + CACHE_MS });
   return v;

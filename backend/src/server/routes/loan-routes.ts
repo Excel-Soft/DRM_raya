@@ -8,6 +8,7 @@ import { isManagerialRole, isHodAllowed, normalizeRole, ROLES } from "../utils/r
 import { requireActionPermission } from "./middleware/action-permission";
 import { ActivityLogService } from "./services/activity-service";
 import { z } from "zod";
+import { DEPARTMENT_TEAM_ROLES, listDepartmentTeamIds } from "../middleware/penalty-permission";
 
 const loanRejectSchema = z.object({ reason: z.string().trim().max(2000).optional() }).strict();
 // Old DRM "Pay Loan" form: Remaning (editable), Pay, Status (Pending/Complete).
@@ -87,8 +88,11 @@ export function registerLoanRoutes(app: Express) {
         // HOD/admin see everything
         records = await loanRepository.findAll();
       } else {
-        // Manager sees only their team members' loans
-        records = await loanRepository.findByManagerTeam(req.user.userId);
+        // Manager sees only their team members' loans: direct reports, plus — for a department
+        // manager — the department's role-based team (same team as Add Penalty / Task System).
+        const teamRoles = DEPARTMENT_TEAM_ROLES[userRole];
+        const teamIds = teamRoles ? await listDepartmentTeamIds(teamRoles) : [];
+        records = await loanRepository.findByManagerTeam(req.user.userId, teamIds);
       }
 
       console.log(`[LOAN_TEAM] Fetched ${records.length} loans for ${userRole} ${req.user.userId}`);

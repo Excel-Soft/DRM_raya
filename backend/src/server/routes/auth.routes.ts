@@ -8,7 +8,23 @@ import { formatRoleLabel, normalizeRole, resolveActiveRoleId } from "../utils/ro
 import { legacyAttendanceRepository } from "../repositories/legacy-attendance.repository";
 import { emailService } from "../services/email.service";
 import { sendError, badRequest, unauthorized, forbidden, notFound, conflict } from "../utils/api-error";
-import { recordLoginEvent } from "../services/session-control.service";
+import { recordLoginEvent, clientIp } from "../services/session-control.service";
+import { allowedIpsRepository } from "../repositories/allowed-ips.repository";
+
+// Login IP restriction is on unless LOGIN_IP_RESTRICTION=false (emergency switch).
+const LOGIN_IP_RESTRICTION = process.env.LOGIN_IP_RESTRICTION !== "false";
+// Old DRM bypass list ($whitelisted_users = [54289]) + optional LOGIN_IP_BYPASS_USER_IDS (comma-separated new-app ids).
+const LEGACY_IP_BYPASS_IDS = ["54289"];
+async function isIpBypassUser(userId: string): Promise<boolean> {
+  const extra = String(process.env.LOGIN_IP_BYPASS_USER_IDS || "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (extra.includes(String(userId))) return true;
+  const { rows } = await pool.query(
+    `SELECT 1 FROM migration_meta.migration_legacy_ids
+      WHERE modern_table = 'users' AND modern_id = $1 AND legacy_id = ANY($2::text[]) LIMIT 1`,
+    [String(userId), LEGACY_IP_BYPASS_IDS],
+  );
+  return rows.length > 0;
+}
 
 
 const router = Router();
@@ -170,6 +186,16 @@ router.post("/login", async (req: Request, res: Response) => {
     if (!ok) {
       await recordLoginEvent(req, { event: "login_failed", userId: user.id, loginId, reason: "Wrong password" });
       return sendError(res, unauthorized("Invalid credentials"));
+    }
+
+    // Allowed-IP gate (DRM Setting → Allowed IP → DRM IP List), as in the old DRM login:
+    // only active listed IPs may log in; the old DRM's whitelisted user(s) bypass it.
+    if (LOGIN_IP_RESTRICTION && !(await isIpBypassUser(user.id))) {
+      const ip = clientIp(req);
+      if (!(await allowedIpsRepository.isLoginIpAllowed(ip))) {
+        await recordLoginEvent(req, { event: "login_failed", userId: user.id, loginId, reason: `IP not allowed (${ip})` });
+        return sendError(res, forbidden("You are not allowed to use the DRM. Please contact the administration."));
+      }
     }
 
     const payload = await issueAuthPayload(user);

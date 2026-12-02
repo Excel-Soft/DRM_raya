@@ -19,6 +19,25 @@ import { assertSecretsOrExit } from "./config/validate-secrets";
 // only warns. Never prints secret values. (PATCH 6 Stage 1, deliverable B.)
 assertSecretsOrExit();
 
+// Event-loop stall detector: when the process is blocked for seconds, DB connects time
+// out and requests fail. Log every stall > 2 s with the requests in flight, so the cause
+// can be found from the logs.
+{
+  const inFlight = new Map<number, string>();
+  let seq = 0;
+  (globalThis as any).__drmInFlight = { inFlight, next: () => ++seq };
+  let last = Date.now();
+  setInterval(() => {
+    const now = Date.now();
+    const lag = now - last - 1000;
+    last = now;
+    if (lag > 2000) {
+      const reqs = [...inFlight.values()].slice(0, 10).join(" | ");
+      console.warn(`[EVENT_LOOP] blocked ~${lag}ms at ${new Date(now).toISOString()} in-flight: ${reqs || "none"}`);
+    }
+  }, 1000).unref();
+}
+
 // Prevent pg-pool / network errors from crashing the server
 process.on("unhandledRejection", (reason: any) => {
   const code = reason?.code;
@@ -31,6 +50,16 @@ process.on("unhandledRejection", (reason: any) => {
 });
 
 const app = express();
+app.use((req, res, next) => {
+  const t = (globalThis as any).__drmInFlight;
+  if (!t) return next();
+  const id = t.next();
+  t.inFlight.set(id, `${req.method} ${req.originalUrl.slice(0, 120)}`);
+  const done = () => t.inFlight.delete(id);
+  res.once("finish", done);
+  res.once("close", done);
+  next();
+});
 app.disable("etag");
 app.set("trust proxy", 1);
 // gzip/brotli-negotiated compression for all responses (JS/CSS/JSON). Was

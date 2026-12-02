@@ -238,6 +238,8 @@ export default function PostingDataLinkReport() {
             <div className="space-y-2 md:col-span-2">
               <label className="text-xs font-semibold text-slate-600 dark:text-zinc-400">Select User</label>
               <Select
+                // Executives only get themselves back — show it read-only.
+                disabled={users.length <= 1}
                 value={selectedUser}
                 onValueChange={(v) => {
                   setSelectedUser(v);

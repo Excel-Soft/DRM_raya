@@ -35,6 +35,8 @@ import {
 } from "../utils/pms-department-assign-legacy";
 import { NotificationService } from "./services/notification-service";
 import { notifyTaskAssignee } from "../utils/task-notifications";
+import { NotificationService as InAppNotifications } from "../services/notification-service";
+import { DEPARTMENT_TEAM_ROLES, listDepartmentTeamIds } from "../middleware/penalty-permission";
 import { getOrCreateProductPostingWorkflow } from "./services/product-posting-workflow.service";
 import {
   insertProjectSchema,
@@ -169,6 +171,219 @@ const LEGACY_ASSIGN_OPEN_SQL = `
     AND lower(trim(coalesce(a.stauts, ''))) IN ('stop', 'panding', 'pending')
   )
 `;
+
+/**
+ * Old-DRM "Completed Projects" columns for Task Complete rows: Project (project name), Task (title),
+ * Detail (description), Task time (allocated minutes from task.notes.duration) and Free (tasks
+ * assigned to that executive today — old TodaytaskAssign()). Only for the rows being returned.
+ */
+async function addTaskTableDetails<T extends { task?: { id?: string } | null; taskId?: string }>(rows: T[]): Promise<T[]> {
+  const ids = Array.from(new Set(rows.map((r) => r.task?.id || r.taskId).filter((id): id is string => !!id && /^[0-9a-f-]{36}$/i.test(id))));
+  if (ids.length === 0) return rows;
+  const { rows: details } = await pool.query(
+    `SELECT t.id::text AS task_id,
+            COALESCE(NULLIF(inv.project_name, ''), p.name) AS project_name,
+            t.title AS task_title,
+            NULLIF(btrim(t.description), '') AS task_detail,
+            t.assigned_to_user_id::text AS assignee_id,
+            COALESCE(au.full_name, au.name, au.username) AS assignee_name,
+            substring(coalesce(t.notes, '') from '"duration"\\s*:\\s*"?([0-9]+)')::int AS allocated_minutes,
+            (SELECT count(*)::int FROM drm.tasks x
+              WHERE x.assigned_to_user_id = t.assigned_to_user_id
+                AND coalesce(x.is_deleted, false) = false
+                AND x.created_at >= current_date) AS free_today
+       FROM drm.tasks t
+       LEFT JOIN drm.projects p ON p.id = t.project_id
+       LEFT JOIN drm.product_posting_invoices inv ON inv.id = p.invoice_id
+       LEFT JOIN drm.users au ON au.id = t.assigned_to_user_id
+      WHERE t.id = ANY($1::uuid[])`,
+    [ids],
+  );
+  const byId = new Map(details.map((d: any) => [d.task_id, d]));
+  return rows.map((r) => {
+    const d: any = byId.get(String(r.task?.id || r.taskId));
+    if (!d) return r;
+    return {
+      ...r,
+      projectName: d.project_name ?? null,
+      taskTitle: d.task_title ?? null,
+      taskDetail: d.task_detail ?? null,
+      assigneeId: d.assignee_id ?? null,
+      assigneeName: d.assignee_name ?? null,
+      allocatedMinutes: d.allocated_minutes ?? null,
+      freeToday: d.free_today ?? 0,
+    };
+  });
+}
+
+/**
+ * Task templates are stored under a department key (see templateDepartmentKey: project family keys
+ * like product_posting / dnd, or a slug of an old-DRM department name). Accept such a key directly
+ * or any department_type spelling of a project ("PRODUCT_POSTING", "9", "D&D", …).
+ */
+function resolveTemplateDepartment(department: unknown, departmentType?: unknown): string | undefined {
+  const key = typeof department === "string" ? department.trim().toLowerCase() : "";
+  if (key && /^[a-z0-9_]+$/.test(key) && typeof departmentType !== "string") {
+    // a project department code ("9", "13", …) is digits only — treat those as department_type below
+    if (!/^\d+$/.test(key)) return key;
+  }
+  const dt = typeof departmentType === "string" ? departmentType : typeof department === "string" ? department : "";
+  if (!dt.trim()) return undefined;
+  for (const family of ["product_posting", "dnd", "seo_smm", "software", "it", "service"] as const) {
+    if (departmentTypeMatchesFamily(dt, family)) return family;
+  }
+  return undefined;
+}
+
+/** Old department id -> project family (for new-app projects whose name is not an old service). */
+const DEP_REPORT_FAMILY_BY_DEP: Record<string, "product_posting" | "dnd" | "seo_smm" | "it" | "software" | "service"> = {
+  "9": "product_posting",
+  "10": "dnd",
+  "8": "seo_smm",
+  "13": "it",
+  "27": "software",
+  "5": "service",
+};
+
+/** Department Project report: null = every department (old roles 14 / 32 / 48 + super HOD), else the user's own. */
+function depReportAllowedDepIds(role: string): string[] | null {
+  const r = String(role || "").toLowerCase();
+  if (["admin", "super_admin", "super_hod", "hod", "account_manager"].includes(r)) return null;
+  const prefixes: [string, string][] = [
+    ["product_posting", "9"], ["posting_", "9"], ["dd_", "10"], ["dnd", "10"], ["seo_smm", "8"],
+    ["it_", "13"], ["software", "27"], ["service", "5"], ["sales", "2"], ["qa_", "20"],
+    ["verification", "21"], ["media", "24"], ["lead_", "19"], ["marketing", "23"], ["complaint", "22"],
+    ["reception", "6"], ["account", "12"], ["wecl", "17"],
+  ];
+  for (const [prefix, id] of prefixes) if (r.startsWith(prefix)) return [id];
+  return [];
+}
+
+/** Project Report "Select Status" options from the old DRM (func.php user_project_view). */
+const PROJECT_STAGE_KEYS: Record<string, string> = {
+  "project create": "create",
+  "data verify": "verify",
+  "manager complete": "manager",
+  "qa completed": "qa",
+  "verification completed": "verification",
+  "verification pending": "verification_pending",
+};
+
+/**
+ * CTEs (after a `base_scoped(id)` CTE) ending in `stage_dates(project_id, stage_date)`: the
+ * projects that reached the stage and the date they reached it. Old-DRM projects use the archive
+ * (webxl_dep_project_comm dep_finish / qa / verification JSON, webxl_project_status.mag_verify);
+ * new-app projects use their tasks (every task Completed / qa_reviewed_at / verification_reviewed_at)
+ * and approved project documents. A stage with no recorded date has stage_date NULL, so a date
+ * range leaves it out, as the old report did.
+ */
+function buildProjectStageDatesSql(stageKey: string): string {
+  // Old project id -> new project. Joined inline (not via a CTE): trim(pro_id) is badly
+  // estimated, and behind a CTE the planner picks a nested loop that takes ~10 s.
+  const legacyJoin = (proIdSql: string) => `
+          JOIN migration_meta.migration_legacy_ids mli
+            ON mli.modern_table = 'projects' AND trim(mli.legacy_id) = trim(${proIdSql})
+          JOIN base_scoped b ON b.id::text = mli.modern_id`;
+  // webxl_dep_project_comm.<col> is a JSON list of {pro_id, dep, dep_finish_status, date};
+  // some rows are not valid JSON, so the objects are read with regexes instead of a ::jsonb cast.
+  const legacyComm = (name: string, col: string) => `
+        ${name} AS MATERIALIZED (
+          SELECT b.id AS project_id, max(x.dt)::timestamp AS stage_date
+          FROM (
+            SELECT substring(o[1] from '"pro_id":"([^"]*)"') AS pro_id,
+                   substring(o[1] from '"dep_finish_status":"([^"]*)"') AS st,
+                   CASE WHEN substring(o[1] from '"date":"([^"]*)"') ~ '^\\d{4}-\\d{2}-\\d{2}'
+                        THEN left(substring(o[1] from '"date":"([^"]*)"'), 10)::date END AS dt
+            FROM legacy_archive.webxl_dep_project_comm d
+            CROSS JOIN LATERAL regexp_matches(coalesce(d.${col}, ''), '\\{[^{}]*\\}', 'g') o
+          ) x${legacyJoin("x.pro_id")}
+          WHERE x.st = 'Complete'
+          GROUP BY b.id
+        )`;
+  // New-app projects: the stage is reached when every (non-deleted) task has reached it.
+  const modernTasks = (name: string, doneSql: string, dateSql: string) => `
+        ${name} AS MATERIALIZED (
+          SELECT t.project_id, max(${dateSql})::timestamp AS stage_date
+          FROM drm.tasks t
+          JOIN base_scoped b ON b.id = t.project_id
+          WHERE coalesce(t.is_deleted, false) = false
+          GROUP BY t.project_id
+          HAVING count(*) > 0 AND bool_and(${doneSql})
+        )`;
+  const merged = (name: string, a: string, b: string) => `
+        ${name} AS (
+          SELECT project_id, max(stage_date) AS stage_date
+          FROM (SELECT * FROM ${a} UNION ALL SELECT * FROM ${b}) u
+          GROUP BY project_id
+        )`;
+  const qaParts = [
+    legacyComm("legacy_qa", "qa"),
+    modernTasks("modern_qa", "t.qa_reviewed_at IS NOT NULL", "t.qa_reviewed_at"),
+    merged("qa_done", "legacy_qa", "modern_qa"),
+  ];
+  const verificationParts = [
+    legacyComm("legacy_vf", "verification"),
+    modernTasks("modern_vf", "t.verification_reviewed_at IS NOT NULL", "t.verification_reviewed_at"),
+    merged("vf_done", "legacy_vf", "modern_vf"),
+  ];
+
+  switch (stageKey) {
+    case "create":
+      return `
+        stage_dates AS (
+          SELECT p.id AS project_id, p.created_at::timestamp AS stage_date
+          FROM drm.projects p JOIN base_scoped b ON b.id = p.id
+        )`;
+    case "verify":
+      return [
+        `
+        legacy_verify AS MATERIALIZED (
+          SELECT b.id AS project_id,
+                 max(CASE WHEN ps.vfy_date ~ '^\\d{4}-\\d{2}-\\d{2}' THEN left(ps.vfy_date, 19)::timestamp END) AS stage_date
+          FROM legacy_archive.webxl_project_status ps${legacyJoin("ps.pro_id")}
+          -- mag_verify is a MySQL tinyint dumped as '0'/'1'; a plain equality keeps the row
+          -- estimate right (trim() made it ~31 rows and forced a 10 s nested loop).
+          WHERE ps.mag_verify = '1'
+          GROUP BY b.id
+        )`,
+        `
+        modern_verify AS MATERIALIZED (
+          SELECT pd.project_id, min(coalesce(pd.updated_at, pd.created_at))::timestamp AS stage_date
+          FROM drm.project_documents pd
+          JOIN base_scoped b ON b.id = pd.project_id
+          WHERE pd.status = 'APPROVED'
+          GROUP BY pd.project_id
+        )`,
+        merged("stage_dates", "legacy_verify", "modern_verify"),
+      ].join(",");
+    case "manager":
+      return [
+        legacyComm("legacy_mgr", "dep_finish"),
+        modernTasks(
+          "modern_mgr",
+          "t.status = 'Completed'",
+          `coalesce((SELECT max(h.changed_at) FROM drm.task_status_history h
+                      WHERE h.task_id = t.id AND h.to_status = 'Completed'), t.updated_at)`,
+        ),
+        merged("stage_dates", "legacy_mgr", "modern_mgr"),
+      ].join(",");
+    case "qa":
+      return [...qaParts, `
+        stage_dates AS (SELECT project_id, stage_date FROM qa_done)`].join(",");
+    case "verification":
+      return [...verificationParts, `
+        stage_dates AS (SELECT project_id, stage_date FROM vf_done)`].join(",");
+    case "verification_pending":
+      // QA finished, verification not finished yet; dated by the QA date.
+      return [...qaParts, ...verificationParts, `
+        stage_dates AS (
+          SELECT q.project_id, q.stage_date FROM qa_done q
+          WHERE NOT EXISTS (SELECT 1 FROM vf_done v WHERE v.project_id = q.project_id)
+        )`].join(",");
+    default:
+      throw new Error(`Unknown project stage: ${stageKey}`);
+  }
+}
 
 const WORKFLOW_STAGE_RANK: Record<string, number> = {
   Executive: 0,
@@ -798,6 +1013,184 @@ function getPeriodRange(periodRaw: string) {
     }
   });
 
+  // ===== Department Project report (old DRM "Department Project" page, func.php user_project_view) =====
+  // GET /api/pms/dep-project-report/departments — Department dropdown: admin / account manager / HOD
+  // (old role 14 / 32 / 48) and super HOD see every department, everyone else only their own.
+  app.get("/api/pms/dep-project-report/departments", async (req, res) => {
+    try {
+      if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+      const { rows } = await pool.query(
+        `SELECT _legacy_pk AS id, regexp_replace(name, '^\\s+|\\s+$', '', 'g') AS name
+           FROM legacy_archive.webxl_department ORDER BY _legacy_pk::int`,
+      );
+      const allowed = depReportAllowedDepIds(resolveRequestUserRole(req));
+      res.json(allowed === null ? rows : rows.filter((r: any) => allowed.includes(String(r.id))));
+    } catch (error) {
+      console.error("Error fetching dep report departments:", error);
+      res.status(500).json({ error: "Failed to fetch departments" });
+    }
+  });
+
+  // GET /api/pms/dep-project-report/cities — old "Select City" list (webxl_attribute refId 10).
+  app.get("/api/pms/dep-project-report/cities", async (req, res) => {
+    try {
+      if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+      const { rows } = await pool.query(
+        `SELECT DISTINCT btrim(name) AS name FROM legacy_archive.webxl_attribute
+          WHERE "refId" = '10' AND nullif(btrim(name), '') IS NOT NULL ORDER BY 1`,
+      );
+      res.json(rows.map((r: any) => r.name));
+    } catch (error) {
+      console.error("Error fetching cities:", error);
+      res.status(500).json({ error: "Failed to fetch cities" });
+    }
+  });
+
+  // GET /api/pms/dep-project-report?dep=<old department id>&type=<status>&city=&startDate=&endDate=
+  // Rows: Company, Package, Status (New / Rc / Ec, or Complete for the review stages), Project,
+  // Amount, Method and the date the chosen status was reached.
+  app.get("/api/pms/dep-project-report", async (req, res) => {
+    const client = await pool.connect();
+    try {
+      if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+      const dep = String(req.query.dep || "").trim();
+      const typeRaw = String(req.query.type || "").trim().toLowerCase();
+      const stageKey = PROJECT_STAGE_KEYS[typeRaw] ?? (typeRaw === "create" ? "create" : typeRaw === "verify" ? "verify" : null);
+      if (!/^\d+$/.test(dep)) return res.status(400).json({ error: "Choose a department." });
+      if (!stageKey) return res.status(400).json({ error: "Choose a status." });
+      const allowed = depReportAllowedDepIds(resolveRequestUserRole(req));
+      if (allowed !== null && !allowed.includes(dep)) {
+        return res.status(403).json({ error: "You can only view your own department." });
+      }
+
+      const params: any[] = [dep];
+      let cityFilter = "";
+      const city = String(req.query.city || "").trim();
+      if (city && city.toLowerCase() !== "all") {
+        // Old report: the account holder's city (webxl_dep_project_comm.acc_holder_city) — here the
+        // branch of the customer's owner; "Lahore-Raya" / "Sialkot-Welc" match on the city part.
+        params.push(city.split(/[-\s]/)[0].toLowerCase() + "%");
+        cityFilter = ` AND lower(coalesce(ou.branch, '')) LIKE $${params.length}`;
+      }
+      let dateFilter = "";
+      for (const [key, op] of [["startDate", ">="], ["endDate", "<"]] as const) {
+        const v = String(req.query[key] || "").trim();
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) continue;
+        params.push(v);
+        dateFilter += op === ">="
+          ? ` AND sd.stage_date >= $${params.length}::date`
+          : ` AND sd.stage_date < ($${params.length}::date + interval '1 day')`;
+      }
+      const family = DEP_REPORT_FAMILY_BY_DEP[dep];
+      const familyClause = family ? ` OR ${sqlDepartmentFamilyIn("p.department_type", family)}` : "";
+
+      await client.query("BEGIN");
+      await client.query("SET LOCAL jit = off");
+      await client.query("SET LOCAL enable_nestloop = off");
+      await client.query("SET LOCAL statement_timeout = '60s'");
+      const { rows } = await client.query(
+        `WITH dep_services AS MATERIALIZED (
+           SELECT DISTINCT lower(regexp_replace(btrim(name), '\\s+', ' ', 'g')) AS n
+             FROM legacy_archive.webxl_quotation_services WHERE btrim(coalesce(dep_id, '')) = $1
+         ),
+         base_scoped AS MATERIALIZED (
+           SELECT p.id
+             FROM drm.projects p
+             LEFT JOIN drm.product_posting_invoices inv ON inv.id = p.invoice_id
+             LEFT JOIN drm.customers c ON c.id = COALESCE(p.customer_id, inv.customer_id)
+             LEFT JOIN drm.users ou ON ou.id = COALESCE(c.owner_user_id, c.created_by)
+            WHERE coalesce(p.is_deleted, false) = false
+              AND (
+                lower(regexp_replace(btrim(COALESCE(NULLIF(inv.project_name, ''), p.name, '')), '\\s+', ' ', 'g')) IN (SELECT n FROM dep_services)
+                ${familyClause}
+              )
+              ${cityFilter}
+         ),
+         ${buildProjectStageDatesSql(stageKey)},
+         rows_in_range AS MATERIALIZED (
+           SELECT sd.project_id, sd.stage_date, COALESCE(p.customer_id, inv.customer_id) AS customer_id
+             FROM stage_dates sd
+             JOIN drm.projects p ON p.id = sd.project_id
+             LEFT JOIN drm.product_posting_invoices inv ON inv.id = p.invoice_id
+            WHERE true ${dateFilter}
+         ),
+         scoped_customers AS MATERIALIZED (
+           SELECT DISTINCT customer_id FROM rows_in_range WHERE customer_id IS NOT NULL
+         ),
+         -- old verifyGm(): the company's latest GM that is not a Kwa / Ai / CAT package; renewal
+         -- (1 New / 0 Rc / 2 Ec) comes from the old webxl_verify_gm row when the new one has none.
+         gm_latest AS MATERIALIZED (
+           SELECT DISTINCT ON (g.customer_id) g.customer_id, g.package_type,
+                  COALESCE(g.renwal::text, NULLIF(btrim(w.renwal), '')) AS renwal
+             FROM drm.gm_entries g
+             JOIN scoped_customers sc ON sc.customer_id = g.customer_id
+             LEFT JOIN migration_meta.migration_legacy_ids m
+               ON m.modern_table = 'gm_entries' AND m.modern_id = g.id::text AND m.entity_type = 'gm_entry'
+             LEFT JOIN legacy_archive.webxl_verify_gm w ON w._legacy_pk = m.legacy_id
+            WHERE coalesce(g.is_deleted, false) = false
+              AND lower(coalesce(g.package_type, '')) NOT IN ('kwa', 'ai', 'cat')
+            ORDER BY g.customer_id, g.created_at DESC
+         ),
+         -- old webxl_payments: the company's latest payment (old-DRM ledger payment or a paid invoice)
+         pay_latest AS MATERIALIZED (
+           SELECT DISTINCT ON (customer_id) customer_id, amount, method
+             FROM (
+               SELECT i.customer_id, le.amount, substring(le.description from '\\(([^)]*)\\)\\s*$') AS method, le.entry_date AS at
+                 FROM drm.invoices i
+                 JOIN scoped_customers sc ON sc.customer_id = i.customer_id
+                 JOIN drm.ledger_entries le ON le.reference_type = 'invoice' AND le.reference_id = i.id
+               UNION ALL
+               SELECT i.customer_id, i.total, i.payment_method, i.paid_at
+                 FROM drm.invoices i
+                 JOIN scoped_customers sc ON sc.customer_id = i.customer_id
+                WHERE i.paid_at IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM drm.ledger_entries le WHERE le.reference_type = 'invoice' AND le.reference_id = i.id)
+             ) x
+            ORDER BY customer_id, at DESC NULLS LAST
+         )
+         SELECT p.id,
+                COALESCE(c.company_name, inv.company_name, p.name) AS company,
+                COALESCE(NULLIF(inv.project_name, ''), p.name) AS project,
+                r.stage_date AS date,
+                gm.package_type AS package,
+                CASE gm.renwal WHEN '1' THEN 'New' WHEN '0' THEN 'Rc' WHEN '2' THEN 'Ec' ELSE NULL END AS renewal,
+                pay.amount, pay.method
+           FROM rows_in_range r
+           JOIN drm.projects p ON p.id = r.project_id
+           LEFT JOIN drm.product_posting_invoices inv ON inv.id = p.invoice_id
+           LEFT JOIN drm.customers c ON c.id = r.customer_id
+           LEFT JOIN gm_latest gm ON gm.customer_id = r.customer_id
+           LEFT JOIN pay_latest pay ON pay.customer_id = r.customer_id
+          ORDER BY r.stage_date DESC NULLS LAST
+          LIMIT 2000`,
+        params,
+      );
+      await client.query("COMMIT");
+
+      const isStage = !["create", "verify"].includes(stageKey);
+      const data = rows.map((r: any) => ({
+        id: r.id,
+        company: r.company,
+        package: r.package || "",
+        status: isStage ? "Complete" : r.renewal || "",
+        project: r.project,
+        amount: r.amount != null ? Number(r.amount) : null,
+        method: r.method || "",
+        date: r.date,
+      }));
+      const totalAmount = data.reduce((sum, r) => sum + (r.amount || 0), 0);
+      // Old report footer for the review stages: distinct companies x 500 (team), x 200 (assistant), x 300 (manager).
+      const companies = new Set(data.map((r) => String(r.company || "").toLowerCase())).size;
+      res.json({ rows: data, totalAmount, isStage, companies });
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      console.error("Error building dep project report:", error);
+      res.status(500).json({ error: "Failed to build the report" });
+    } finally {
+      client.release();
+    }
+  });
+
   // GET /api/pms/department-status - List projects with task details for Status/Running pages
   app.get("/api/pms/department-status", async (req, res) => {
     try {
@@ -856,17 +1249,26 @@ function getPeriodRange(periodRaw: string) {
         params.push(`%${city.trim()}%`);
         extraFilter += ` AND c.city ILIKE $${params.length}`;
       }
-      if (status && status.trim() && status.toLowerCase() !== "all") {
+      // Old-DRM "Project Report" status filter (func.php user_project_view): each status is a
+      // workflow stage, and the date range applies to the date that stage was reached.
+      const stageKey = status ? PROJECT_STAGE_KEYS[status.trim().toLowerCase()] ?? null : null;
+      if (!stageKey && status && status.trim() && status.toLowerCase() !== "all") {
         params.push(status.trim());
         extraFilter += ` AND p.status = $${params.length}`;
       }
+      let stageDateFilter = "";
+      const dateColumn = stageKey ? "sd.stage_date" : "p.created_at";
+      const addDateFilter = (sql: string) => {
+        if (stageKey) stageDateFilter += sql;
+        else extraFilter += sql;
+      };
       if (startDate && startDate.trim()) {
         params.push(startDate.trim());
-        extraFilter += ` AND p.created_at >= $${params.length}::date`;
+        addDateFilter(` AND ${dateColumn} >= $${params.length}::date`);
       }
       if (endDate && endDate.trim()) {
         params.push(endDate.trim());
-        extraFilter += ` AND p.created_at < ($${params.length}::date + interval '1 day')`;
+        addDateFilter(` AND ${dateColumn} < ($${params.length}::date + interval '1 day')`);
       }
       // Opt-in, sales_executive-only: this endpoint is shared with pms-status.tsx
       // (needs every status incl. Completed/OnHold), pms-tasks.tsx (needs every
@@ -874,18 +1276,37 @@ function getPeriodRange(periodRaw: string) {
       // in the general sales_executive roleFilter above without breaking those.
       const onlyActiveWork = String(req.query.onlyActiveWork).toLowerCase() === "true";
 
-      const { rows } = await pool.query(`
+      // Runs on its own connection with per-transaction planner settings:
+      //  - jit off: JIT compiling this large query cost ~5 s on every call;
+      //  - nestloop off: CTE row estimates are ~1, so the planner otherwise nests the legacy
+      //    aggregates (webxl_task_links ~890k rows) per row and the query ran for minutes,
+      //    holding a lock on drm.customers that queued every other request behind it;
+      //  - statement_timeout: a runaway report must never block the app again.
+      const client = await pool.connect();
+      let rows: any[];
+      try {
+        await client.query("BEGIN");
+        await client.query("SET LOCAL jit = off");
+        await client.query("SET LOCAL enable_nestloop = off");
+        await client.query("SET LOCAL statement_timeout = '60s'");
+        ({ rows } = await client.query(`
         -- Scope first (role + query filters), then aggregate old-DRM rows only for
         -- the projects in scope: aggregating webxl_task_links (~890k rows) for all
         -- 12k projects is what made the Running Projects page time out.
-        WITH scoped AS MATERIALIZED (
-          SELECT p.id
+        WITH ${stageKey ? "base_scoped" : "scoped"} AS MATERIALIZED (
+          SELECT p.id${stageKey ? "" : ", NULL::timestamp AS stage_date"}
           FROM drm.projects p
           LEFT JOIN drm.customers c ON p.customer_id = c.id
           WHERE coalesce(p.is_deleted, false) = false
           ${roleFilter}
           ${extraFilter}
         ),
+        ${stageKey ? `${buildProjectStageDatesSql(stageKey)},
+        scoped AS MATERIALIZED (
+          SELECT sd.project_id AS id, sd.stage_date
+          FROM stage_dates sd
+          WHERE sd.project_id IS NOT NULL ${stageDateFilter}
+        ),` : ""}
         legacy_pro_map AS MATERIALIZED (
           SELECT mli.modern_id::uuid AS project_id, trim(mli.legacy_id) AS pro_id
           FROM migration_meta.migration_legacy_ids mli
@@ -1014,7 +1435,7 @@ function getPeriodRange(periodRaw: string) {
           u.name as "assign",
           u.department as "department",
           c.city as "city",
-          p.created_at as "date",
+          COALESCE(sc.stage_date, p.created_at) as "date",
           COALESCE(fin.total_amount, 0) as "amount",
           i.status as "invoiceStatus",
           (
@@ -1061,9 +1482,16 @@ function getPeriodRange(periodRaw: string) {
         LEFT JOIN legacy_time_agg lta ON lta.project_id = p.id
         LEFT JOIN legacy_stage_agg lsa ON lsa.project_id = p.id
         LEFT JOIN modern_stage_agg msa ON msa.project_id = p.id
-        WHERE p.id IN (SELECT id FROM scoped)
+        JOIN scoped sc ON sc.id = p.id
         ORDER BY p.updated_at DESC
-      `, params);
+      `, params));
+        await client.query("COMMIT");
+      } catch (err) {
+        await client.query("ROLLBACK").catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
 
       let mapped = rows.map((row) => {
         const modernMinutes = Number(row.totalTime) || 0;
@@ -1607,6 +2035,78 @@ function getPeriodRange(periodRaw: string) {
   // (which just moves the task to Completed). Only legal once the task is
   // actually Completed; idempotent — sending twice just returns the
   // original timestamp instead of erroring or double-notifying.
+  // POST /api/pms/tasks/:id/manager-changing — { reason, stage? }
+  // Product Posting "Complete Task" modal with Status = Changing: the executive's submission is
+  // rejected — the task goes back to that executive (Blocked = rework, same as a QA return) and they
+  // get a notification. Only before the task has been sent to QA.
+  app.post("/api/pms/tasks/:id/manager-changing", async (req, res) => {
+    try {
+      if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+      const userRole = String((req.user as any).activeRoleId || req.user.roleId || (req.user as any).role || "").toLowerCase();
+      const baseRole = String(req.user.roleId || (req.user as any).role || "").toLowerCase();
+      if (!isManagerialRole(userRole) && !isManagerialRole(baseRole)) {
+        return res.status(403).json({ error: "Only a manager can send a task back for changes." });
+      }
+      if (userRole === "qa_manager" || userRole.startsWith("qa_") || userRole.includes("verification")) {
+        return res.status(403).json({ error: "Only the department manager can do this." });
+      }
+      const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
+      if (!reason) return res.status(400).json({ error: "Write what needs to be changed." });
+      const stage = typeof req.body?.stage === "string" ? req.body.stage.trim() : "";
+
+      const taskRes = await pool.query(
+        `SELECT t.id, t.title, t.status, t.sent_to_qa_at, t.assigned_to_user_id, t.project_id,
+                COALESCE(c.company_name, inv.company_name, p.name) AS company
+           FROM drm.tasks t
+           LEFT JOIN drm.projects p ON p.id = t.project_id
+           LEFT JOIN drm.product_posting_invoices inv ON inv.id = p.invoice_id
+           LEFT JOIN drm.customers c ON c.id = COALESCE(p.customer_id, inv.customer_id)
+          WHERE t.id = $1`,
+        [req.params.id],
+      );
+      if (taskRes.rowCount === 0) return res.status(404).json({ error: "Task not found" });
+      const task = taskRes.rows[0];
+      if (task.status !== "Completed" || task.sent_to_qa_at) {
+        return res.status(400).json({ error: "Only a completed task that is not yet with QA can be sent back." });
+      }
+
+      // Completed has no outgoing transition in the normal state machine; like QA's own return
+      // (product-posting-workflow-routes qa-review), this manager-only exception is applied directly.
+      await pool.query(
+        `UPDATE drm.tasks SET status = 'Blocked', sent_to_qa_at = null, timer_started_at = null, updated_at = now() WHERE id = $1`,
+        [req.params.id],
+      );
+      await taskStatusHistoryRepository.create({
+        taskId: req.params.id,
+        userId: req.user.userId,
+        fromStatus: "Completed" as any,
+        toStatus: "Blocked" as any,
+        notes: JSON.stringify({ reason, managerChanging: true, ...(stage ? { stage } : {}) }),
+      } as any);
+
+      if (task.assigned_to_user_id) {
+        try {
+          await InAppNotifications.notify({
+            userId: task.assigned_to_user_id,
+            message: `Changes needed on "${task.title}"${task.company ? ` (${task.company})` : ""}: ${reason}`,
+            type: "WARNING",
+            targetUrl: "/pms/tasks",
+            module: "PMS",
+            entityType: "task",
+            entityId: req.params.id,
+            priority: "high",
+          });
+        } catch (notifyErr) {
+          console.error("[manager-changing] notification failed:", notifyErr);
+        }
+      }
+      res.json({ success: true });
+    } catch (error) {
+      console.error("Error sending task back for changes:", error);
+      res.status(500).json({ error: "Failed to send the task back" });
+    }
+  });
+
   app.post("/api/pms/tasks/:id/send-to-qa", async (req, res) => {
     try {
       if (!req.user) return res.status(401).json({ error: "Not authenticated" });
@@ -1639,11 +2139,14 @@ function getPeriodRange(periodRaw: string) {
 
       // Product Posting tasks carry per-link QA on drm.task_files — the
       // whole-task "Send to QA" hand-off is only legal once every submitted
-      // link has qa_status = 'approved' (no pending / unsent / rejected left).
+      // link has been sent to QA (none unsent) and QA has rejected none of them
+      // (a rejected link puts the project in "QA Link Revise" until it is resubmitted).
       if (departmentTypeMatchesFamily(task.department_type, "product_posting")) {
         const linkRes = await pool.query(
           `SELECT count(*)::int AS total,
-                  count(*) FILTER (WHERE qa_status = 'approved')::int AS approved
+                  count(*) FILTER (WHERE qa_status = 'approved')::int AS approved,
+                  count(*) FILTER (WHERE send_to_qa = true OR qa_status IS NOT NULL)::int AS sent,
+                  count(*) FILTER (WHERE qa_status = 'rejected')::int AS rejected
              FROM drm.task_files
             WHERE task_id = $1
               AND file_url IS NULL
@@ -1653,19 +2156,29 @@ function getPeriodRange(periodRaw: string) {
         );
         const total = Number(linkRes.rows[0]?.total) || 0;
         const approved = Number(linkRes.rows[0]?.approved) || 0;
-        const pending = Math.max(0, total - approved);
+        const sent = Number(linkRes.rows[0]?.sent) || 0;
+        const rejected = Number(linkRes.rows[0]?.rejected) || 0;
+        const unsent = Math.max(0, total - sent);
         if (total === 0) {
           return res.status(400).json({
-            error: "No links submitted for this Product Posting task yet. Links must be QA-approved before Send to QA.",
+            error: "No links submitted for this Product Posting task yet. Links must be sent to QA before Send to QA.",
             pendingLinks: 0,
             totalLinks: 0,
             approvedLinks: 0,
           });
         }
-        if (pending > 0) {
+        if (unsent > 0) {
           return res.status(400).json({
-            error: `${pending} of ${total} link(s) still pending QA approval. Approve all links before Send to QA.`,
-            pendingLinks: pending,
+            error: `${unsent} of ${total} link(s) not sent to QA yet. Send all links to QA before Send to QA.`,
+            pendingLinks: unsent,
+            totalLinks: total,
+            approvedLinks: approved,
+          });
+        }
+        if (rejected > 0) {
+          return res.status(400).json({
+            error: `${rejected} link(s) were rejected by QA (QA Link Revise). Fix and resubmit them first.`,
+            pendingLinks: rejected,
             totalLinks: total,
             approvedLinks: approved,
           });
@@ -1676,6 +2189,17 @@ function getPeriodRange(periodRaw: string) {
         `UPDATE drm.tasks SET sent_to_qa_at = now() WHERE id = $1 RETURNING sent_to_qa_at`,
         [req.params.id],
       );
+      // Product Posting "Complete Task" modal: Status = Complete (+ optional Stage).
+      const stage = typeof req.body?.stage === "string" ? req.body.stage.trim() : "";
+      if (stage) {
+        await taskStatusHistoryRepository.create({
+          taskId: req.params.id,
+          userId: req.user.userId,
+          fromStatus: "Completed" as any,
+          toStatus: "Completed" as any,
+          notes: JSON.stringify({ reason: "Manager complete — sent to QA", managerComplete: true, stage }),
+        } as any);
+      }
       res.json({ success: true, sentToQaAt: updated.rows[0].sent_to_qa_at });
     } catch (error) {
       console.error("Error sending task to QA:", error);
@@ -2310,9 +2834,19 @@ function getPeriodRange(periodRaw: string) {
         `),
       ]);
 
+      // Assign To: a department manager (PP / D&D / SEO-SMM / IT / Software) gets their own team
+      // (same role-based team as Add Penalty), not every user in the company.
+      let users = usersRes.rows;
+      const teamRoles = DEPARTMENT_TEAM_ROLES[resolveRequestUserRole(req)];
+      if (teamRoles) {
+        const team = new Set(await listDepartmentTeamIds(teamRoles));
+        team.add(String(req.user.userId));
+        users = users.filter((u: any) => team.has(String(u.id)));
+      }
+
       res.json({
         projects: projectsRes.rows,
-        users: usersRes.rows,
+        users,
         priorities: ["Low", "Medium", "High"],
       });
     } catch (error) {
@@ -4063,7 +4597,7 @@ function getPeriodRange(periodRaw: string) {
       // will never happen for them.
       let deptTypeByTaskId: Record<string, string | null> = {};
       // Per-link QA progress for Product Posting (approved / total / pending).
-      let linkStatsByTaskId: Record<string, { approved: number; total: number; pending: number }> = {};
+      let linkStatsByTaskId: Record<string, { approved: number; total: number; pending: number; sent: number; rejected: number }> = {};
       if (taskIds.length > 0) {
         const [companyRows, timeRows, qaRows, statusRows, verificationRows, deptRows, linkRows] = await Promise.all([
           pool.query(
@@ -4108,7 +4642,9 @@ function getPeriodRange(periodRaw: string) {
           pool.query(
             `SELECT task_id,
                     count(*)::int AS total,
-                    count(*) FILTER (WHERE qa_status = 'approved')::int AS approved
+                    count(*) FILTER (WHERE qa_status = 'approved')::int AS approved,
+                    count(*) FILTER (WHERE send_to_qa = true OR qa_status IS NOT NULL)::int AS sent,
+                    count(*) FILTER (WHERE qa_status = 'rejected')::int AS rejected
                FROM drm.task_files
               WHERE task_id = ANY($1::uuid[])
                 AND file_url IS NULL
@@ -4146,10 +4682,16 @@ function getPeriodRange(periodRaw: string) {
           acc[row.task_id] = row.department_type;
           return acc;
         }, {});
-        linkStatsByTaskId = linkRows.rows.reduce((acc: Record<string, { approved: number; total: number; pending: number }>, row: any) => {
+        linkStatsByTaskId = linkRows.rows.reduce((acc: Record<string, { approved: number; total: number; pending: number; sent: number; rejected: number }>, row: any) => {
           const total = Number(row.total) || 0;
           const approved = Number(row.approved) || 0;
-          acc[row.task_id] = { approved, total, pending: Math.max(0, total - approved) };
+          acc[row.task_id] = {
+            approved,
+            total,
+            pending: Math.max(0, total - approved),
+            sent: Number(row.sent) || 0,
+            rejected: Number(row.rejected) || 0,
+          };
           return acc;
         }, {});
       }
@@ -4166,7 +4708,17 @@ function getPeriodRange(periodRaw: string) {
         linkApprovedQty: h.task?.id ? linkStatsByTaskId[h.task.id]?.approved ?? 0 : 0,
         linkTotalQty: h.task?.id ? linkStatsByTaskId[h.task.id]?.total ?? 0 : 0,
         linkPendingQty: h.task?.id ? linkStatsByTaskId[h.task.id]?.pending ?? 0 : 0,
+        linkSentQty: h.task?.id ? linkStatsByTaskId[h.task.id]?.sent ?? 0 : 0,
+        linkRejectedQty: h.task?.id ? linkStatsByTaskId[h.task.id]?.rejected ?? 0 : 0,
+        // Product Posting: QA rejected at least one link of this project → "QA Link Revise".
+        qaLinkRevise:
+          !!h.task?.id &&
+          departmentTypeMatchesFamily(deptTypeByTaskId[h.task.id] ?? "", "product_posting") &&
+          (linkStatsByTaskId[h.task.id]?.rejected ?? 0) > 0,
       }));
+      // QA / Verification reviewers use this same feed to see what was sent to them.
+      const viewerIsReviewer =
+        roleLower === "qa_manager" || roleLower.startsWith("qa_") || roleLower.includes("verification");
 
       // This feed is one row per status-history EVENT, so a single task that
       // cycles through review more than once (submit -> QA return -> reassign
@@ -4222,6 +4774,14 @@ function getPeriodRange(periodRaw: string) {
         // verification_reviewed_at being set means fully closed, graduated
         // to /api/pms/complete-closed-projects instead of showing here.
         if (row.verificationReviewedAt) continue;
+        // Product Posting: once the manager has sent the project to QA it is with QA and leaves this
+        // list — unless QA rejected one of its links, then it comes back as "QA Link Revise".
+        if (
+          !viewerIsReviewer &&
+          row.sentToQaAt &&
+          !row.qaLinkRevise &&
+          departmentTypeMatchesFamily(row.departmentType ?? "", "product_posting")
+        ) continue;
         const existing = latestByTaskId.get(taskId);
         if (!existing || new Date(row.changedAt).getTime() > new Date(existing.changedAt).getTime()) {
           latestByTaskId.set(taskId, {
@@ -4244,7 +4804,7 @@ function getPeriodRange(periodRaw: string) {
         const start = (page - 1) * pageSize;
         const slice = deduped.slice(start, start + pageSize);
         return res.json({
-          items: slice,
+          items: await addTaskTableDetails(slice),
           total: deduped.length,
           page,
           pageSize,
@@ -4252,7 +4812,7 @@ function getPeriodRange(periodRaw: string) {
         });
       }
 
-      res.json(deduped);
+      res.json(await addTaskTableDetails(deduped));
     } catch (error) {
       console.error("Error fetching task history:", error);
       res.status(500).json({ error: "Failed to fetch task history" });
@@ -4533,12 +5093,35 @@ function getPeriodRange(periodRaw: string) {
         return res.status(401).json({ error: "Not authenticated" });
       }
 
-      const { department } = req.query;
-      const templates = await taskTemplatesRepository.findAll(department as string | undefined);
+      // ?department=<family key> or ?departmentType=<a project's department_type, any spelling>
+      const department = resolveTemplateDepartment(req.query.department, req.query.departmentType);
+      const templates = await taskTemplatesRepository.findAll(department);
       res.json(templates);
     } catch (error) {
       console.error("Error fetching task templates:", error);
       res.status(500).json({ error: "Failed to fetch task templates" });
+    }
+  });
+
+  // GET /api/pms/task-templates/groups - group names for the Predefine Task modal
+  app.get("/api/pms/task-templates/groups", async (req, res) => {
+    try {
+      if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+      res.json(await taskTemplatesRepository.groups());
+    } catch (error) {
+      console.error("Error fetching task template groups:", error);
+      res.status(500).json({ error: "Failed to fetch task template groups" });
+    }
+  });
+
+  // GET /api/pms/task-templates/departments - department dropdown (old DRM webxl_department)
+  app.get("/api/pms/task-templates/departments", async (req, res) => {
+    try {
+      if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+      res.json(await taskTemplatesRepository.departments());
+    } catch (error) {
+      console.error("Error fetching task template departments:", error);
+      res.status(500).json({ error: "Failed to fetch departments" });
     }
   });
 
@@ -4573,12 +5156,11 @@ function getPeriodRange(periodRaw: string) {
         time: _p.time,
         detail: _p.detail,
         repeatDaily: _p.repeatDaily,
-        department: _p.department,
-        isActive: _p.isActive,
-        createdByUserId: req.user.userId
+        department: resolveTemplateDepartment(_p.department, _p.departmentType) ?? null,
+        groupName: typeof _p.groupName === "string" && _p.groupName.trim() ? _p.groupName.trim() : "Main",
       });
 
-      const template = await taskTemplatesRepository.create(validated);
+      const template = await taskTemplatesRepository.create(validated, req.user.userId);
       res.status(201).json(template);
     } catch (error) {
       if (error instanceof z.ZodError) {

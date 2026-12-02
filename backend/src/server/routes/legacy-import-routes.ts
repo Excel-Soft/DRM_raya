@@ -67,7 +67,7 @@ async function getRun(id: string) {
   return rows[0] ?? null;
 }
 
-async function startJob(runId: string, mode: "check" | "apply" | "rollback", filePath: string | null) {
+async function startJob(runId: string, mode: "check" | "apply" | "rollback" | "sync", filePath: string | null) {
   await reapDeadJobs();
   const busy = await pool.query(
     `SELECT id FROM migration_meta.import_runs WHERE status = ANY($1) LIMIT 1`, [BUSY]);
@@ -82,7 +82,7 @@ async function startJob(runId: string, mode: "check" | "apply" | "rollback", fil
     stdio: ["ignore", log, log],
   });
   fs.closeSync(log);
-  const busyStatus = { check: "checking", apply: "applying", rollback: "rolling_back" }[mode];
+  const busyStatus = { check: "checking", apply: "applying", rollback: "rolling_back", sync: "applying" }[mode];
   await pool.query(
     `UPDATE migration_meta.import_runs SET status = $2, pid = $3, error = NULL, progress = 'Starting…' WHERE id = $1`,
     [runId, busyStatus, child.pid ?? null]);
@@ -106,12 +106,25 @@ export function registerLegacyImportRoutes(app: Express) {
                 r.created_at AS "createdAt", r.checked_at AS "checkedAt", r.applied_at AS "appliedAt",
                 r.rolled_back_at AS "rolledBackAt", r.report->'totals' AS totals, r.report->>'mode' AS "reportMode",
                 cu.name AS "createdByName", au.name AS "appliedByName",
-                EXISTS (SELECT 1 FROM migration_meta.import_row_history h WHERE h.run_id = r.id) AS "hasChanges"
+                EXISTS (SELECT 1 FROM migration_meta.import_row_history h WHERE h.run_id = r.id) AS "hasChanges",
+                (r.status = 'failed' AND r.report->>'mode' = 'apply' AND NOT (r.report ? 'modernSync')) AS "canContinue",
+                r.file_path
            FROM migration_meta.import_runs r
            LEFT JOIN drm.users cu ON cu.id = r.created_by
            LEFT JOIN drm.users au ON au.id = r.applied_by
           ORDER BY r.created_at DESC LIMIT 100`);
-      res.json(rows);
+      // An unfinished upload reports how much reached the server, so the page can resume it
+      // from there (and tell a stalled upload from one still in progress).
+      res.json(rows.map(({ file_path, ...r }) => {
+        if (r.status !== "uploading") return r;
+        let receivedBytes = 0, lastChunkAt: string | null = null;
+        try {
+          const st = fs.statSync(file_path);
+          receivedBytes = st.size;
+          lastChunkAt = st.mtime.toISOString();
+        } catch { /* file missing: nothing received */ }
+        return { ...r, receivedBytes, lastChunkAt };
+      }));
     } catch (e) { fail(res, e, "list imports"); }
   });
 
@@ -184,11 +197,11 @@ export function registerLegacyImportRoutes(app: Express) {
     } catch (e) { fail(res, e, "finish upload"); }
   });
 
-  app.post(`${base}/runs/:id/:action(check|apply|rollback|discard)`, requireAdmin, async (req, res) => {
+  app.post(`${base}/runs/:id/:action(check|apply|rollback|discard|continue)`, requireAdmin, async (req, res) => {
     try {
       const run = await getRun(req.params.id);
       if (!run) return res.status(404).json({ error: "Import not found" });
-      const action = req.params.action as "check" | "apply" | "rollback" | "discard";
+      const action = req.params.action as "check" | "apply" | "rollback" | "discard" | "continue";
       const fileExists = !!run.file_path && fs.existsSync(run.file_path);
 
       if (action === "discard") {
@@ -197,6 +210,24 @@ export function registerLegacyImportRoutes(app: Express) {
         }
         if (fileExists) fs.unlinkSync(run.file_path);
         await pool.query(`UPDATE migration_meta.import_runs SET status = 'discarded', progress = 'File deleted' WHERE id = $1`, [run.id]);
+        return res.json({ ok: true });
+      }
+      if (action === "continue") {
+        // A failed import whose old-data part finished: run only the new-system sync.
+        const canContinue = run.status === "failed" && run.report?.mode === "apply" && !("modernSync" in (run.report ?? {}));
+        if (!canContinue) return res.status(409).json({ error: "Only an import that stopped after the old data was imported can be continued" });
+        await pool.query(`UPDATE migration_meta.import_runs SET applied_by = $2 WHERE id = $1`, [run.id, userId(req)]);
+        await startJob(run.id, "sync", null);
+        recordAuditLog({
+          actorUserId: userId(req) ?? undefined,
+          activeRole: userRoles(req)[0],
+          action: "legacy_import.continue",
+          module: "admin",
+          entityType: "LegacyImportRun",
+          entityId: run.id,
+          after: { fileName: run.file_name, totals: run.report?.totals ?? null },
+          req,
+        }).catch((e) => console.error("[legacy-import] audit log failed:", e));
         return res.json({ ok: true });
       }
       if (action === "check") {

@@ -143,7 +143,7 @@ const isTodayProject = (row: any) => {
 // ── Main Component ─────────────────────────────────────────────────────────────
 export function QAManagerWidget() {
     const [, setLocation] = useLocation();
-    const [projectTab, setProjectTab] = useState<"today" | "pending">("today");
+    const [projectTab, setProjectTab] = useState<"today" | "pending" | "complete">("today");
     const [sellingPeriod, setSellingPeriod] = useState("LD");
     const [entriesCount, setEntriesCount] = useState("10");
     const [searchQuery, setSearchQuery] = useState("");
@@ -208,6 +208,16 @@ export function QAManagerWidget() {
             const res = await apiRequest("GET", `/api/pms/stats?period=${statsPeriod}`);
             return res.json();
         }
+    });
+
+    // "Complete Project" tab: tasks QA has already completed (loaded only when the tab is open).
+    const { data: completedQaData, isLoading: isLoadingCompletedQa } = useQuery({
+        queryKey: ["/api/product-posting/qa/queue", "completed"],
+        enabled: projectTab === "complete",
+        queryFn: async () => {
+            const res = await apiRequest("GET", "/api/product-posting/qa/queue?completed=true");
+            return res.json();
+        },
     });
 
     const { data: myTasksData } = useQuery({
@@ -454,7 +464,24 @@ export function QAManagerWidget() {
         .filter((row: any) => !isTodayProject(row))
         .map((row: any, idx: number) => ({ ...row, no: idx + 1 }));
 
-    const projectsToDisplay = projectTab === "today" ? todayProjects : pendingProjects;
+    const completedProjects = ((completedQaData as any)?.data || []).map((p: any, idx: number) => ({
+        no: idx + 1,
+        company: p.companyName || "N/A",
+        tasker: p.assignee?.name || "Posting Executive",
+        project: p.name || p.title,
+        status: "Complete",
+        qty: p.qty != null && Number(p.qty) > 0 ? String(p.qty) : "-",
+        invoiceNumber: p.invoiceNumber ? `#${p.invoiceNumber}` : "-",
+        time: p.qaReviewedAt
+            ? new Date(p.qaReviewedAt).toLocaleString("en-PK", { timeZone: "Asia/Karachi", day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: true })
+            : "N/A",
+        vmComment: p.vmComment || "",
+        id: p.taskId,
+        links: extractProvidedLinks(p),
+        raw: p,
+    }));
+
+    const projectsToDisplay = projectTab === "today" ? todayProjects : projectTab === "pending" ? pendingProjects : completedProjects;
 
     return (
         <div className="space-y-4 min-w-0">
@@ -514,6 +541,12 @@ export function QAManagerWidget() {
                                 >
                                     Pending
                                 </button>
+                                <button
+                                    onClick={() => setProjectTab("complete")}
+                                    className={`px-6 py-1.5 text-[12px] font-bold rounded-md transition-all ${projectTab === "complete" ? "bg-[#00a65a] text-white shadow-sm" : "text-gray-500 dark:text-slate-400 hover:text-gray-700 font-medium"}`}
+                                >
+                                    Complete Project
+                                </button>
                             </div>
                         </div>
                         <div className="overflow-x-auto">
@@ -570,17 +603,19 @@ export function QAManagerWidget() {
                                                             className="h-5 w-5 text-[#00a65a] -rotate-45 cursor-pointer hover:scale-110 transition-transform dark:text-zinc-400" 
                                                             onClick={() => openLinksDialog(row)} 
                                                         />
-                                                        <Send 
+                                                        {projectTab !== "complete" && (<Send 
                                                             className="h-5 w-5 text-[#00a65a] cursor-pointer hover:scale-110 transition-transform dark:text-zinc-400" 
                                                             onClick={() => openStatusDialog(row)} 
-                                                        />
+                                                        />)}
                                                     </div>
                                                 </td>
                                             </tr>
                                         ))
                                     ) : (
                                         <tr>
-                                            <td colSpan={4} className="py-10 text-center text-gray-400 italic font-medium">No projects found</td>
+                                            <td colSpan={5} className="py-10 text-center text-gray-400 italic font-medium">
+                                                {projectTab === "complete" && isLoadingCompletedQa ? "Loading..." : projectTab === "complete" ? "No completed projects yet" : "No projects found"}
+                                            </td>
                                         </tr>
                                     )}
                                 </tbody>

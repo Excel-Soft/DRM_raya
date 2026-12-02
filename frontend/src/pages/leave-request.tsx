@@ -61,7 +61,11 @@ import {
   History,
   Briefcase,
   User,
+  Check,
+  ChevronsUpDown,
 } from "lucide-react";
+import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
+import { cn } from "@/lib/utils";
 import type { LeaveRequest } from "@shared/schema";
 
 type LeaveStats = {
@@ -440,28 +444,13 @@ export default function LeaveRequestPage() {
                       render={({ field }) => (
                         <FormItem>
                           <FormLabel>Alternative Contact</FormLabel>
-                          <Select onValueChange={field.onChange} defaultValue={field.value}>
-                            <FormControl>
-                              <SelectTrigger data-testid="select-alternative">
-                                <SelectValue placeholder="Select an alternative contact" />
-                              </SelectTrigger>
-                            </FormControl>
-                            <SelectContent>
-                              {loadingColleagues ? (
-                                <SelectItem value="loading" disabled>Loading colleagues...</SelectItem>
-                              ) : colleagueError ? (
-                                <SelectItem value="error" disabled>Error: {colleagueError}</SelectItem>
-                              ) : colleagues && colleagues.length > 0 ? (
-                                colleagues.map((colleague) => (
-                                  <SelectItem key={colleague.id} value={colleague.fullName || colleague.email}>
-                                    {colleague.fullName || colleague.email}
-                                  </SelectItem>
-                                ))
-                              ) : (
-                                <SelectItem value="none" disabled>No colleagues found</SelectItem>
-                              )}
-                            </SelectContent>
-                          </Select>
+                          <AlternativeContactPicker
+                            value={field.value}
+                            onChange={field.onChange}
+                            colleagues={colleagues}
+                            loading={loadingColleagues}
+                            error={colleagueError}
+                          />
                           <FormMessage />
                         </FormItem>
                       )}
@@ -690,5 +679,69 @@ export default function LeaveRequestPage() {
         </Tabs>
       </div>
     </main>
+  );
+}
+
+/** Searchable colleague picker; stores the colleague's name (same value the old Select used). */
+function AlternativeContactPicker({
+  value,
+  onChange,
+  colleagues,
+  loading,
+  error,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  colleagues?: any[];
+  loading: boolean;
+  error: string;
+}) {
+  const [open, setOpen] = useState(false);
+  // Same name twice in the list (two accounts) showed up doubled in the old Select; keep one.
+  const options = Array.from(
+    new Set((colleagues ?? []).map((c) => String(c.fullName || c.email || "").trim()).filter(Boolean)),
+  ).sort((a, b) => a.localeCompare(b));
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <FormControl>
+          <Button
+            type="button"
+            variant="outline"
+            role="combobox"
+            data-testid="select-alternative"
+            className={cn("w-full justify-between font-normal", !value && "text-muted-foreground")}
+          >
+            <span className="truncate">{value || "Select an alternative contact"}</span>
+            <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
+          </Button>
+        </FormControl>
+      </PopoverTrigger>
+      <PopoverContent className="w-[--radix-popover-trigger-width] p-0" align="start">
+        <Command>
+          <CommandInput placeholder="Search colleague..." />
+          <CommandList>
+            <CommandEmpty>
+              {loading ? "Loading colleagues..." : error ? `Error: ${error}` : "No colleagues found."}
+            </CommandEmpty>
+            <CommandGroup className="max-h-64 overflow-y-auto">
+              {options.map((name) => (
+                <CommandItem
+                  key={name}
+                  value={name}
+                  onSelect={() => {
+                    onChange(name);
+                    setOpen(false);
+                  }}
+                >
+                  <Check className={cn("mr-2 h-4 w-4", value === name ? "opacity-100" : "opacity-0")} />
+                  {name}
+                </CommandItem>
+              ))}
+            </CommandGroup>
+          </CommandList>
+        </Command>
+      </PopoverContent>
+    </Popover>
   );
 }

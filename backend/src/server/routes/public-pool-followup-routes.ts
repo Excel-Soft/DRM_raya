@@ -1,6 +1,11 @@
 import { type Express } from "express";
 import { pool } from "../db";
 import {
+  RECENT_DEAL_CUSTOMERS_SQL,
+  RECENT_SERVICE_FOLLOWUPS_SQL,
+  normServiceName,
+} from "../services/public-pool-followup.service";
+import {
   LEGACY_MAIN_SERVICE_ID_TO_NAME,
   legacySubServicesByMainId,
 } from "../../shared/followup-services-catalog";
@@ -22,36 +27,37 @@ export function registerPublicPoolFollowupRoutes(app: Express) {
     SELECT customer_id::text FROM drm.invoices WHERE created_at >= NOW() - INTERVAL '60 days'
   `;
 
+  // Shared numbers for the counters: total companies, companies with a quotation /
+  // invoice in 60 days (nothing open for them), and per normalized sub-service the
+  // other companies followed up on it in 60 days.
+  async function countsBase() {
+    const [totalRes, dealRes, subRes] = await Promise.all([
+      pool.query("SELECT COUNT(*)::int AS count FROM drm.customers WHERE coalesce(is_deleted, false) = false"),
+      pool.query(`SELECT COUNT(DISTINCT customer_id)::int AS count FROM (${RECENT_DEAL_CUSTOMERS_SQL}) d`),
+      pool.query(
+        `SELECT r.sub, array_agg(DISTINCT r.customer_id::text) AS ids
+           FROM (${RECENT_SERVICE_FOLLOWUPS_SQL}) r
+          WHERE NOT EXISTS (SELECT 1 FROM (${RECENT_DEAL_CUSTOMERS_SQL}) d WHERE d.customer_id = r.customer_id)
+          GROUP BY r.sub`,
+      ),
+    ]);
+    const bySub = new Map<string, string[]>();
+    for (const r of subRes.rows) bySub.set(String(r.sub), r.ids || []);
+    return { total: totalRes.rows[0].count as number, deal: dealRes.rows[0].count as number, bySub };
+  }
+
   // 1. GET /api/sales/public-pool-followup/main-services
   app.get("/api/sales/public-pool-followup/main-services", async (req, res) => {
     try {
-      // Get total customers
-      const totalRes = await pool.query("SELECT COUNT(*) as count FROM drm.customers");
-      const totalCompanies = parseInt(totalRes.rows[0].count, 10);
-
-      // Get base excluded
-      const excludedBaseRes = await pool.query(getExcludedBaseQuery);
-      const excludedBaseIds = new Set(excludedBaseRes.rows.map(r => r.customer_id));
-
-      const result: Record<string, number> = { "1": 0, "2": 0, "3": 0, "4": 0, "5": 0 };
-
-      for (const [id, name] of Object.entries(mainServiceNames)) {
-        // Exclude those with follow-ups for this main service category
-        const excludedThis = new Set(excludedBaseIds);
-        const followupRes = await pool.query(`
-          SELECT DISTINCT customer_id 
-          FROM drm.lead_activities 
-          WHERE created_at >= NOW() - INTERVAL '60 days' 
-            AND meta->>'service_for' ILIKE $1
-        `, [`%${name}%`]); // Legacy matched service_for like %name%
-
-        for (const row of followupRes.rows) {
-          excludedThis.add(row.customer_id);
+      const { total, deal, bySub } = await countsBase();
+      const result: Record<string, number> = {};
+      for (const id of Object.keys(mainServiceNames)) {
+        const followed = new Set<string>();
+        for (const sub of subServicesMap[id] || []) {
+          for (const cid of bySub.get(normServiceName(sub)) || []) followed.add(cid);
         }
-
-        result[id] = totalCompanies - excludedThis.size;
+        result[id] = Math.max(0, total - deal - followed.size);
       }
-
       res.json(result);
     } catch (err: any) {
       console.error("Error fetching main-services counts:", err);
@@ -66,52 +72,42 @@ export function registerPublicPoolFollowupRoutes(app: Express) {
       if (!mainServiceId || !subServicesMap[mainServiceId]) {
         return res.status(400).json({ error: "Invalid mainServiceId" });
       }
-
-      const subServices = subServicesMap[mainServiceId];
-      const countsMap: Record<string, number> = {};
-      subServices.forEach(s => (countsMap[s.toLowerCase()] = 0));
-
-      const totalRes = await pool.query("SELECT COUNT(*) as count FROM drm.customers");
-      const totalCompanies = parseInt(totalRes.rows[0].count, 10);
-
-      const excludedBaseRes = await pool.query(getExcludedBaseQuery);
-      const excludedBaseIds = new Set(excludedBaseRes.rows.map(r => r.customer_id));
-
-      // Fetch followups for all sub-services of this main service type in one go
-      const followupRes = await pool.query(`
-        SELECT customer_id, meta->>'service_type' as service_type
-        FROM drm.lead_activities
-        WHERE created_at >= NOW() - INTERVAL '60 days'
-          AND meta->>'service_type' IS NOT NULL
-      `);
-
-      const subExclusions: Record<string, Set<string>> = {};
-      for (const row of followupRes.rows) {
-        const type = (row.service_type || "").toLowerCase().trim();
-        if (!subExclusions[type]) subExclusions[type] = new Set();
-        subExclusions[type].add(row.customer_id);
-      }
-
-      for (const sub of subServices) {
-        const type = sub.toLowerCase().trim();
-        const excludedThis = new Set(excludedBaseIds);
-        if (subExclusions[type]) {
-          for (const id of subExclusions[type]) {
-            excludedThis.add(id);
-          }
-        }
-        countsMap[type] = totalCompanies - excludedThis.size;
-      }
-
-      const result = subServices.map(sub => ({
-        name: sub,
-        count: countsMap[sub.toLowerCase()] || 0,
-      }));
-
-      res.json(result);
+      const { total, deal, bySub } = await countsBase();
+      res.json(
+        subServicesMap[mainServiceId].map((sub) => ({
+          name: sub,
+          count: Math.max(0, total - deal - (bySub.get(normServiceName(sub))?.length || 0)),
+        })),
+      );
     } catch (err: any) {
       console.error("Error fetching sub-services counts:", err);
       res.status(500).json({ error: "Failed to fetch sub-services counts" });
+    }
+  });
+
+  // GET /api/sales/global-company-search?q= — old func.php `searchGlobalCompany`
+  // (Global Quotation / Global Follow-up pages): any customer in DRM by company
+  // name or company ID, newest first, max 20.
+  app.get("/api/sales/global-company-search", async (req, res) => {
+    try {
+      if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+      const q = String(req.query.q ?? "").trim();
+      if (q.length < 2) return res.json({ data: [] });
+      const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+      const result = await pool.query(
+        `SELECT c.id, c.drm_id AS com_id, c.company_name AS cname, c.account_name,
+                c.email, c.phone, coalesce(u.full_name, u.name) AS assigned_to
+           FROM drm.customers c
+           LEFT JOIN drm.users u ON c.owner_user_id = u.id
+          WHERE btrim(c.company_name) ILIKE $1 OR c.drm_id ILIKE $1
+          ORDER BY c.created_at DESC
+          LIMIT 20`,
+        [like],
+      );
+      res.json({ data: result.rows });
+    } catch (err: any) {
+      console.error("Error in global company search:", err);
+      res.status(500).json({ error: "Failed to search customers" });
     }
   });
 
@@ -127,31 +123,25 @@ export function registerPublicPoolFollowupRoutes(app: Express) {
         return res.status(400).json({ error: "subService is required" });
       }
 
+      // Companies whose THIS service is open: no follow-up on it in 60 days and no
+      // quotation / invoice in 60 days. "Assigned To" stays the company's owner.
       const query = `
-        SELECT 
-          c.id, c.drm_id as com_id, c.company_name as cname, c.account_name, 
-          c.email, c.phone, u.name as assigned_to
+        SELECT
+          c.id, c.drm_id as com_id, c.company_name as cname, c.account_name,
+          c.email, c.phone, coalesce(u.full_name, u.name) as assigned_to
         FROM drm.customers c
         LEFT JOIN drm.users u ON c.owner_user_id = u.id
-        WHERE NOT EXISTS (
-            SELECT 1 FROM drm.lead_activities la
-            WHERE la.customer_id = c.id
-              AND la.meta->>'service_type' = $1
-              AND la.created_at >= NOW() - INTERVAL '60 days'
-        )
-        AND NOT EXISTS (
-            SELECT 1 FROM drm.quotations q 
-            WHERE q.customer_id = c.id::text AND q.created_at >= NOW() - INTERVAL '60 days'
-        )
-        AND NOT EXISTS (
-            SELECT 1 FROM drm.invoices i 
-            WHERE i.customer_id = c.id AND i.created_at >= NOW() - INTERVAL '60 days'
-        )
+        WHERE coalesce(c.is_deleted, false) = false
+          AND NOT EXISTS (
+            SELECT 1 FROM (${RECENT_SERVICE_FOLLOWUPS_SQL}) r
+             WHERE r.customer_id = c.id AND r.sub = $1
+          )
+          AND NOT EXISTS (SELECT 1 FROM (${RECENT_DEAL_CUSTOMERS_SQL}) d WHERE d.customer_id = c.id)
         ORDER BY c.created_at DESC
         LIMIT $2 OFFSET $3
       `;
 
-      const result = await pool.query(query, [subService, pageSize + 1, offset]);
+      const result = await pool.query(query, [normServiceName(subService), pageSize + 1, offset]);
       
       const hasNextPage = result.rows.length > pageSize;
       const data = hasNextPage ? result.rows.slice(0, pageSize) : result.rows;

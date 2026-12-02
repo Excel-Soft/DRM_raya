@@ -57,6 +57,11 @@ type ServicePoolEntry = {
     dropoutCategory: string | null;
     startedAt: string;
     updatedAt: string;
+    // Old-DRM tabs (dropout / duplicate) come from the legacy tables.
+    isLegacy?: boolean;
+    startDate?: string | null;
+    expireDate?: string | null;
+    createDate?: string | null;
 };
 
 type UserOption = { id: string; name?: string | null; full_name?: string | null };
@@ -355,6 +360,9 @@ export default function ServicePool() {
     ];
 
     const totalPages = Math.ceil((listData?.total || 0) / pageSize);
+    const isDropoutTab = activeFilter === "dropoutIn1Year" || activeFilter === "dropoutMoreThan1Year";
+    const isDuplicateTab = activeFilter === "duplicateData";
+    const mainColCount = 11 + (isDropoutTab ? 2 : 0) + (isDuplicateTab ? 1 : 0);
 
     // Export functionality
     const getAllDataForExport = async () => {
@@ -632,6 +640,9 @@ export default function ServicePool() {
                                         <TableHead className="font-bold text-slate-700 dark:text-zinc-300 h-10 py-2">Acc Holder</TableHead>
                                         <TableHead className="font-bold text-slate-700 dark:text-zinc-300 h-10 py-2">Contact No</TableHead>
                                         <TableHead className="font-bold text-slate-700 dark:text-zinc-300 h-10 py-2">BV-Date</TableHead>
+                                        {isDropoutTab && <TableHead className="font-bold text-slate-700 dark:text-zinc-300 h-10 py-2">Start</TableHead>}
+                                        {isDropoutTab && <TableHead className="font-bold text-slate-700 dark:text-zinc-300 h-10 py-2">Expire</TableHead>}
+                                        {isDuplicateTab && <TableHead className="font-bold text-slate-700 dark:text-zinc-300 h-10 py-2">Create Date</TableHead>}
                                         <TableHead className="font-bold text-slate-700 dark:text-zinc-300 h-10 py-2 text-center">Action</TableHead>
                                     </TableRow>
                                 </TableHeader>
@@ -639,7 +650,7 @@ export default function ServicePool() {
                                     {isLoadingList ? (
                                         Array.from({ length: 5 }).map((_, rowIndex) => (
                                             <TableRow key={rowIndex}>
-                                                {Array.from({ length: 11 }).map((_, colIndex) => (
+                                                {Array.from({ length: mainColCount }).map((_, colIndex) => (
                                                     <TableCell key={colIndex} className="py-2.5">
                                                         <Skeleton className="h-4 w-full" />
                                                     </TableCell>
@@ -648,7 +659,7 @@ export default function ServicePool() {
                                         ))
                                     ) : (listData?.items ?? []).length === 0 ? (
                                         <TableRow>
-                                            <TableCell colSpan={11} className="h-32 text-center text-slate-500">
+                                            <TableCell colSpan={mainColCount} className="h-32 text-center text-slate-500">
                                                 No records found.
                                             </TableCell>
                                         </TableRow>
@@ -691,7 +702,9 @@ export default function ServicePool() {
                                                 <TableCell className="py-2.5 text-slate-600 dark:text-zinc-400">{row.accountHolder || "-"}</TableCell>
                                                 <TableCell className="py-2.5 text-slate-600 dark:text-zinc-400">{row.contactNo || "-"}</TableCell>
                                                 <TableCell className="py-2.5">
-                                                    {row.bvDate ? (
+                                                    {row.isLegacy ? (
+                                                        <span className="text-slate-400">-</span>
+                                                    ) : row.bvDate ? (
                                                         <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium bg-emerald-100 text-emerald-800 dark:bg-emerald-900/30 dark:text-emerald-400">
                                                             Complete
                                                         </span>
@@ -701,6 +714,9 @@ export default function ServicePool() {
                                                         </span>
                                                     )}
                                                 </TableCell>
+                                                {isDropoutTab && <TableCell className="py-2.5 text-slate-600 dark:text-zinc-400 whitespace-nowrap">{row.startDate || "-"}</TableCell>}
+                                                {isDropoutTab && <TableCell className="py-2.5 text-slate-600 dark:text-zinc-400 whitespace-nowrap">{row.expireDate || "-"}</TableCell>}
+                                                {isDuplicateTab && <TableCell className="py-2.5 text-slate-600 dark:text-zinc-400 whitespace-nowrap">{row.createDate || "-"}</TableCell>}
                                                 <TableCell className="py-2.5">
                                                     <div className="flex items-center justify-center gap-2">
                                                         <button
@@ -710,7 +726,7 @@ export default function ServicePool() {
                                                         >
                                                             <Eye className="w-3.5 h-3.5" />
                                                         </button>
-                                                        {canAssign && (
+                                                        {canAssign && !row.isLegacy && (
                                                             <button
                                                                 title="Manage"
                                                                 className="w-7 h-7 rounded-full bg-[#3b82f6] hover:bg-[#2563eb] flex items-center justify-center text-white transition-colors"

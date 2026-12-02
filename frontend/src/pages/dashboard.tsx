@@ -1,3 +1,8 @@
+import { ResponsiveContainer, BarChart as RBarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RTooltip, Cell, LabelList } from "recharts";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Megaphone, BarChart3, CalendarDays, Users } from "lucide-react";
+import { TableRowsSkeleton } from "@/components/skeletons";
+import { AdminDashboardWidgets } from "@/components/admin-dashboard-widgets";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -148,7 +153,7 @@ type TeamWorkResponse = {
 
 type MeetingsResponse = {
   success: boolean;
-  data: { items: Array<{ id: string; userName: string; startsAt: string; endsAt: string; totalMinutes: number | null }> };
+  data: { items: Array<{ id: string; userName: string; startsAt: string; endsAt: string; totalMinutes: number | null; heldBy?: string | null }>; allManagers?: boolean };
 };
 
 type TrendResponse = {
@@ -248,7 +253,11 @@ export default function Dashboard() {
   const [kpiPeriod, setKpiPeriod] = useState<string>("MONTH");
   const [activityPeriod, setActivityPeriod] = useState<string>("WC");
   const [activityPage, setActivityPage] = useState<number>(1);
-  const ACTIVITY_GROUPS_PER_PAGE = 5;
+  // Old-DRM admin home widgets (Today GM, Complaints, VAS, Alibaba pending) — admin / HOD only.
+  const isAdminDashboardRole = ["admin", "super_admin", "super_hod", "hod"].includes(
+    String(sessionStorage.getItem("userRole") || "").toLowerCase().replace(/\s+/g, "_"),
+  );
+  const ACTIVITY_ROWS_PER_PAGE = 20;
   const [queuePeriod, setQueuePeriod] = useState<string>("MONTH");
   const [queuePage, setQueuePage] = useState<number>(1);
   const [followUpFilter, setFollowUpFilter] = useState<string>("all");
@@ -407,16 +416,43 @@ export default function Dashboard() {
     return groups;
   }, [activityRows]);
 
-  const pagedActivityGroups = activityGroups.slice(
-    (activityPage - 1) * ACTIVITY_GROUPS_PER_PAGE,
-    activityPage * ACTIVITY_GROUPS_PER_PAGE,
+  // Paginate by rows (a team can have 40+ members): 20 rows per page. When a page
+  // starts inside a team, its manager row is repeated on top as "(contd.)".
+  const activityFlat = useMemo(
+    () => activityGroups.flatMap((g, gi) => [
+      ...(g.manager ? [{ gi, row: g.manager, isManager: true }] : []),
+      ...g.members.map((row) => ({ gi, row, isManager: false })),
+    ]),
+    [activityGroups],
   );
+  const activityPageCount = Math.max(1, Math.ceil(activityFlat.length / ACTIVITY_ROWS_PER_PAGE));
+  const pagedActivityGroups = useMemo(() => {
+    const slice = activityFlat.slice((activityPage - 1) * ACTIVITY_ROWS_PER_PAGE, activityPage * ACTIVITY_ROWS_PER_PAGE);
+    const out: Array<{ manager: (typeof activityGroups)[number]["manager"]; members: (typeof activityGroups)[number]["members"]; contd?: boolean }> = [];
+    for (const item of slice) {
+      let g = out[out.length - 1];
+      if (!g || (g as any).gi !== item.gi) {
+        const src = activityGroups[item.gi];
+        g = { manager: src.manager, members: [], contd: !item.isManager && !!src.manager } as any;
+        (g as any).gi = item.gi;
+        out.push(g);
+      }
+      if (!item.isManager) g.members.push(item.row);
+    }
+    return out;
+  }, [activityFlat, activityGroups, activityPage]);
   const queueItems: QueuePerformanceResponse["data"]["items"] = queueRes.data.items ?? [];
   const followUpItems: FollowUpsResponse["data"]["items"] = followUpsRes.data.items ?? [];
   const [viewFollowup, setViewFollowup] = useState<FollowUpsResponse["data"]["items"][number] | null>(null);
   const teamWorkItems: TeamWorkResponse["data"]["items"] = teamWorkRes.data.items ?? [];
   const trendLabels = trendRes.data.labels ?? [];
   const trendCounts = trendRes.data.counts ?? [];
+  const trendChartData = trendLabels.map((label, idx) => ({ day: toDateLabel(label), value: trendCounts[idx] ?? 0 }));
+  const trendTotal = trendCounts.reduce((acc, c) => acc + (c || 0), 0);
+  const trendBest = trendLabels.reduce<{ label: string; value: number } | null>(
+    (best, label, idx) => ((trendCounts[idx] ?? 0) > (best?.value ?? 0) ? { label, value: trendCounts[idx] ?? 0 } : best),
+    null,
+  );
 
   const highlightNotices = useMemo(
     () =>
@@ -552,14 +588,7 @@ export default function Dashboard() {
                   </thead>
                   <tbody>
                     {loadingActivities ? (
-                      <tr>
-                        <td colSpan={activityColumns.length + 2} className="px-1 py-3 text-center text-muted-foreground text-xs">
-                          <div className="inline-flex items-center gap-2">
-                            <Loader2 className="h-3 w-3 animate-spin" />
-                            Loading...
-                          </div>
-                        </td>
-                      </tr>
+                      <TableRowsSkeleton rows={8} cols={activityColumns.length + 2} />
                     ) : activityRows.length === 0 ? (
                       <tr>
                         <td colSpan={activityColumns.length + 2} className="px-1 py-3 text-center text-muted-foreground text-xs">
@@ -573,7 +602,7 @@ export default function Dashboard() {
                           const row = group.manager;
                           rowsOut.push(
                             <tr key={row.userId} className="last:border-0 bg-muted/40">
-                              <td className="px-1 py-1 font-bold truncate">{row.name}</td>
+                              <td className="px-1 py-1 font-bold truncate">{row.name}{group.contd ? " (contd.)" : ""}</td>
                               {activityColumns.map((col) => {
                                 const entry = row.methods[col.key as keyof typeof row.methods];
                                 const val = entry ? `${entry.done}/${entry.target}` : "-";
@@ -609,10 +638,10 @@ export default function Dashboard() {
                     )}
                   </tbody>
                 </table>
-                {activityGroups.length > ACTIVITY_GROUPS_PER_PAGE && (
+                {activityPageCount > 1 && (
                   <div className="flex items-center justify-between mt-3 px-1">
                     <span className="text-[11px] text-muted-foreground">
-                      Page {activityPage} of {Math.ceil(activityGroups.length / ACTIVITY_GROUPS_PER_PAGE)}
+                      Page {activityPage} of {activityPageCount} · {activityFlat.length} people
                     </span>
                     <div className="flex gap-2">
                       <button
@@ -623,8 +652,8 @@ export default function Dashboard() {
                         Previous
                       </button>
                       <button
-                        onClick={() => setActivityPage((p) => Math.min(Math.ceil(activityGroups.length / ACTIVITY_GROUPS_PER_PAGE), p + 1))}
-                        disabled={activityPage * ACTIVITY_GROUPS_PER_PAGE >= activityGroups.length}
+                        onClick={() => setActivityPage((p) => Math.min(activityPageCount, p + 1))}
+                        disabled={activityPage >= activityPageCount}
                         className="px-6 py-1.5 border border-slate-200 rounded-md text-[13px] font-medium text-slate-400 hover:text-slate-600 hover:bg-slate-50 transition-colors disabled:opacity-50 disabled:cursor-not-allowed dark:border-zinc-800 dark:hover:bg-zinc-800"
                       >
                         Next
@@ -862,45 +891,71 @@ export default function Dashboard() {
             <ComplaintBoxWidget />
 
             <Card className="overflow-hidden dashboard-card">
-              <CardHeader className={denseHeaderPlain}>
-                <CardTitle>Highlights</CardTitle>
+              <CardHeader className={`${denseHeaderPlain} flex flex-row items-center justify-between space-y-0`}>
+                <CardTitle className="flex items-center gap-2">
+                  <Megaphone className="h-5 w-5 text-emerald-600" />
+                  Highlights
+                </CardTitle>
+                {highlightNotices.length > 0 && (
+                  <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-xs font-semibold text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300">
+                    {highlightNotices.length} active
+                  </span>
+                )}
               </CardHeader>
               <CardContent className={denseContent}>
                 {loadingNotices ? (
-                  <div className="flex items-center gap-2 text-sm text-muted-foreground py-2">
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    Loading highlights...
+                  <div className="space-y-2">
+                    {[0, 1, 2].map((k) => (
+                      <div key={k} className="flex gap-3 rounded-lg border p-3">
+                        <Skeleton className="h-9 w-9 rounded-full" />
+                        <div className="flex-1 space-y-2">
+                          <Skeleton className="h-4 w-2/3" />
+                          <Skeleton className="h-3 w-full" />
+                          <Skeleton className="h-3 w-1/3" />
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 ) : highlightNotices.length === 0 ? (
-                  <div className="rounded-lg bg-gradient-to-r from-emerald-500 to-green-600 text-white p-3 sm:p-4">
-                    <p className="text-base sm:text-lg font-semibold">Stay on top of your team</p>
-                    <p className="text-sm text-emerald-50 mt-1">
-                      Review KPIs, meetings, and quick entries in one place.
-                    </p>
+                  <div className="flex flex-col items-center justify-center rounded-lg border border-dashed py-8 text-center">
+                    <Megaphone className="mb-2 h-6 w-6 text-muted-foreground" />
+                    <p className="text-sm font-medium">No highlights right now</p>
+                    <p className="text-xs text-muted-foreground">New notices from the Notice Board will appear here.</p>
                   </div>
                 ) : (
-                  <div className="space-y-2 max-h-64 overflow-y-auto pr-0.5">
-                    {highlightNotices.map((notice) => (
+                  <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                    {highlightNotices.map((notice, idx) => (
                       <div
                         key={notice.id}
-                        className="rounded-lg bg-gradient-to-r from-emerald-500 to-green-600 text-white p-3 sm:p-4"
+                        className="group relative flex gap-3 overflow-hidden rounded-lg border bg-card p-3 transition-shadow hover:shadow-md"
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <p className="text-sm sm:text-base font-semibold truncate">{notice.title}</p>
-                          <Badge variant="secondary" className="shrink-0 text-[10px] px-1.5 py-0 h-4">
-                            {notice.status}
-                          </Badge>
+                        <span className={`absolute inset-y-0 left-0 w-1 ${idx === 0 ? "bg-emerald-500" : "bg-emerald-300 dark:bg-emerald-700"}`} />
+                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-emerald-50 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-300">
+                          <Megaphone className="h-4 w-4" />
                         </div>
-                        {notice.description && (
-                          <p className="text-xs sm:text-sm text-emerald-50 mt-1 line-clamp-2">
-                            {notice.description}
-                          </p>
-                        )}
-                        <p className="text-[10px] text-emerald-100/80 mt-1">
-                          {notice.assignedToRole || notice.assignedToDepartment || "All Staff"}
-                          {" • "}
-                          {notice.createdAt ? new Date(notice.createdAt).toLocaleDateString() : "-"}
-                        </p>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-start justify-between gap-2">
+                            <p className="truncate text-sm font-semibold" title={notice.title}>{notice.title}</p>
+                            {idx === 0 && (
+                              <span className="shrink-0 rounded-full bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold text-white">Latest</span>
+                            )}
+                          </div>
+                          {notice.description && (
+                            <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground" title={notice.description}>
+                              {notice.description}
+                            </p>
+                          )}
+                          <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                            <span className="inline-flex items-center gap-1">
+                              <Users className="h-3 w-3" />
+                              {notice.assignedToRole || notice.assignedToDepartment || "All Staff"}
+                            </span>
+                            <span className="inline-flex items-center gap-1">
+                              <CalendarDays className="h-3 w-3" />
+                              {notice.createdAt ? new Date(notice.createdAt).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }) : "-"}
+                            </span>
+                          </div>
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -908,60 +963,119 @@ export default function Dashboard() {
               </CardContent>
             </Card>
 
-            <Card>
-              <CardHeader className={denseHeaderPlain}>
-                <CardTitle>Current Month</CardTitle>
+            <Card className="dashboard-card">
+              <CardHeader className={`${denseHeaderPlain} flex flex-row items-center justify-between space-y-0`}>
+                <CardTitle className="flex items-center gap-2">
+                  <BarChart3 className="h-5 w-5 text-emerald-600" />
+                  Current Month
+                </CardTitle>
+                <span className="text-xs text-muted-foreground">
+                  {new Date().toLocaleDateString("en-GB", { month: "long", year: "numeric" })}
+                </span>
               </CardHeader>
               <CardContent className={`${denseContent} overflow-hidden`}>
                 {trendLabels.length === 0 ? (
-                  <p className="text-sm text-muted-foreground">No data yet for this month.</p>
-                ) : (
-                  <div className="flex items-end gap-2 h-36 sm:h-44 overflow-x-auto pb-1">
-                    {trendLabels.map((label, idx) => {
-                      const value = trendCounts[idx] ?? 0;
-                      const height = value === 0 ? 4 : Math.min(100, value * 8);
-                      return (
-                        <div key={label} className="flex flex-col items-center gap-1 min-w-[36px]">
-                          <div
-                            className="w-8 rounded-t-md bg-emerald-500"
-                            style={{ height: `${height}px` }}
-                            title={`${value} leads`}
-                          />
-                          <span className="text-xs text-muted-foreground">{toDateLabel(label)}</span>
-                        </div>
-                      );
-                    })}
+                  <div className="flex flex-col items-center justify-center rounded-lg border border-dashed py-8 text-center">
+                    <BarChart3 className="mb-2 h-6 w-6 text-muted-foreground" />
+                    <p className="text-sm text-muted-foreground">No data yet for this month.</p>
                   </div>
+                ) : (
+                  <>
+                    <div className="mb-3 grid grid-cols-3 gap-2">
+                      {[
+                        ["Total leads", trendTotal.toLocaleString()],
+                        ["Active days", String(trendCounts.filter((c) => c > 0).length)],
+                        ["Best day", trendBest ? `${trendBest.value} · ${toDateLabel(trendBest.label)}` : "-"],
+                      ].map(([k, v]) => (
+                        <div key={k} className="rounded-md bg-muted/50 px-2 py-1.5">
+                          <p className="text-[10px] uppercase tracking-wide text-muted-foreground">{k}</p>
+                          <p className="truncate text-sm font-bold">{v}</p>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="h-40 sm:h-44">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <RBarChart data={trendChartData} margin={{ top: 16, right: 4, left: -28, bottom: 0 }}>
+                          <CartesianGrid strokeDasharray="3 3" vertical={false} className="stroke-slate-100 dark:stroke-zinc-800" />
+                          <XAxis dataKey="day" tickLine={false} axisLine={false} tick={{ fontSize: 10, fill: "hsl(var(--muted-foreground))" }} />
+                          <YAxis allowDecimals={false} tickLine={false} axisLine={false} tick={{ fontSize: 10, fill: "hsl(var(--muted-foreground))" }} />
+                          <RTooltip
+                            cursor={{ fill: "hsl(var(--muted))", opacity: 0.4 }}
+                            contentStyle={{ backgroundColor: "hsl(var(--card))", border: "1px solid hsl(var(--border))", borderRadius: 8, fontSize: 12 }}
+                            formatter={(v: any) => [`${v} leads`, ""]}
+                            labelFormatter={(l: any) => `Date: ${l}`}
+                          />
+                          <Bar dataKey="value" radius={[4, 4, 0, 0]} maxBarSize={28}>
+                            {trendChartData.map((d) => (
+                              <Cell key={d.day} fill={trendBest && d.value === trendBest.value ? "#059669" : "#34d399"} />
+                            ))}
+                            <LabelList dataKey="value" position="top" style={{ fontSize: 10, fill: "hsl(var(--muted-foreground))" }} />
+                          </Bar>
+                        </RBarChart>
+                      </ResponsiveContainer>
+                    </div>
+                  </>
                 )}
               </CardContent>
             </Card>
 
-            <Card>
-              <CardHeader className={denseHeaderPlain}>
-                <CardTitle>Daily Team Meeting</CardTitle>
+            <Card className="dashboard-card">
+              <CardHeader className={`${denseHeaderPlain} flex flex-row items-center justify-between space-y-0`}>
+                <CardTitle className="flex items-center gap-2">
+                  <Users className="h-5 w-5 text-emerald-600" />
+                  Daily Team Meeting
+                </CardTitle>
+                {(meetingsRes?.data.items ?? []).length > 0 && (
+                  <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-xs font-semibold text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300">
+                    {(meetingsRes?.data.items ?? []).length} today
+                  </span>
+                )}
               </CardHeader>
               <CardContent className={`${denseContent} space-y-3`}>
                 {loadingMeetings ? (
-                  <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    Loading meetings...
-                  </div>
-                ) : (meetingsRes?.data.items ?? []).length === 0 ? (
-                  <p className="text-sm text-muted-foreground">No meetings scheduled for today.</p>
-                ) : (
                   <div className="space-y-2">
-                    {(meetingsRes?.data.items ?? []).map((m) => (
-                      <div key={m.id} className="rounded-md p-3 shadow-sm bg-muted/20">
-                        <div className="flex items-center justify-between">
-                          <div className="font-medium">{m.userName}</div>
-                          <Badge variant="secondary">{minutesLabel(m.totalMinutes ?? 0)}</Badge>
+                    {[0, 1].map((k) => (
+                      <div key={k} className="flex items-center gap-3 rounded-lg border p-3">
+                        <Skeleton className="h-9 w-9 rounded-full" />
+                        <div className="flex-1 space-y-2">
+                          <Skeleton className="h-4 w-1/2" />
+                          <Skeleton className="h-3 w-1/3" />
                         </div>
-                        <div className="text-xs text-muted-foreground mt-0.5">
-                          {m.startsAt ? new Date(m.startsAt).toLocaleTimeString() : "-"} -{" "}
-                          {m.endsAt ? new Date(m.endsAt).toLocaleTimeString() : "-"}
-                        </div>
+                        <Skeleton className="h-5 w-14" />
                       </div>
                     ))}
+                  </div>
+                ) : (meetingsRes?.data.items ?? []).length === 0 ? (
+                  <div className="flex flex-col items-center justify-center rounded-lg border border-dashed py-6 text-center">
+                    <CalendarDays className="mb-2 h-6 w-6 text-muted-foreground" />
+                    <p className="text-sm text-muted-foreground">
+                      {meetingsRes?.data.allManagers ? "No team meetings held today." : "No meetings scheduled for today."}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                    {(meetingsRes?.data.items ?? []).map((m) => {
+                      const running = !m.endsAt;
+                      return (
+                        <div key={m.id} className="flex items-center gap-3 rounded-lg border bg-card p-3">
+                          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-emerald-50 text-sm font-bold text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300">
+                            {(m.userName || "?").charAt(0).toUpperCase()}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-sm font-semibold">{m.userName}</p>
+                            <p className="text-[11px] text-muted-foreground">
+                              {m.startsAt ? new Date(m.startsAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "-"}
+                              {" – "}
+                              {m.endsAt ? new Date(m.endsAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "now"}
+                              {meetingsRes?.data.allManagers && m.heldBy ? ` · Held by ${m.heldBy}` : ""}
+                            </p>
+                          </div>
+                          <span className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold ${running ? "bg-amber-50 text-amber-700" : "bg-slate-100 text-slate-700 dark:bg-zinc-800 dark:text-zinc-200"}`}>
+                            {running ? "In progress" : minutesLabel(m.totalMinutes ?? 0)}
+                          </span>
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </CardContent>
@@ -987,6 +1101,8 @@ export default function Dashboard() {
 
             <TodayAppointment />
           </div>
+
+          {isAdminDashboardRole && <AdminDashboardWidgets />}
 
           <Card className="dashboard-card lg:col-span-full">
             <CardHeader className={denseHeaderPlain}>

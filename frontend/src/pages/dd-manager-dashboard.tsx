@@ -80,6 +80,7 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { motion } from "framer-motion";
 import { cn } from "@/lib/utils";
+import { DdTeamDailyReport } from "@/components/dd-team-daily-report";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiRequest, queryClient, throwIfResNotOk } from "@/lib/queryClient";
 
@@ -144,7 +145,7 @@ export default function DDManagerDashboard() {
         },
         onSuccess: () => {
             toast({ title: "Project Verified successfully" });
-            queryClientObj.invalidateQueries({ queryKey: [`/api/dd-manager/tasks/waiting`] });
+            queryClientObj.invalidateQueries({ queryKey: [`/api/dd-manager/tasks/waiting`] }); queryClientObj.invalidateQueries({ queryKey: [`/api/dd-manager/tasks/assigned`] });
             queryClientObj.invalidateQueries({ queryKey: [`/api/dd-manager/tasks/approved`] });
         },
         onError: (err: Error) => {
@@ -322,7 +323,7 @@ export default function DDManagerDashboard() {
             await throwIfResNotOk(res);
         },
         onSuccess: () => {
-            queryClientObj.invalidateQueries({ queryKey: [`/api/dd-manager/tasks/waiting`] });
+            queryClientObj.invalidateQueries({ queryKey: [`/api/dd-manager/tasks/waiting`] }); queryClientObj.invalidateQueries({ queryKey: [`/api/dd-manager/tasks/assigned`] });
             queryClientObj.invalidateQueries({ queryKey: [`/api/dd-manager/tasks/approved`] });
             queryClientObj.invalidateQueries({ queryKey: ["/api/dd-manager/summary"] });
             setVerifyDocModalOpen(false);
@@ -345,7 +346,7 @@ export default function DDManagerDashboard() {
             return res.json();
         },
         onSuccess: () => {
-            queryClientObj.invalidateQueries({ queryKey: [`/api/dd-manager/tasks/waiting`] });
+            queryClientObj.invalidateQueries({ queryKey: [`/api/dd-manager/tasks/waiting`] }); queryClientObj.invalidateQueries({ queryKey: [`/api/dd-manager/tasks/assigned`] });
             queryClientObj.invalidateQueries({ queryKey: [`/api/dd-manager/tasks/approved`] });
             queryClientObj.invalidateQueries({ queryKey: ["/api/dd-executive/tasks/today"] });
             queryClientObj.invalidateQueries({ queryKey: ["/api/dd-executive/tasks/waiting"] });
@@ -398,10 +399,8 @@ export default function DDManagerDashboard() {
             String(row.project || "").toLowerCase().includes(q)
         );
     };
-    const approvedData = activeTab === "approved" ? applyQueueSearch((tabTasks as any) || []) : [];
-    const waitingData = activeTab === "waiting" ? applyQueueSearch((tabTasks as any) || []) : [];
-    const delayData = activeTab === "delay" ? applyQueueSearch((tabTasks as any) || []) : [];
-    const activeQueueData = activeTab === "waiting" ? waitingData : activeTab === "delay" ? delayData : approvedData;
+    // waiting = no task assigned yet; assigned = a task has been given (moves out of Waiting).
+    const activeQueueData = applyQueueSearch((tabTasks as any) || []);
     const queueTotalPages = Math.max(1, Math.ceil(activeQueueData.length / queuePageSize));
     const currentQueuePage = Math.min(queuePage, queueTotalPages);
     const pagedQueueData = activeQueueData.slice(
@@ -521,15 +520,16 @@ export default function DDManagerDashboard() {
                                     <ListTodo className="h-4 w-4 text-primary" />
                                     Project Queue
                                     <span className="ml-2 px-2 py-0.5 rounded-full bg-primary/10 text-primary text-[10px] font-bold">
-                                        {(activeTab === "waiting" ? waitingData : activeTab === "delay" ? delayData : approvedData).length}
+                                        {activeQueueData.length}
                                     </span>
                                 </CardTitle>
                                 
                                 <div className="flex bg-muted p-1.5 rounded-xl gap-2 border border-border/50">
                                     {[
-                                        { id: 'waiting', label: 'Waiting' },
-                                        { id: 'delay', label: 'Delayed' },
-                                        { id: 'approved', label: 'Approved' }
+                                        { id: 'waiting', label: 'Pending Project' },
+                                        { id: 'assigned', label: 'Assigned Task' },
+                                        { id: 'delay', label: 'Delayed Project' },
+                                        { id: 'approved', label: 'Manager Approved Projects' }
                                     ].map((tab) => (
                                         <button
                                             key={tab.id}
@@ -584,7 +584,9 @@ export default function DDManagerDashboard() {
                                 <TableHeader className="bg-muted/10">
                                     <TableRow className="hover:bg-transparent border-b-border">
                                         <TableHead className="text-[12px] font-bold text-muted-foreground uppercase py-4 pl-8">No#</TableHead>
+                                        <TableHead className="text-[12px] font-bold text-muted-foreground uppercase py-4 whitespace-nowrap">Invoice #</TableHead>
                                         <TableHead className="text-[12px] font-bold text-muted-foreground uppercase py-4">Company & Project</TableHead>
+                                        <TableHead className="text-[12px] font-bold text-muted-foreground uppercase py-4 text-center">Qty</TableHead>
                                         <TableHead className="text-[12px] font-bold text-muted-foreground uppercase py-4 text-center">Status</TableHead>
                                         <TableHead className="text-[12px] font-bold text-muted-foreground uppercase py-4 text-center whitespace-nowrap">Timestamp</TableHead>
                                         <TableHead className="text-[12px] font-bold text-muted-foreground uppercase py-4 pr-8 text-right">Actions</TableHead>
@@ -594,6 +596,7 @@ export default function DDManagerDashboard() {
                                     {pagedQueueData.length > 0 ? pagedQueueData.map((row: any, i: number) => (
                                         <TableRow key={i} className="group border-b border-border/50 hover:bg-muted/30 transition-colors">
                                             <TableCell className="text-[12px] font-bold text-muted-foreground py-6 pl-8">{row.projectNumber ? `#${row.projectNumber}` : i + 1}</TableCell>
+                                            <TableCell className="text-[12px] font-bold text-emerald-600 py-6 whitespace-nowrap">{row.invoiceNumber ? `#${row.invoiceNumber}` : "—"}</TableCell>
                                             <TableCell className="py-6">
                                                 <div className="flex flex-col">
                                                     <span className="text-[12px] font-bold text-foreground group-hover:text-primary transition-colors">{row.company}</span>
@@ -603,10 +606,12 @@ export default function DDManagerDashboard() {
                                                     </span>
                                                 </div>
                                             </TableCell>
+                                            <TableCell className="text-[12px] font-bold text-foreground py-6 text-center tabular-nums">{row.qty ?? "—"}</TableCell>
                                             <TableCell className="py-6 text-center">
                                                 <div className={cn(
                                                     "inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-bold uppercase tracking-wider",
                                                     activeTab === 'waiting' ? "bg-amber-50 text-amber-600 border border-amber-200" :
+                                                    activeTab === 'assigned' ? "bg-sky-50 text-sky-600 border border-sky-200" :
                                                     activeTab === 'delay' ? "bg-rose-50 text-rose-600 border border-rose-200" :
                                                     "bg-emerald-50 text-emerald-600 border border-emerald-200"
                                                 )}>
@@ -618,7 +623,7 @@ export default function DDManagerDashboard() {
                                             </TableCell>
                                             <TableCell className="py-6 pr-8 text-right">
                                                 <div className="flex justify-end gap-2">
-                                                    {activeTab === 'approved' ? (
+                                                    {activeTab === 'approved' || (activeTab === 'assigned' && row.itemType === 'PRODUCT_POSTING') ? (
                                                         <Button
                                                             variant="ghost"
                                                             size="icon"
@@ -679,7 +684,7 @@ export default function DDManagerDashboard() {
                                         </TableRow>
                                     )) : (
                                         <TableRow>
-                                            <TableCell colSpan={5} className="text-center py-24 text-muted-foreground font-bold uppercase tracking-widest text-[12px]">
+                                            <TableCell colSpan={7} className="text-center py-24 text-muted-foreground font-bold uppercase tracking-widest text-[12px]">
                                                 No projects in this queue
                                             </TableCell>
                                         </TableRow>
@@ -785,116 +790,8 @@ export default function DDManagerDashboard() {
                         </CardContent>
                     </Card>
 
-                    {/* Daily Report Table */}
-                    <Card className="dashboard-card overflow-hidden mt-6">
-                        <CardHeader className="py-4 px-6 border-b bg-muted/5">
-                            <CardTitle className="text-[14px] font-bold flex items-center gap-2">
-                                <LayoutDashboard className="h-4 w-4 text-primary" />
-                                Daily Report
-                            </CardTitle>
-                        </CardHeader>
-                        {/* Daily Report Summary: real recorded login time (Attendance check-in)
-                            and real free minutes today, not the browser clock / a hardcoded 0. */}
-                        <div className="px-6 py-2.5 flex flex-wrap items-center gap-x-6 gap-y-1 bg-muted/5 border-b border-border/50 text-[12px]">
-                            <div className="flex items-center gap-1.5">
-                                <Clock className="h-3.5 w-3.5 text-muted-foreground" />
-                                <span className="font-bold text-muted-foreground">Login Time:</span>
-                                <span className="font-bold text-foreground">
-                                    {isMyReportLoading ? "…" : ((myReport as any)?.loginTime || "Not Marked")}
-                                </span>
-                            </div>
-                            <div className="flex items-center gap-1.5">
-                                <Clock className="h-3.5 w-3.5 text-muted-foreground" />
-                                <span className="font-bold text-muted-foreground">Free Today:</span>
-                                <span className="font-bold text-foreground">
-                                    {isMyReportLoading ? "…" : `${(myReport as any)?.totalFreeMinutes ?? 0} mins`}
-                                </span>
-                            </div>
-                        </div>
-                        <CardContent className="p-0">
-                            <div className="border border-slate-50 rounded-[8px] overflow-hidden dark:border-zinc-800">
-                                <Table>
-                                    <TableHeader className="bg-[#f0f4f8] dark:bg-zinc-900">
-                                        <TableRow className="hover:bg-transparent border-none">
-                                            <TableHead className="text-[12px] font-bold text-slate-700 py-3.5 pl-6 dark:text-zinc-400">
-                                                <div className="flex items-center gap-2">
-                                                    <LayoutDashboard className="h-4 w-4 text-slate-400" />
-                                                    Company
-                                                </div>
-                                            </TableHead>
-                                            <TableHead className="text-[12px] font-bold text-slate-700 py-3.5 dark:text-zinc-400">
-                                                <div className="flex items-center gap-2">
-                                                    <Briefcase className="h-4 w-4 text-slate-400" />
-                                                    Project
-                                                </div>
-                                            </TableHead>
-                                            <TableHead className="text-[12px] font-bold text-slate-700 py-3.5 dark:text-zinc-400">
-                                                <div className="flex items-center gap-2">
-                                                    <Clock className="h-4 w-4 text-slate-400" />
-                                                    Status
-                                                </div>
-                                            </TableHead>
-                                            <TableHead className="text-[12px] font-bold text-slate-700 py-3.5 dark:text-zinc-400">
-                                                <div className="flex items-center gap-2">
-                                                    <Activity className="h-4 w-4 text-slate-400" />
-                                                    Free Time
-                                                </div>
-                                            </TableHead>
-                                            <TableHead className="text-[12px] font-bold text-slate-700 py-3.5 dark:text-zinc-400">
-                                                Total Spent
-                                            </TableHead>
-                                            <TableHead className="w-16" />
-                                        </TableRow>
-                                    </TableHeader>
-                                    <TableBody>
-                                        {(dailyReportRows as any[]).map((row: any, i: number) => (
-                                            <TableRow key={i} className="hover:bg-slate-50 border-slate-100 dark:hover:bg-zinc-800 dark:border-zinc-800">
-                                                <TableCell className="py-4 pl-6">
-                                                    <div className="flex items-center gap-2">
-                                                        <LayoutDashboard className="h-4 w-4 text-slate-300" />
-                                                        <span className="text-[12px] font-bold text-slate-700 dark:text-zinc-400">{row.company}</span>
-                                                    </div>
-                                                </TableCell>
-                                                <TableCell className="py-4">
-                                                    <div className="flex items-start gap-2">
-                                                        <Briefcase className="h-4 w-4 text-slate-300 mt-0.5" />
-                                                        <div className="space-y-0.5">
-                                                            <span className="text-[12px] font-bold text-slate-700 dark:text-zinc-400">{row.project}</span>
-                                                        </div>
-                                                    </div>
-                                                </TableCell>
-                                                <TableCell className="py-4">
-                                                    <Badge className={cn(
-                                                        "px-2 py-1 text-[12px] font-bold border-none rounded-md flex items-center gap-1.5 w-fit",
-                                                        row.statusColor === 'rose' ? "bg-rose-50 text-rose-500" : "bg-orange-50 text-orange-400"
-                                                    )}>
-                                                        <div className={cn("w-1.5 h-1.5 rounded-sm", row.statusColor === 'rose' ? "bg-rose-400" : "bg-orange-400")} />
-                                                        {row.status}
-                                                    </Badge>
-                                                </TableCell>
-                                                <TableCell className="py-4">
-                                                    <div className="space-y-1">
-                                                        <span className="text-[12px] font-bold text-slate-600 dark:text-zinc-300">{row.freeTime}</span>
-                                                    </div>
-                                                </TableCell>
-                                                <TableCell className="py-4">
-                                                    <span className={cn(
-                                                        "text-[12px] font-bold",
-                                                        row.totalSpentColor === 'emerald' ? "text-[#10b981]" : "text-slate-700"
-                                                    )}>
-                                                        {row.totalSpent} <span className="text-[12px] font-medium text-slate-400">mins</span>
-                                                    </span>
-                                                </TableCell>
-                                                <TableCell className="py-4 pr-6">
-                                                    <ArrowLeftRight className="h-4 w-4 text-emerald-400 cursor-pointer" />
-                                                </TableCell>
-                                            </TableRow>
-                                        ))}
-                                    </TableBody>
-                                </Table>
-                            </div>
-                        </CardContent>
-                    </Card>
+                    {/* Team Daily Report (old DRM layout): today's tasks per executive. */}
+                    <DdTeamDailyReport />
                 </div>
 
                 {/* Sidebar (4 columns) */}
@@ -908,79 +805,29 @@ export default function DDManagerDashboard() {
                             <CardTitle className="text-[14px] font-bold">Projects Overview</CardTitle>
                         </CardHeader>
                         <CardContent className="p-4">
-                            <div className="grid grid-cols-2 gap-x-6 gap-y-0">
-                                {/* Left Column */}
-                                <div className="space-y-6">
-                                    {/* General Category */}
-                                    <div className="space-y-2">
-                                        <CategoryHeader label="General" />
-                                        <div className="space-y-2">
-                                            <ProjectOverviewItem icon={Settings} label="Pms Setting" onClick={() => setLocation("/drm/pms-setting")} />
-                                            <ProjectOverviewItem icon={Play} label="Running Project" active onClick={() => setLocation("/pms/running-projects")} />
-                                            <ProjectOverviewItem icon={ListTodo} label="Project Task" onClick={() => setLocation("/pms/tasks")} />
-                                            <ProjectOverviewItem icon={PieChart} label="Project Report" onClick={() => setLocation("/pms/project-report")} />
-                                            <ProjectOverviewItem icon={Users} label="Customer" onClick={() => setLocation("/sales/customers")} />
-                                            <ProjectOverviewItem icon={Clock} label="Attendance" onClick={() => setLocation("/hr/attendance")} />
-                                        </div>
-                                    </div>
-
-                                    {/* Project Management Category */}
-                                    <div className="space-y-2">
-                                        <CategoryHeader label="Project Management" />
-                                        <div className="space-y-2">
-                                            <ProjectOverviewItem icon={ClipboardList} label="Project Task" onClick={() => setLocation("/pms/tasks")} />
-                                            <ProjectOverviewItem icon={Clock} label="Project Report" onClick={() => setLocation("/pms/project-report")} />
-                                        </div>
-                                    </div>
-
-                                    {/* Performance Category (Left) */}
-                                    <div className="space-y-2">
-                                        <CategoryHeader label="Performance" />
-                                        <div className="space-y-2">
-                                            <ProjectOverviewItem icon={Clock} label="Over Time" onClick={() => setLocation("/hr/overtime")} />
-                                            <ProjectOverviewItem icon={FileText} label="Loan Application" onClick={() => setLocation("/hr/loan")} />
-                                            <ProjectOverviewItem icon={BarChart2} label="Increment" onClick={() => setLocation("/analytics/gm")} />
-                                            <ProjectOverviewItem icon={Briefcase} label="Project List" onClick={() => setLocation("/pms/status")} />
-                                            <ProjectOverviewItem icon={CircleDollarSign} label="Commission Verification" onClick={() => setLocation("/analytics/ledger")} />
-                                        </div>
-                                    </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                {/* Old-DRM quick links, in the old order (left column, then right column). */}
+                                <div className="space-y-2">
+                                    <ProjectOverviewItem icon={Settings} label="Pms Setting" onClick={() => setLocation("/drm/pms-setting")} />
+                                    <ProjectOverviewItem icon={Play} label="Running Project" active onClick={() => setLocation("/pms/running-projects")} />
+                                    <ProjectOverviewItem icon={ListTodo} label="Project Task" onClick={() => setLocation("/pms/tasks")} />
+                                    <ProjectOverviewItem icon={PieChart} label="Project Report" onClick={() => setLocation("/pms/status")} />
+                                    <ProjectOverviewItem icon={Clock} label="Over Time" onClick={() => setLocation("/hr/overtime")} />
+                                    <ProjectOverviewItem icon={TrendingUp} label="Performance" onClick={() => setLocation("/pms/performance-report")} />
+                                    <ProjectOverviewItem icon={BarChart2} label="Increment" onClick={() => setLocation("/drm/increment")} />
+                                    <ProjectOverviewItem icon={CircleDollarSign} label="Commission Verification" onClick={() => setLocation("/drm/commission-verification")} />
+                                    <ProjectOverviewItem icon={FileBarChart2} label="Overall Report" onClick={() => setLocation("/drm/overall-report")} />
                                 </div>
-
-                                {/* Right Column */}
-                                <div className="space-y-6">
-                                    {/* Program Category */}
-                                    <div className="space-y-2">
-                                        <CategoryHeader label="Program" />
-                                        <div className="space-y-2">
-                                            <ProjectOverviewItem icon={CheckSquare} label="Task Create" iconColor="text-emerald-500" onClick={() => setLocation("/pms/tasks")} />
-                                            <ProjectOverviewItem icon={Users} label="Pending Project" onClick={() => setLocation("/pms/approvals")} />
-                                            <ProjectOverviewItem icon={UserRound} label="Team Reports" onClick={() => setLocation("/analytics/user-activity")} />
-                                            <ProjectOverviewItem icon={Layers} label="Dep Projects" onClick={() => setLocation("/pms/running-projects")} />
-                                        </div>
-                                    </div>
-
-                                    {/* Performance Category (Right) */}
-                                    <div className="space-y-2">
-                                        <CategoryHeader label="Performance" />
-                                        <div className="space-y-2">
-                                            <ProjectOverviewItem icon={FileText} label="Loan Application" onClick={() => setLocation("/hr/loan")} />
-                                            <ProjectOverviewItem icon={TrendingUp} label="Performance" onClick={() => setLocation("/drm/performance")} />
-                                        </div>
-                                    </div>
-
-                                    {/* Other Category */}
-                                    <div className="space-y-2">
-                                        <CategoryHeader label="Other" />
-                                        <div className="space-y-2">
-                                            <ProjectOverviewItem icon={ListTodo} label="Project List" onClick={() => setLocation("/pms/status")} />
-                                            <ProjectOverviewItem icon={AlertCircle} label="Add Penalty" onClick={() => setLocation("/analytics/refund")} />
-                                            <ProjectOverviewItem icon={UserRound} label="Commission Verification" onClick={() => setLocation("/analytics/ledger")} />
-                                            <ProjectOverviewItem icon={FileBarChart2} label="Overall Report" onClick={() => setLocation("/reports")} />
-                                            <ProjectOverviewItem icon={ShieldCheck} label="Lead" onClick={() => setLocation("/sales/lead-pools")} />
-                                            <ProjectOverviewItem icon={Settings} label="Training" onClick={() => setLocation("/training")} />
-                                            <ProjectOverviewItem icon={Briefcase} label="Complete Project D&D P&P" footer pulse onClick={() => setLocation("/pms/task-history")} />
-                                        </div>
-                                    </div>
+                                <div className="space-y-2">
+                                    <ProjectOverviewItem icon={CheckSquare} label="Task Create" iconColor="text-emerald-500" onClick={() => setLocation("/pms/tasks")} />
+                                    <ProjectOverviewItem icon={Users} label="Pending Project" onClick={() => setLocation("/pms/approvals")} />
+                                    <ProjectOverviewItem icon={UserRound} label="Team Reports" onClick={() => setLocation("/posting-data/link-report")} />
+                                    <ProjectOverviewItem icon={Layers} label="Dep Projects" onClick={() => setLocation("/pms/dep-projects")} />
+                                    <ProjectOverviewItem icon={FileText} label="Loan Application" onClick={() => setLocation("/hr/loan")} />
+                                    <ProjectOverviewItem icon={Clock} label="Late Coming" onClick={() => setLocation("/drm/late-coming")} />
+                                    <ProjectOverviewItem icon={Briefcase} label="Project List" onClick={() => setLocation("/pms/overall-projects")} />
+                                    <ProjectOverviewItem icon={AlertCircle} label="Add Penalty" onClick={() => setLocation("/drm/add-penalty")} />
+                                    <ProjectOverviewItem icon={ClipboardList} label="Complete Project D&D P&P" active onClick={() => setLocation("/pms/task-history")} />
                                 </div>
                             </div>
                         </CardContent>
@@ -1352,7 +1199,16 @@ export default function DDManagerDashboard() {
                                             </Button>
                                             <Button
                                                 className="bg-primary hover:bg-primary/90 text-primary-foreground font-bold h-10 px-8 rounded shadow-md transition-all active:scale-95 text-[13px]"
-                                                onClick={() => setDataVerificationModalOpen(true)}
+                                                onClick={() => {
+                                                    // Single click: the manager's Verified approves the project directly
+                                                    // (the extra "Verification Of Data" + confirmation steps are removed).
+                                                    if (!selectedDoc.id && selectedDoc?.rawRow?.itemType === 'PRODUCT_POSTING') {
+                                                        transitionWorkflowMutation.mutate(selectedDoc.projectId);
+                                                        setVerifyDocModalOpen(false);
+                                                    } else {
+                                                        verifyDocMutation.mutate({ id: selectedDoc.id, action: 'APPROVE', reason: 'Data Verified by manager' });
+                                                    }
+                                                }}
                                                 disabled={verifyDocMutation.isPending || transitionWorkflowMutation.isPending || (!selectedDoc.id && selectedDoc?.rawRow?.itemType !== 'PRODUCT_POSTING')}
                                             >
                                                 Verified

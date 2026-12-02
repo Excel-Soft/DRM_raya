@@ -652,31 +652,38 @@ export class DashboardController {
   static async getDailyTeamMeeting(req: Request, res: Response) {
     try {
       if (!req.user) return res.status(401).json({ success: false, message: "Not authenticated" });
-      let from: Date;
-      if (req.query.date) {
-        const [y, m, d] = String(req.query.date).split("-").map(Number);
-        from = new Date(y, m - 1, d, 0, 0, 0, 0);
-      } else {
-        from = new Date();
-        from.setHours(0, 0, 0, 0);
-      }
-      const to = new Date(from);
-      to.setDate(from.getDate() + 1);
-      const params: any[] = [from, to, req.user.userId];
-      const filter = ` and m.created_by = $3::uuid`;
+      // The day is a Pakistan (Asia/Karachi) calendar day regardless of the
+      // server / DB timezone (DB session runs Europe/Berlin).
+      const rawDate = String(req.query.date ?? "");
+      const pktDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+        ? rawDate
+        : new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Karachi" }).format(new Date());
+      const [y, m, d] = pktDate.split("-").map(Number);
+      // PKT is a fixed UTC+5 (no DST), so midnight PKT = 19:00 UTC the day before.
+      const from = new Date(Date.UTC(y, m - 1, d, -5, 0, 0, 0));
+      const to = new Date(from.getTime() + 24 * 60 * 60 * 1000);
+      // Managers see the meetings they held; admin / super HOD / HOD see every
+      // manager's team meetings of the day (with who held them).
+      const viewerRole = normalizeRole((req.user as any).activeRoleId || req.user.roleId);
+      const seesAll = ["admin", "super_admin", "super_hod", "hod"].includes(viewerRole);
+      const params: any[] = seesAll ? [from, to] : [from, to, req.user.userId];
+      const filter = seesAll ? "" : ` and m.created_by = $3::uuid`;
 
       const rows = await pool.query(
         `
           select m.id,
                  m.start_time as starts_at,
                  m.end_time as ends_at,
+                 m.status::text as status,
                  'N/A' as location,
                  coalesce(m.person_name, '') as notes,
                  m.user_id,
                  coalesce(u.full_name, u.name, u.username) as user_name,
-                 u.email
+                 u.email,
+                 coalesce(hb.full_name, hb.name, hb.username) as held_by
             from drm.meetings m
             left join drm.users u on u.id = m.user_id
+            left join drm.users hb on hb.id = m.created_by
            where m.start_time >= $1
              and m.start_time < $2
              and m.meeting_type = 'Team Meeting'
@@ -701,6 +708,8 @@ export class DashboardController {
           location: r.location,
           notes: r.notes,
           totalMinutes: minutes,
+          isActive: r.status === "in_progress" && !end,
+          heldBy: r.held_by ?? null,
         };
       });
 
@@ -708,6 +717,7 @@ export class DashboardController {
         success: true,
         data: {
           items,
+          allManagers: seesAll,
           date: from.toISOString(),
         },
       });
@@ -726,6 +736,16 @@ export class DashboardController {
       const userRes = await pool.query("select coalesce(full_name, name, username) as name from drm.users where id = $1::uuid", [targetUserId]);
       const personName = userRes.rowCount && userRes.rowCount > 0 ? userRes.rows[0].name : "Unknown User";
 
+      const running = await pool.query(
+        `select 1 from drm.meetings
+          where user_id = $1::uuid and meeting_type = 'Team Meeting' and status = 'in_progress'
+          limit 1`,
+        [targetUserId]
+      );
+      if (running.rowCount) {
+        return res.status(409).json({ success: false, message: "A meeting is already running for this person" });
+      }
+
       await pool.query(
         `insert into drm.meetings (user_id, person_name, meeting_type, start_time, status, created_by)
          values ($1::uuid, $2, 'Team Meeting', now(), 'in_progress', $3::uuid)`,
@@ -742,20 +762,24 @@ export class DashboardController {
     try {
       if (!req.user) return res.status(401).json({ success: false, message: "Not authenticated" });
       const targetUserId = req.params.userId;
-      const { comment } = req.body;
-
-      await pool.query(
-        `update drm.meetings 
-            set status = 'ended', 
-                end_time = now(), 
+      // drm.meetings has no notes column — writing one made every End fail.
+      const result = await pool.query(
+        `update drm.meetings
+            set status = 'ended',
+                end_time = now(),
                 total_duration_seconds = extract(epoch from (now() - start_time))::int,
-                notes = $1 
-          where user_id = $2::uuid 
-            and meeting_type = 'Team Meeting' 
-            and status = 'in_progress'`,
-        [comment || null, targetUserId]
+                updated_by = $2::uuid,
+                updated_at = now()
+          where user_id = $1::uuid
+            and meeting_type = 'Team Meeting'
+            and status = 'in_progress'
+          returning id, start_time, end_time, total_duration_seconds`,
+        [targetUserId, req.user.userId]
       );
-      res.json({ success: true });
+      if (!result.rowCount) {
+        return res.status(404).json({ success: false, message: "No running meeting for this person" });
+      }
+      res.json({ success: true, data: result.rows[0] });
     } catch (err) {
       console.error("Error ending team meeting", err);
       res.status(500).json({ success: false, message: "Failed to end meeting" });
@@ -893,7 +917,8 @@ export class DashboardController {
       }
       if (service) {
         params.push(service);
-        where.push(`(s.name = $${params.length} or s.code = $${params.length})`);
+        where.push(`exists (select 1 from drm.followup_services fs_f join drm.services s_f on s_f.id = fs_f.service_id
+                             where fs_f.followup_id = fu.id and (s_f.name = $${params.length} or s_f.code = $${params.length}))`);
       }
       if (userFilter && userFilter !== "All Users") {
         params.push(userFilter);
@@ -917,6 +942,17 @@ export class DashboardController {
       }
       const whereSql = where.length ? `where ${where.join(" and ")}` : "";
 
+      // Two steps (was ~19 s for admins: every follow-up was joined to services,
+      // grouped and sorted just to show 10 rows): 1) pick this page's follow-up ids
+      // from follow_ups (+ customer for the owner filters), 2) enrich only those ids.
+      const idsSql = `
+        select fu.id
+          from drm.follow_ups fu
+          left join drm.customers c on c.id = fu.customer_id
+         ${whereSql}
+         order by coalesce(fu.date_time, fu.due_at, fu.created_at) desc, fu.id
+         limit ${pageSize} offset ${offset}
+      `;
       const listSql = `
         select fu.id,
                fu.customer_id,
@@ -943,22 +979,20 @@ export class DashboardController {
           left join drm.services s on s.id = fs.service_id
           left join drm.followup_subservice_details fsd on fsd.followup_id = fu.id and fsd.service_id = s.id
           left join drm.service_subservices ss on ss.id = fsd.subservice_id
-         ${whereSql}
+         where fu.id = any($1::uuid[])
          group by fu.id, c.id, coalesce(u.full_name, u.name, u.username)
          order by coalesce(max(fu.date_time), max(fu.due_at), max(fu.created_at)) desc, fu.id
-         limit ${pageSize} offset ${offset}
       `;
       const countSql = `
-        select count(distinct fu.id)::int as count
+        select count(*)::int as count
         from drm.follow_ups fu
-        left join drm.customers c on c.id::text = fu.customer_id::text
-        left join drm.users u on u.id::text = coalesce(fu.assigned_to::text, c.owner_user_id::text, c.created_by::text)
-        left join drm.followup_services fs on fs.followup_id = fu.id
-        left join drm.services s on s.id = fs.service_id
+        left join drm.customers c on c.id = fu.customer_id
         ${whereSql}
       `;
 
-      const [list, count] = await Promise.all([pool.query(listSql, params), pool.query(countSql, params)]);
+      const [ids, count] = await Promise.all([pool.query(idsSql, params), pool.query(countSql, params)]);
+      const pageIds = ids.rows.map((r: any) => r.id);
+      const list = pageIds.length ? await pool.query(listSql, [pageIds]) : { rows: [] as any[] };
       const total = count.rows[0]?.count ?? 0;
 
       res.json({

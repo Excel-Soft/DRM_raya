@@ -9,6 +9,7 @@ import { isManagerialRole } from "../utils/role-utils";
 import { taskLinkDuplicateMessage } from "../utils/task-link-utils";
 import { notifyTaskSubmittedForReview } from "../utils/task-notifications";
 import { anyRoleCanExecutePmsTasks } from "@shared/pms-task-permissions";
+import { departmentTypeMatchesFamily } from "@shared/project-department-variants";
 
 async function existingTaskLinkDescriptions(taskId: string, excludeFileId?: string): Promise<string[]> {
   const { rows } = await pool.query(
@@ -104,13 +105,21 @@ router.get("/my-executions", async (req: Request, res: Response) => {
          t.created_at as "createdAt",
          t.due_date as "dueDate",
          coalesce(c.company_name, p.name, 'N/A') as "companyName",
-         p.name as "workSpace"
+         p.name as "workSpace",
+         -- When the executive finished it (submitted to the manager / completed).
+         case when t.status in ('READY_FOR_QA', 'Completed') then
+           coalesce(
+             (select max(h.changed_at) from drm.task_status_history h
+               where h.task_id = t.id and h.to_status in ('READY_FOR_QA', 'Completed')),
+             t.updated_at)
+         end as "completedAt"
        from drm.tasks t
        left join drm.projects p on p.id = t.project_id
        left join drm.customers c on c.id = p.customer_id
        where t.assigned_to_user_id = $1 and coalesce(t.is_deleted, false) = false
-       order by t.created_at desc
-       limit 100`,
+       -- open tasks first so finished ones never push them out of the limit
+       order by (t.status in ('READY_FOR_QA', 'Completed')), t.created_at desc
+       limit 300`,
       [uid],
     );
 
@@ -549,6 +558,37 @@ router.post("/:id/complete", async (req: Request, res: Response) => {
       return res.status(transition.status || 400).json({ error: transition.error, code: (transition as any).code });
     }
 
+    // Product Posting has no manager "Pending My Review" step: a submitted task is approved
+    // automatically and lands in the manager's Completed Projects, where the manager's
+    // "Send to QA" (Complete -> QA / Changing -> back to the executive) is the review.
+    let finalStatus = transition.task.status;
+    try {
+      const pp = await pool.query(
+        `select p.department_type,
+                exists (select 1 from drm.product_posting_invoices i where i.id = p.invoice_id) as has_pp_invoice
+           from drm.projects p where p.id = $1`,
+        [taskRow.project_id],
+      );
+      const proj = pp.rows[0];
+      const isProductPosting = !!proj && (
+        departmentTypeMatchesFamily(proj.department_type, "product_posting")
+        || (!proj.department_type && proj.has_pp_invoice)
+      );
+      if (isProductPosting) {
+        const approved = await changeTaskStatus({
+          taskId: req.params.id,
+          toStatus: "Completed",
+          actorUserId: uid,
+          actorRoles: ["product_posting_manager"],
+          notes: JSON.stringify({ reason: "Auto-approved (Product Posting)", autoManagerApproved: true }),
+        });
+        if (approved.success) finalStatus = approved.task.status;
+        else console.error("[tasks/complete] PP auto-approve failed:", approved.error);
+      }
+    } catch (autoErr) {
+      console.error("[tasks/complete] PP auto-approve error:", autoErr);
+    }
+
     try {
       let managerId: string | null = taskRow.owner_user_id ?? null;
       if (!managerId && taskRow.project_id) {
@@ -570,7 +610,7 @@ router.post("/:id/complete", async (req: Request, res: Response) => {
       console.error("[tasks/complete] manager notification failed:", notifyErr);
     }
 
-    res.json({ success: true, status: transition.task.status });
+    res.json({ success: true, status: finalStatus });
   } catch (error) {
     console.error("Error completing task:", error);
     res.status(500).json({ error: "Failed to complete task" });

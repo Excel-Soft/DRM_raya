@@ -208,10 +208,15 @@ export default function UserList() {
         increment: "",
         gender: "",
         address: "",
+        // null = not loaded (never sent, so a failed load can't wipe it)
+        salaryDistribution: null as string[] | null,
     });
 
     // Team members dialog state
     const [editRoleDropdownOpen, setEditRoleDropdownOpen] = useState(false);
+    const [editRoleSearch, setEditRoleSearch] = useState("");
+    const [editSdOpen, setEditSdOpen] = useState(false);
+    const [editSdSearch, setEditSdSearch] = useState("");
     const editRoleDropdownRef = useRef<HTMLDivElement>(null);
     const [editUwOpen, setEditUwOpen] = useState(false);
     const [editUwSearch, setEditUwSearch] = useState("");
@@ -423,6 +428,7 @@ export default function UserList() {
                 increment: u.increment || "",
                 gender: u.gender || "",
                 address: u.address || "",
+                salaryDistribution: String(u.salaryDistribution || "").split(",").map((x: string) => x.trim()).filter(Boolean),
             });
         } catch {
             setEditForm({
@@ -451,8 +457,10 @@ export default function UserList() {
                 increment: "",
                 gender: "",
                 address: "",
+                salaryDistribution: null,
             });
         }
+        setEditSdOpen(false);
         setEditDialogOpen(true);
     };
 
@@ -504,6 +512,7 @@ export default function UserList() {
                     roles: editForm.roleType,
                     roleType: editForm.roleType[0] || editForm.role,
                     mobile: editForm.phone,
+                    salaryDistribution: editForm.salaryDistribution ? editForm.salaryDistribution.join(",") : undefined,
                 },
             });
         }
@@ -914,7 +923,7 @@ export default function UserList() {
                                             {/* Tags input area */}
                                             <div
                                                 className="flex flex-wrap items-center gap-1.5 min-h-[40px] border rounded-md px-2 py-1.5 cursor-pointer bg-background hover:border-primary/50 transition-colors"
-                                                onClick={() => setEditRoleDropdownOpen(!editRoleDropdownOpen)}
+                                                onClick={() => { setEditRoleDropdownOpen(!editRoleDropdownOpen); setEditRoleSearch(""); }}
                                             >
                                                 {editForm.roleType.map((val) => {
                                                     const roleInfo = allRoles.find(r => r.value === val);
@@ -947,7 +956,9 @@ export default function UserList() {
                                             {/* Dropdown */}
                                             {editRoleDropdownOpen && (() => {
                                                 const selectedValues = editForm.roleType;
-                                                const availableRoles = allRoles.filter(r => !selectedValues.includes(r.value));
+                                                const roleQ = editRoleSearch.trim().toLowerCase();
+                                                const availableRoles = allRoles.filter(r => !selectedValues.includes(r.value)
+                                                    && (!roleQ || String(r.label).toLowerCase().includes(roleQ) || String(r.group).toLowerCase().includes(roleQ)));
                                                 const availableGroups = availableRoles.reduce((acc, role) => {
                                                     if (!acc[role.group]) acc[role.group] = [];
                                                     acc[role.group].push(role);
@@ -955,9 +966,19 @@ export default function UserList() {
                                                 }, {} as Record<string, any[]>);
 
                                                 return (
-                                                    <div className="absolute z-50 w-full mt-1 bg-popover border rounded-md shadow-lg max-h-[220px] overflow-y-auto">
+                                                    <div className="absolute z-50 w-full mt-1 bg-popover border rounded-md shadow-lg max-h-[260px] overflow-y-auto">
+                                                        <div className="sticky top-0 z-10 bg-popover p-2 border-b">
+                                                            <Input
+                                                                autoFocus
+                                                                placeholder="Search role..."
+                                                                value={editRoleSearch}
+                                                                onChange={(e) => setEditRoleSearch(e.target.value)}
+                                                                onKeyDown={(e) => { e.stopPropagation(); if (e.key === "Enter") e.preventDefault(); }}
+                                                                className="h-8 text-sm"
+                                                            />
+                                                        </div>
                                                         {Object.keys(availableGroups).length === 0 ? (
-                                                            <div className="px-3 py-2 text-sm text-muted-foreground">All roles selected</div>
+                                                            <div className="px-3 py-2 text-sm text-muted-foreground">{roleQ ? "No roles found" : "All roles selected"}</div>
                                                         ) : (
                                                             Object.entries(availableGroups).map(([groupName, roles]) => (
                                                                 <div key={groupName}>
@@ -969,8 +990,13 @@ export default function UserList() {
                                                                             key={role.value}
                                                                             className="px-4 py-2 text-sm cursor-pointer hover:bg-emerald-600 hover:text-white transition-colors"
                                                                             onClick={() => {
+                                                                                // Close after each pick: the picked role leaves the list and the next one
+                                                                                // slides under the cursor, so repeated clicks used to add every role.
+                                                                                if (editForm.roleType.includes(role.value)) return;
                                                                                 const newRoles = [...editForm.roleType, role.value];
                                                                                 setEditForm({ ...editForm, roleType: newRoles, role: newRoles[0] || role.value });
+                                                                                setEditRoleDropdownOpen(false);
+                                                                                setEditRoleSearch("");
                                                                             }}
                                                                         >
                                                                             {role.label}
@@ -1093,6 +1119,73 @@ export default function UserList() {
                                     <div className="space-y-2">
                                         <label className="text-sm font-medium">Designation</label>
                                         <Input value={editForm.designation} onChange={(e) => setEditForm({ ...editForm, designation: e.target.value })} placeholder="Designation" />
+                                    </div>
+                                </div>
+                                <div className="space-y-2 mt-4">
+                                    <label className="text-sm font-medium">Salary Distribution</label>
+                                    <div className="relative">
+                                        <div
+                                            className="flex flex-wrap items-center gap-1.5 min-h-[40px] border rounded-md px-2 py-1.5 cursor-pointer bg-background hover:border-primary/50 transition-colors"
+                                            onClick={() => { if (editForm.salaryDistribution) { setEditSdOpen(!editSdOpen); setEditSdSearch(""); } }}
+                                        >
+                                            {(editForm.salaryDistribution || []).map((id) => {
+                                                const su = (allUsers || []).find((x) => x.id === id);
+                                                return (
+                                                    <span key={id} className="inline-flex items-center gap-1 bg-primary/10 text-primary border border-primary/20 rounded px-2 py-0.5 text-sm font-medium">
+                                                        <button
+                                                            type="button"
+                                                            className="hover:bg-primary/20 rounded-sm p-0.5 transition-colors"
+                                                            onClick={(e) => {
+                                                                e.stopPropagation();
+                                                                setEditForm({ ...editForm, salaryDistribution: (editForm.salaryDistribution || []).filter((v) => v !== id) });
+                                                            }}
+                                                        >
+                                                            <X className="w-3 h-3" />
+                                                        </button>
+                                                        {su?.fullName || id}
+                                                    </span>
+                                                );
+                                            })}
+                                            {(editForm.salaryDistribution || []).length === 0 && (
+                                                <span className="text-muted-foreground text-sm">{editForm.salaryDistribution ? "Choose users..." : "Not loaded"}</span>
+                                            )}
+                                            <ChevronDown className={`w-4 h-4 ml-auto text-muted-foreground shrink-0 transition-transform ${editSdOpen ? 'rotate-180' : ''}`} />
+                                        </div>
+                                        {editSdOpen && editForm.salaryDistribution && (() => {
+                                            const q = editSdSearch.trim().toLowerCase();
+                                            const options = (allUsers || []).filter((x) =>
+                                                x.id !== userToEdit?.id &&
+                                                !editForm.salaryDistribution!.includes(x.id) &&
+                                                (!q || String(x.fullName || "").toLowerCase().includes(q) || String(x.email || "").toLowerCase().includes(q)));
+                                            return (
+                                                <div className="absolute z-50 w-full mt-1 bg-popover border rounded-md shadow-lg max-h-[260px] overflow-y-auto">
+                                                    <div className="sticky top-0 z-10 bg-popover p-2 border-b">
+                                                        <Input
+                                                            autoFocus
+                                                            placeholder="Search user..."
+                                                            value={editSdSearch}
+                                                            onChange={(e) => setEditSdSearch(e.target.value)}
+                                                            onKeyDown={(e) => { e.stopPropagation(); if (e.key === "Enter") e.preventDefault(); }}
+                                                            className="h-8 text-sm"
+                                                        />
+                                                    </div>
+                                                    {options.length === 0 ? (
+                                                        <div className="px-3 py-2 text-sm text-muted-foreground">No users found</div>
+                                                    ) : options.slice(0, 100).map((x) => (
+                                                        <div
+                                                            key={x.id}
+                                                            className="px-4 py-2 text-sm cursor-pointer hover:bg-emerald-600 hover:text-white transition-colors"
+                                                            onClick={() => {
+                                                                setEditForm({ ...editForm, salaryDistribution: [...(editForm.salaryDistribution || []), x.id] });
+                                                                setEditSdOpen(false);
+                                                            }}
+                                                        >
+                                                            {x.fullName}
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            );
+                                        })()}
                                     </div>
                                 </div>
                             </div>

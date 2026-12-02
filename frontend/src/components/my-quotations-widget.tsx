@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "wouter";
 import { apiRequest } from "@/lib/queryClient";
@@ -121,8 +121,23 @@ export function MyQuotationsWidget() {
     { key: "convertedInvoices" as const, label: "Converted Invoices", count: data?.convertedInvoices?.count ?? 0, dot: "bg-blue-500" },
   ];
 
-  const activeItems = data?.[activeTab]?.items ?? [];
+  const allActiveItems = data?.[activeTab]?.items ?? [];
   const activeLabel = tabs.find((t) => t.key === activeTab)?.label ?? "";
+
+  // Pagination: 10 rows per page, back to page 1 when the tab changes.
+  const PAGE_SIZE = 10;
+  const [page, setPage] = useState(1);
+  useEffect(() => setPage(1), [activeTab]);
+  const totalPages = Math.max(1, Math.ceil(allActiveItems.length / PAGE_SIZE));
+  const currentPage = Math.min(page, totalPages);
+  const pageStart = (currentPage - 1) * PAGE_SIZE;
+  const activeItems = allActiveItems.slice(pageStart, pageStart + PAGE_SIZE);
+  const pageButtons: (number | "gap")[] = [];
+  for (let p = 1; p <= totalPages; p++) {
+    if (p === 1 || p === totalPages || Math.abs(p - currentPage) <= 1) pageButtons.push(p);
+    else if (pageButtons[pageButtons.length - 1] !== "gap") pageButtons.push("gap");
+  }
+  const pageBtn = "h-8 min-w-8 px-3 rounded-md border text-xs font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed";
 
   return (
     <div className="bg-white shadow-sm border border-slate-200 rounded-xl mt-8 dark:bg-zinc-900/50 dark:border-zinc-800/50 overflow-hidden">
@@ -147,13 +162,13 @@ export function MyQuotationsWidget() {
         </div>
         <div className="flex gap-2 shrink-0">
           <button
-            onClick={() => setLocation("/customers/private-pool")}
+            onClick={() => setLocation("/customers/public-pool-followup")}
             className="bg-emerald-700 text-white text-sm px-4 h-9 rounded-md font-medium hover:bg-emerald-800 transition-all shadow-sm"
           >
             Add Follow-up
           </button>
           <button
-            onClick={() => setLocation("/sales/quotation")}
+            onClick={() => setLocation("/sales/global-quotation")}
             className="bg-emerald-500 text-white text-sm px-4 h-9 rounded-md font-medium hover:bg-emerald-600 transition-all shadow-sm"
           >
             Add Quotation
@@ -282,6 +297,36 @@ export function MyQuotationsWidget() {
           </tbody>
         </table>
       </div>
+      {!isLoading && allActiveItems.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-6 py-3 border-t border-slate-100 dark:border-zinc-800/50 text-xs text-slate-500 dark:text-zinc-400">
+          <div>
+            Showing {pageStart + 1} to {pageStart + activeItems.length} of {allActiveItems.length} entries
+          </div>
+          {totalPages > 1 && (
+            <div className="flex flex-wrap gap-1">
+              <button className={`${pageBtn} border-slate-200 dark:border-zinc-700`} disabled={currentPage <= 1} onClick={() => setPage(currentPage - 1)}>
+                Previous
+              </button>
+              {pageButtons.map((p, i) =>
+                p === "gap" ? (
+                  <span key={`gap-${i}`} className="h-8 px-2 flex items-center">…</span>
+                ) : (
+                  <button
+                    key={p}
+                    onClick={() => setPage(p)}
+                    className={`${pageBtn} ${p === currentPage ? "bg-emerald-600 border-emerald-600 text-white" : "border-slate-200 dark:border-zinc-700"}`}
+                  >
+                    {p}
+                  </button>
+                ),
+              )}
+              <button className={`${pageBtn} border-slate-200 dark:border-zinc-700`} disabled={currentPage >= totalPages} onClick={() => setPage(currentPage + 1)}>
+                Next
+              </button>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

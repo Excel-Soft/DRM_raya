@@ -801,9 +801,22 @@ router.get("/qa/queue", async (req: any, res: any) => {
     try {
         if (!req.user) return res.status(401).json({ error: "Not authenticated" });
 
+        // ?completed=true — the QA dashboard's "Complete Project" tab: tasks QA has completed
+        // (qa_reviewed_at set), newest first, instead of the waiting queue.
+        const completed = String(req.query.completed || "").toLowerCase() === "true";
+        const scope = completed
+            ? `t.qa_reviewed_at IS NOT NULL`
+            : `(
+                  (t.sent_to_qa_at IS NOT NULL AND t.qa_reviewed_at IS NULL)
+                  OR
+                  (t.status = 'Blocked' AND t.sent_to_qa_at IS NULL AND EXISTS (SELECT 1 FROM drm.task_status_history h WHERE h.task_id = t.id AND h.to_status = 'Blocked' AND h.notes LIKE '%"qaReturn":true%'))
+              )`;
+        const order = completed ? `t.qa_reviewed_at DESC LIMIT 200` : `COALESCE(t.sent_to_qa_at, t.updated_at) DESC`;
+
         const { rows } = await pool.query(`
             SELECT
                 t.id as "taskId",
+                t.qa_reviewed_at as "qaReviewedAt",
                 t.title,
                 t.status,
                 t.notes,
@@ -839,12 +852,8 @@ router.get("/qa/queue", async (req: any, res: any) => {
             LEFT JOIN drm.invoices rinv ON rinv.id::text = p.legacy_source_id
             LEFT JOIN drm.users au ON au.id = t.assigned_to_user_id
             WHERE COALESCE(t.is_deleted, false) = false
-              AND (
-                  (t.sent_to_qa_at IS NOT NULL AND t.qa_reviewed_at IS NULL)
-                  OR
-                  (t.status = 'Blocked' AND t.sent_to_qa_at IS NULL AND EXISTS (SELECT 1 FROM drm.task_status_history h WHERE h.task_id = t.id AND h.to_status = 'Blocked' AND h.notes LIKE '%"qaReturn":true%'))
-              )
-            ORDER BY COALESCE(t.sent_to_qa_at, t.updated_at) DESC
+              AND ${scope}
+            ORDER BY ${order}
         `);
 
         res.json({ success: true, data: rows });

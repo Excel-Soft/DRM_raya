@@ -488,10 +488,14 @@ export default function PmsStatus() {
                                 <SelectValue placeholder="Choose..." />
                             </SelectTrigger>
                             <SelectContent>
+                                {/* Old-DRM project report stages; the date range filters on the date the stage was reached. */}
                                 <SelectItem value="all">All Statuses</SelectItem>
-                                <SelectItem value="Active">Active</SelectItem>
-                                <SelectItem value="OnHold">On Hold</SelectItem>
-                                <SelectItem value="Completed">Completed</SelectItem>
+                                <SelectItem value="Project Create">Project Create</SelectItem>
+                                <SelectItem value="Data Verify">Data Verify</SelectItem>
+                                <SelectItem value="Manager Complete">Manager Complete</SelectItem>
+                                <SelectItem value="Qa Completed">Qa Completed</SelectItem>
+                                <SelectItem value="Verification Completed">Verification Completed</SelectItem>
+                                <SelectItem value="Verification Pending">Verification Pending</SelectItem>
                             </SelectContent>
                         </Select>
                     </div>
@@ -586,7 +590,9 @@ export default function PmsStatus() {
                                 <TableHead className="text-[12.5px] font-bold text-[#212529] px-4 py-3 text-center dark:text-zinc-100">Company</TableHead>
                                 <TableHead className="text-[12.5px] font-bold text-[#212529] px-4 py-3 text-center dark:text-zinc-100">Person</TableHead>
                                 <TableHead className="text-[12.5px] font-bold text-[#212529] px-4 py-3 text-center dark:text-zinc-100">Project</TableHead>
-                                <TableHead className="text-[12.5px] font-bold text-[#212529] px-4 py-3 text-center dark:text-zinc-100">Date</TableHead>
+                                <TableHead className="text-[12.5px] font-bold text-[#212529] px-4 py-3 text-center dark:text-zinc-100">
+                                    {appliedFilters.status && appliedFilters.status !== "all" ? `${appliedFilters.status} Date` : "Date"}
+                                </TableHead>
                                 <TableHead className="text-[12.5px] font-bold text-[#212529] px-4 py-3 text-center dark:text-zinc-100">Status</TableHead>
                                 <TableHead className="text-[12.5px] font-bold text-[#212529] px-4 py-3 text-center dark:text-zinc-100">Doc Upload</TableHead>
                                 <TableHead className="text-[12.5px] font-bold text-[#212529] px-4 py-3 text-center dark:text-zinc-100">Dep Approved</TableHead>

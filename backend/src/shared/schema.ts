@@ -1182,7 +1182,9 @@ export const taskTemplates = drmSchema.table("task_templates", {
   time: integer("time").notNull(), // time in minutes
   detail: text("detail"),
   repeatDaily: integer("repeat_daily").notNull().default(0), // 0 = no, 1 = yes
-  department: text("department"), // optional: department-specific templates
+  department: text("department"), // department family key (product_posting, dnd, seo_smm, …)
+  groupName: text("group_name"), // old-DRM task group ("Main", "Data Feeding", …)
+  legacyId: text("legacy_id"), // "webxl_tasks_list:<id>" for predefined tasks copied from the old DRM
   createdByUserId: varchar("created_by_user_id").references(() => users.id),
   isActive: integer("is_active").notNull().default(1), // 0 = inactive, 1 = active
   createdAt: timestamp("created_at").notNull().defaultNow(),
@@ -1709,6 +1711,7 @@ export const insertTaskTemplateSchema = createInsertSchema(taskTemplates).omit({
   updatedAt: true,
   createdByUserId: true,
   isActive: true,
+  legacyId: true,
 }).extend({
   repeatDaily: z.coerce.number().int().min(0).max(1).default(0),
 });

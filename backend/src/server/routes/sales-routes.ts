@@ -1,3 +1,4 @@
+import { countSalesStagesLikeOldDrm } from "../services/sales-stage-counts.service";
 import type { Express } from "express";
 import { z } from "zod";
 import { getPerformanceEvaluation } from "./performance-evaluation";
@@ -23,15 +24,18 @@ import { ensureBvReportsSchema } from "../repositories/bv-reports.repository";
 import { generateDrmId, resolveOrCreateCanonicalDrmId } from "../utils/drm-id-utils";
 import { isLeadPoolOrgWideViewer, isManagerialRole, normalizeRole, ROLES, shouldSkipLeadAutoOwnership } from "../utils/role-utils";
 import { assertCanEditCustomer } from "../utils/ownership";
+import { closedServicesForCustomer } from "../services/public-pool-followup.service";
 import { sendError, ApiError } from "../utils/api-error";
 import { recordAssignment, getAssignmentHistory } from "../utils/assignment-history";
 import { getDepartmentFilterUserIds } from "./dashboard-routes";
 
 let customersSchemaEnsured = false;
 let customersSchemaPromise: Promise<void> | null = null;
+let customersSchemaRetryAt = 0;
 async function ensureCustomersSchema() {
   if (customersSchemaEnsured) return;
   if (customersSchemaPromise) return customersSchemaPromise;
+  if (Date.now() < customersSchemaRetryAt) return;
   customersSchemaPromise = (async () => {
   const alterSql = `
     alter table drm.customers
@@ -135,18 +139,31 @@ async function ensureCustomersSchema() {
 
     create or replace view followups as select * from follow_ups;
   `;
+  // lock_timeout: this ALTER needs an exclusive lock on drm.customers. Without a timeout it
+  // queues behind any long-running read, and every other customers query (login included)
+  // queues behind the ALTER — that took the app down on 2026-11-30 and 2026-12-01. Now it
+  // gives up after 3 s and is retried later; the columns it adds already exist.
+  const client = await pool.connect();
   try {
-    await pool.query(alterSql);
+    await client.query("BEGIN");
+    await client.query("SET LOCAL lock_timeout = '3s'");
+    await client.query(alterSql);
+    await client.query("COMMIT");
     customersSchemaEnsured = true;
   } catch (err) {
-    console.error("Failed to ensure customers schema (will retry on next call):", err);
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("Failed to ensure customers schema (will retry in 60 s):", (err as any)?.message ?? err);
+    customersSchemaRetryAt = Date.now() + 60_000;
     customersSchemaPromise = null;
+  } finally {
+    client.release();
   }
   })();
   await customersSchemaPromise;
 }
 
-const periodSchema = z.enum(["TD", "WC", "MC", "QC", "YC", "ALL"]);
+// CM = calendar month (old DRM "Target" chart: MONTH(now()) AND YEAR(now())).
+const periodSchema = z.enum(["TD", "WC", "MC", "CM", "QC", "YC", "ALL"]);
 const tracingGrades = ["A+", "A-", "B+", "B-", "B", "C+", "C", "D"] as const;
 
 const TRACING_MAIN_SERVICE_CODES = [
@@ -861,6 +878,12 @@ async function syncServicePool() {
 
 let isSyncingPublicPool = false;
 async function syncPublicPool() {
+  // 2026-11-30 rule change: a lead NEVER leaves its sales person's Private pool for
+  // inactivity any more. Instead, each SERVICE of the company becomes open for
+  // follow-up by anyone after 60 days without a follow-up on it (Public Pool
+  // (Follow up) page — services/public-pool-followup.service.ts), while the company
+  // stays assigned to its owner. The old 90-day sweep below is disabled.
+  if (process.env.ENABLE_PRIVATE_TO_PUBLIC_SWEEP !== "true") return;
   if (isSyncingPublicPool) return;
   isSyncingPublicPool = true;
   try {
@@ -957,6 +980,12 @@ function getDateRangeForPeriod(period: string): { dateFrom: Date; dateTo: Date }
     case "MC": // Month Cumulative
       dateFrom.setDate(now.getDate() - 30);
       break;
+    case "CM": // Calendar month (Pakistan) — 1st of this month 00:00 PKT = 19:00 UTC the day before
+    {
+      const [y, m] = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Karachi" }).format(now).split("-").map(Number);
+      dateFrom = new Date(Date.UTC(y, m - 1, 1, -5, 0, 0, 0));
+      break;
+    }
     case "QC": // Quarter Cumulative
       dateFrom.setDate(now.getDate() - 90);
       break;
@@ -1140,20 +1169,20 @@ export function registerSalesRoutes(app: Express) {
           -- left every HOD-approved-but-not-yet-Account-approved invoice
           -- ('Sent') matching none of the tab filters and disappearing.
           CASE
-            WHEN i.status = 'Paid' OR i.status = 'Approved' THEN 'APPROVED'
-            WHEN i.status = 'Sent' THEN 'PENDING_ACCOUNT'
-            WHEN i.status ILIKE '%Reject%' OR i.status = 'Cancelled' THEN 'REJECTED'
+            WHEN i.status::text = 'Paid' OR i.status::text = 'Approved' THEN 'APPROVED'
+            WHEN i.status::text = 'Sent' THEN 'PENDING_ACCOUNT'
+            WHEN i.status::text ILIKE '%Reject%' OR i.status::text = 'Cancelled' THEN 'REJECTED'
             ELSE 'PENDING_HOD'
           END as "finalStatus",
           CASE
-            WHEN i.status = 'Paid' OR i.status = 'Approved' THEN 'Approved'
-            WHEN i.status = 'Sent' THEN 'Approved'
-            WHEN i.status ILIKE '%Reject%' OR i.status = 'Cancelled' THEN 'Rejected'
+            WHEN i.status::text = 'Paid' OR i.status::text = 'Approved' THEN 'Approved'
+            WHEN i.status::text = 'Sent' THEN 'Approved'
+            WHEN i.status::text ILIKE '%Reject%' OR i.status::text = 'Cancelled' THEN 'Rejected'
             ELSE 'Pending'
           END as "hodStatus",
           CASE
-            WHEN i.status = 'Paid' OR i.status = 'Approved' THEN 'Approved'
-            WHEN i.status ILIKE '%Reject%' OR i.status = 'Cancelled' THEN 'Rejected'
+            WHEN i.status::text = 'Paid' OR i.status::text = 'Approved' THEN 'Approved'
+            WHEN i.status::text ILIKE '%Reject%' OR i.status::text = 'Cancelled' THEN 'Rejected'
             ELSE 'Pending'
           END as "accountStatus",
           i.created_at as "createdAt"
@@ -1773,10 +1802,17 @@ export function registerSalesRoutes(app: Express) {
         allowedUserIds || undefined
       );
 
+      // Old-DRM counts from real customer / follow-up / invoice / GM records
+      // (AY and PM stay on the opportunities count — see sales-stage-counts.service).
+      const stageUserIds = targetUserId ? [String(targetUserId)] : (allowedUserIds || []);
+      const realCounts = stageUserIds.length
+        ? await countSalesStagesLikeOldDrm({ userIds: stageUserIds, dateFrom, dateTo })
+        : {};
+
       // Ensure all stages are present (even with 0 count)
       const allStages = ["LD", "QF", "AY", "IN", "PM", "GM", "BV", "NC", "RC", "EC", "FW", "NF"];
       const stages = allStages.reduce((acc, stage) => {
-        acc[stage] = stageCounts[stage] || 0;
+        acc[stage] = (realCounts as Record<string, number>)[stage] ?? stageCounts[stage] ?? 0;
         return acc;
       }, {} as Record<string, number>);
       logDebug("[sales/pipeline-summary]", { period, stages });
@@ -2750,8 +2786,12 @@ export function registerSalesRoutes(app: Express) {
       const mobileVal = mobilesList[0] || mobile?.toString().trim();
       const countryVal = country?.trim();
 
-      if (!companyVal || !accountVal || !phoneVal || !emailVal || !region) {
-        return res.status(400).json({ success: false, message: "company, accountHolder, phone, email, and region are required" });
+      // Old DRM add-customer: only Company name, Title, Person name, Email and Mobile
+      // are required. Contact No (phone) and Region are optional; the phone/region
+      // columns are NOT NULL, so an empty value is stored as '' (phone_normalized
+      // stays NULL, which the unique phone index ignores).
+      if (!companyVal || !accountVal || !emailVal || !(mobileVal || phoneVal)) {
+        return res.status(400).json({ success: false, message: "Company name, person name, email and mobile number are required" });
       }
 
       // Enforce allowed countries
@@ -2766,7 +2806,7 @@ export function registerSalesRoutes(app: Express) {
 
       // Normalize phone (digits only)
       const normalizePhone = (p: string) => p.replace(/\D/g, "");
-      const phoneNormalized = normalizePhone(phoneVal);
+      const phoneNormalized = phoneVal ? normalizePhone(phoneVal) || null : null;
       const mobileNormalized = mobileVal ? normalizePhone(mobileVal) : null;
 
       // Uniqueness checks. This used to be up to 8 separate sequential
@@ -2837,14 +2877,14 @@ export function registerSalesRoutes(app: Express) {
           city: req.body.city || null,
           address: req.body.address || null,
           website: req.body.website || null,
-          region,
+          region: region || "",
           status: stage || "New",
           source: source ?? null,
           grade: grade || "C",
           rcLink: req.body.rcLink || null,
           email: emailVal,
           emails: emailsList,
-          phone: phoneVal,
+          phone: phoneVal || "",
           phoneNormalized,
           accountName: accountVal,
           ntn: ntn?.trim() || null,
@@ -2889,14 +2929,14 @@ export function registerSalesRoutes(app: Express) {
             city: req.body.city || null,
             address: req.body.address || null,
             website: req.body.website || null,
-            region,
+            region: region || "",
             status: stage || "New",
             source: source ?? null,
             grade: grade || "C",
             rcLink: req.body.rcLink || null,
             email: emailVal,
             emails: emailsList,
-            phone: phoneVal,
+            phone: phoneVal || "",
             phoneNormalized,
             accountName: accountVal,
             ntn: ntn?.trim() || null,
@@ -4032,7 +4072,38 @@ export function registerSalesRoutes(app: Express) {
 
       // Stage 8: a follow-up may only be logged on a lead/customer the caller owns
       // (managers: their team; admin/super_admin: any). Throws 403/404.
-      await assertCanEditCustomer(req, parsed.customerId, "customer");
+      // 2026-11-30: anyone may also follow up a SERVICE that is open in the Public
+      // Pool (Follow up) — no follow-up on it for 60 days and no quotation/invoice
+      // in 60 days. The company stays with its owner (never re-assigned here).
+      try {
+        await assertCanEditCustomer(req, parsed.customerId, "customer");
+      } catch (ownErr) {
+        if (!(ownErr instanceof ApiError) || ownErr.status !== 403) throw ownErr;
+        const ids = new Set<string>([
+          ...(parsed.subServiceIds ?? []),
+          ...((parsed.subServiceDetails ?? []).map((d: any) => d.subServiceId).filter(Boolean) as string[]),
+        ]);
+        const codes = new Set<string>([
+          ...Object.values(parsed.subServices ?? {}).flat(),
+          ...((parsed.subServiceDetails ?? []).map((d: any) => d.subServiceCode).filter(Boolean) as string[]),
+        ]);
+        const { rows: subRows } = ids.size || codes.size
+          ? await pool.query(
+              `SELECT DISTINCT name FROM drm.service_subservices WHERE id::text = ANY($1::text[]) OR code = ANY($2::text[])`,
+              [[...ids], [...codes]],
+            )
+          : { rows: [] as any[] };
+        const names = subRows.map((r: any) => String(r.name));
+        if (!names.length) throw ownErr; // no service selected -> owner rule applies
+        const closed = await closedServicesForCustomer(parsed.customerId, names);
+        if (closed.length) {
+          throw new ApiError(
+            403,
+            "FORBIDDEN",
+            `This company belongs to another sales person and these services are not open for follow-up yet (followed up / quoted in the last 60 days): ${closed.join(", ")}`,
+          );
+        }
+      }
 
       const reservationNormalized = parsed.reservationType ? normalizeCode(parsed.reservationType) : undefined;
       let reservationValue: typeof reservationEnum._type | null = null;
@@ -4319,13 +4390,10 @@ export function registerSalesRoutes(app: Express) {
               ],
             );
 
-            // Add to service pool
-            await servicePoolRepository.upsertFromFollowup({
-              customerId: followup.customer_id,
-              salesPersonId: (req as any).user.userId,
-              serviceCode: meta.serviceCode,
-              subserviceCode: meta.code
-            });
+            // A sales follow-up must NOT put the customer in the Service pool (old DRM
+            // never did): an active service_pool_entries row makes syncServicePool()
+            // flip the customer's pool_type to 'Service', so new leads with a
+            // follow-up disappeared from the sales executive's Private pool.
 
             const detailId = detailRes.rows[0]?.id;
             if (detailId && Array.isArray(detail.attachments)) {
@@ -4728,7 +4796,7 @@ export function registerSalesRoutes(app: Express) {
           c.account_name as "accountName",
           c.email as email,
           c.phone as phone,
-          c.owner_user_id as "salesPersonId",
+          coalesce(c.owner_user_id, c.created_by) as "salesPersonId",
           u.name as "salesPersonName",
           lf.last_follow_date as "lastFollowDate",
           case
@@ -4738,7 +4806,7 @@ export function registerSalesRoutes(app: Express) {
             else 'company'
           end as "matchType"
         from drm.customers c
-        left join users u on u.id = c.owner_user_id
+        left join users u on u.id = coalesce(c.owner_user_id, c.created_by)
         left join last_follow lf on lf.customer_id = c.id
         where
           (
@@ -4746,13 +4814,20 @@ export function registerSalesRoutes(app: Express) {
             or ($2 <> '' and c.email ilike ('%' || $2 || '%'))
             or ($3 <> '' and c.phone ilike ('%' || $3 || '%'))
           )
-          and ($4::uuid is null or c.owner_user_id = $4::uuid)
         order by c.created_at desc
         limit 20
         `,
-        [normalizedCompany, normalizedEmail, normalizedPhone, ownerUserId ?? null],
+        [normalizedCompany, normalizedEmail, normalizedPhone],
       );
 
+      // Like the old DRM duplication check, search every lead (not just the caller's own) so a
+      // sales executive sees that a company already belongs to someone else. Contact details of
+      // leads owned by other people stay masked for non-managers.
+      const mask = (v: unknown) => {
+        const t = typeof v === "string" ? v.trim() : "";
+        if (!t) return t;
+        return t.length <= 6 ? "******" : `${t.slice(0, 3)}******${t.slice(-3)}`;
+      };
       const duplicates = result.rows;
       for (const d of duplicates) {
         if (!d.drmId) {
@@ -4763,6 +4838,13 @@ export function registerSalesRoutes(app: Express) {
             phone: d.phone,
             country: d.country,
           });
+        }
+      }
+      for (const d of duplicates) {
+        if (ownerUserId && d.salesPersonId !== ownerUserId) {
+          d.email = mask(d.email);
+          d.phone = mask(d.phone);
+          d.accountName = mask(d.accountName);
         }
       }
 
