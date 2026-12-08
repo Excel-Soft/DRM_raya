@@ -72,6 +72,10 @@ import { normalizeRole } from "./utils/role-utils";
 import usersRoutes from "./users-routes";
 import adminActivityRoutes from "./routes/admin-activity-routes";
 import auditLogRoutes from "./routes/audit-log-routes";
+import { registerAuditPageViewRoutes } from "./routes/audit-page-view-routes";
+import { registerAllowedMacsRoutes } from "./routes/allowed-macs-routes";
+import { registerSystemMonitorRoutes } from "./routes/system-monitor-routes";
+import { registerScheduledJobsRoutes } from "./routes/scheduled-jobs-routes";
 import rbacRoutes from "./routes/rbac-routes";
 import attributesRoutes from "./routes/attributes-routes";
 import drmRoutes from "./routes/drm-routes";
@@ -91,11 +95,16 @@ import servicesCatalogRoutes from "./routes/services-catalog-routes";
 import itAssetInventoryRoutes from "./routes/it-asset-inventory-routes";
 import receptionRoutes from "./routes/reception-routes";
 import complaintManagerRoutes from "./routes/complaint-manager-routes";
+import complaintAssigneeRoutes from "./routes/complaint-assignee-routes";
 import marketingManagerRoutes from "./routes/marketing-manager-routes";
+import { registerLegacyExternalApiRoutes } from "./routes/legacy-external-api/register";
 
 import { registerServiceExecutiveRoutes } from "./routes/service-executive-routes";
 import { registerServiceManagerRoutes } from "./routes/service-manager-routes";
 import { registerActiveClientsRoutes } from "./routes/active-clients-routes";
+import { registerAnnualLeavesRoutes } from "./routes/annual-leaves-routes";
+import { registerAdminQuickCountsRoutes } from "./routes/admin-quick-counts-routes";
+import { registerAdminSaleReportRoutes } from "./routes/admin-sale-report-routes";
 import { registerServiceCoreRoutes } from "./routes/service-core-routes";
 import { registerServiceReportsRoutes } from "./routes/service-reports-routes";
 // Product Posting Workflow Routes
@@ -288,10 +297,22 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // registered before the auth middleware; see routes/legacy-assets-routes.ts.
   registerLegacyAssetRoutes(app);
 
+  // Old PHP external JSON APIs (index.php, company.php, insert_api_data.php, Serviceapis.php).
+  registerLegacyExternalApiRoutes(app);
+
   // Protect all other API routes with JWT auth.
   if (process.env.MOCK_AUTH !== "true") {
     app.use("/api", authMiddleware);
   }
+
+  // Page-view audit (every logged-in user; before the URL permission check).
+  registerAuditPageViewRoutes(app);
+  // DRM Setting → Security → MAC Addresses (list only; not enforced at login).
+  registerAllowedMacsRoutes(app);
+  // Super Admin → System Monitor (users online + VPS stats).
+  registerSystemMonitorRoutes(app);
+  // DRM Setting → Scheduled Jobs (old DRM cron jobs + email templates).
+  registerScheduledJobsRoutes(app);
 
   // Basic profile/settings endpoints for user menu
   app.get("/api/me/profile", async (req: Request, res: Response) => {
@@ -387,6 +408,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
   registerServiceExecutiveRoutes(app);
   registerServiceManagerRoutes(app);
   registerActiveClientsRoutes(app);
+  registerAnnualLeavesRoutes(app);
+  registerAdminQuickCountsRoutes(app);
+  registerAdminSaleReportRoutes(app);
   registerServiceCoreRoutes(app);
   await registerServiceReportsRoutes(app);
 
@@ -507,6 +531,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // Reception routes
   app.use("/api/reception", receptionRoutes);
+  app.use("/api/my-complaints", complaintAssigneeRoutes);
   app.use("/api/complaint-manager", complaintManagerRoutes);
   app.use("/api/marketing-manager", marketingManagerRoutes);
 

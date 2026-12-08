@@ -1,455 +1,338 @@
-import { Fragment, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Card, CardContent } from "@/components/ui/card";
+import { useEffect, useState } from "react";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ChevronLeft, ChevronRight, PlusCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableFooter,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
+import { Badge } from "@/components/ui/badge";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { apiRequest, apiRequestJson } from "@/lib/queryClient";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { TableRowsSkeleton } from "@/components/skeletons";
 import { useToast } from "@/hooks/use-toast";
+import { apiRequest } from "@/lib/queryClient";
 
-/**
- * Rebuild of a legacy PHP admin report (sale_meeting_report.php, supplied by
- * the user as a spec — ran on a different MySQL system with webxl_hod_meeting
- * and numeric roleId 2/25/48). Real implementation against the current
- * drm.* schema:
- *   1. Meetings — the legacy "meeting" concept (start/end time, the manager
- *      who logged it, type, detail, department/HOD comment) maps directly
- *      onto the already-live drm.meetings table (used elsewhere for "Team
- *      Meeting" start/stop tracking). Dep.Comment/HOD Comment are new
- *      columns added by the backend route (dept_comment/hod_comment).
- *   2. Activities — Sales-Manager -> agent hierarchy (the legacy PHP only
- *      ever iterates roleId 2/25, i.e. Sales, never Service), reusing the
- *      same per-user method/appointment/grade aggregation the dashboard's
- *      Activities widget uses, merged with per-person meeting time/comments
- *      from drm.meetings for the selected range. The legacy TT-Time/D-Time
- *      split has no backing concept here; Spent is talk+appointment minutes
- *      and Free = max(0, 480 - Spent), matching the legacy 8-hour-day math.
- */
+// Old DRM "Sale Meeting Report" (sale_meeting_report.php): meetings table + the
+// Sales Manager → agents activity matrix with meeting time and comments.
 
-function todayMinus(days: number): string {
-  const d = new Date();
-  d.setDate(d.getDate() - days);
-  return d.toISOString().slice(0, 10);
-}
-function fmtDateTime(v: string | null): string {
-  if (!v) return "-";
-  const d = new Date(v);
-  return Number.isNaN(d.getTime()) ? "-" : d.toLocaleString();
-}
-function fmtDuration(seconds: number | null): string {
-  if (seconds == null) return "-";
-  const m = Math.floor(seconds / 60);
-  const s = seconds % 60;
-  return `${m}m ${s}s`;
-}
+type MeetingRow = {
+    no: number; id: string; createDate: string | null; salePerson: string; manager: string; type: string;
+    detail: string; durationSeconds: number | null; status: string; start: string | null; end: string | null;
+    deptComment: string | null; hodComment: string | null;
+};
+type MeetingsResponse = {
+    success: boolean; title: string; canDeptComment: boolean; canHodComment: boolean;
+    total: number; page: number; limit: number; rows: MeetingRow[];
+};
+type Cell = { method: string; achieved: number; percent: number; defaultMinutes: number };
+type ActivityRow = {
+    sn: number; legacyId: string; name: string; isManager: boolean; cells: Cell[];
+    aMinus: { n: number; percent: number }; bPlus: { n: number; percent: number };
+    ttMinutes: number; dMinutes: number; spentMinutes: number; freeMinutes: number; meetMinutes: number;
+    mComment: string | null; deptComment: string | null; hodComment: string | null; meetingId: string | null;
+};
+type ActivitiesResponse = {
+    success: boolean; canHodComment: boolean; columns: { method: string; target: number }[]; rows: ActivityRow[];
+    totals: {
+        methods: { method: string; achieved: number; target: number; percent: number }[];
+        aMinus: { n: number; target: number; percent: number }; bPlus: { n: number; target: number; percent: number };
+        ttMinutes: number; dMinutes: number; spentMinutes: number; freeMinutes: number; meetMinutes: number;
+    };
+};
 
-function CommentCell({ value, onAdd }: { value: string | null | undefined; onAdd: () => void }) {
-  if (value && value.trim()) {
-    return <span className="text-[12px]">{value}</span>;
-  }
-  return (
-    <button onClick={onAdd} className="text-emerald-600 hover:text-emerald-700" title="Add Comment">
-      <i className="mdi mdi-plus-circle" style={{ fontSize: 18 }}>+</i>
-    </button>
-  );
+const pkToday = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Karachi" }).format(new Date());
+
+function formatDuration(sec: number | null) {
+    if (sec == null || sec < 0) return "-";
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    const p = (n: number) => String(n).padStart(2, "0");
+    return h > 0 ? `${p(h)}:${p(m)}:${p(s)}` : `${p(m)}:${p(s)}`;
 }
 
-// ─── Section 1: Meetings ────────────────────────────────────────────────
-interface MeetingRow {
-  no: number;
-  id: string;
-  createDate: string;
-  salePerson: string;
-  manager: string;
-  type: string;
-  detail: string;
-  durationSeconds: number | null;
-  status: string;
-  startsAt: string | null;
-  endsAt: string | null;
-  deptComment: string | null;
-  hodComment: string | null;
-}
-
-function MeetingsSection() {
-  const { toast } = useToast();
-  const queryClient = useQueryClient();
-  const [startDate, setStartDate] = useState(todayMinus(30));
-  const [endDate, setEndDate] = useState(todayMinus(0));
-  const [search, setSearch] = useState("");
-  const [page, setPage] = useState(1);
-  const [commentState, setCommentState] = useState<{ row: MeetingRow; field: "dept" | "hod" } | null>(null);
-  const [commentText, setCommentText] = useState("");
-  const [saving, setSaving] = useState(false);
-  const limit = 20;
-
-  const applied = startDate && endDate ? { startDate, endDate } : null;
-
-  const { data, isLoading, isError } = useQuery<{ rows: MeetingRow[]; total: number }>({
-    queryKey: ["/api/reports/hod-meeting/meetings", applied, search, page],
-    enabled: !!applied,
-    queryFn: () => {
-      const p = new URLSearchParams({ startDate, endDate, page: String(page), limit: String(limit) });
-      if (search.trim()) p.set("search", search.trim());
-      return apiRequestJson("GET", `/api/reports/hod-meeting/meetings?${p.toString()}`);
-    },
-  });
-
-  const rows = data?.rows ?? [];
-  const totalPages = Math.max(1, Math.ceil((data?.total ?? 0) / limit));
-
-  async function submitComment() {
-    if (!commentState || !commentText.trim()) {
-      toast({ title: "Error", description: "Please enter comment", variant: "destructive" });
-      return;
-    }
-    setSaving(true);
-    try {
-      const endpoint = commentState.field === "dept" ? "dept-comment" : "hod-comment";
-      const res = await apiRequest("POST", `/api/reports/hod-meeting/${commentState.row.id}/${endpoint}`, { comment: commentText.trim() });
-      if (!res.ok) throw new Error((await res.json().catch(() => ({})))?.message || "Failed to save comment");
-      toast({ title: "Success", description: "Comment added successfully" });
-      setCommentState(null);
-      setCommentText("");
-      queryClient.invalidateQueries({ queryKey: ["/api/reports/hod-meeting/meetings"] });
-    } catch (e: any) {
-      toast({ title: "Error", description: e.message, variant: "destructive" });
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  return (
-    <Card>
-      <CardContent className="p-4">
-        <div className="flex flex-wrap items-end justify-between gap-3 mb-4">
-          <h4 className="card-title text-[15px] font-bold text-[#495057] dark:text-zinc-300">Meetings</h4>
-          <div className="flex items-end gap-2">
-            <div className="space-y-1.5">
-              <Label className="text-xs text-gray-500">From</Label>
-              <Input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
-            </div>
-            <div className="space-y-1.5">
-              <Label className="text-xs text-gray-500">To</Label>
-              <Input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} />
-            </div>
-            <Button onClick={() => setPage(1)}>Filter</Button>
-          </div>
-        </div>
-
-        <div className="mb-3 max-w-[260px]">
-          <Input placeholder="Search person, manager, type..." value={search} onChange={(e) => { setSearch(e.target.value); setPage(1); }} />
-        </div>
-
-        <div className="overflow-x-auto">
-          <Table className="text-[12px]">
-            <TableHeader>
-              <TableRow>
-                <TableHead>#</TableHead>
-                <TableHead>Create Date</TableHead>
-                <TableHead>Sale Person</TableHead>
-                <TableHead>Manager</TableHead>
-                <TableHead>Type</TableHead>
-                <TableHead>Detail</TableHead>
-                <TableHead>Duration</TableHead>
-                <TableHead>Status</TableHead>
-                <TableHead>Start</TableHead>
-                <TableHead>End</TableHead>
-                <TableHead>Dep.Comment</TableHead>
-                <TableHead>HOD Comment</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {!applied ? (
-                <TableRow><TableCell colSpan={12} className="text-center py-8 text-gray-500">Please select filter to see the data</TableCell></TableRow>
-              ) : isLoading ? (
-                <TableRow><TableCell colSpan={12} className="text-center py-8 text-gray-500">Loading...</TableCell></TableRow>
-              ) : isError ? (
-                <TableRow><TableCell colSpan={12} className="text-center py-8 text-rose-600">Failed to load meetings.</TableCell></TableRow>
-              ) : rows.length === 0 ? (
-                <TableRow><TableCell colSpan={12} className="text-center py-8 text-gray-500">No records found.</TableCell></TableRow>
-              ) : (
-                rows.map((r) => (
-                  <TableRow key={r.id}>
-                    <TableCell>{r.no}</TableCell>
-                    <TableCell className="whitespace-nowrap">{fmtDateTime(r.createDate)}</TableCell>
-                    <TableCell className="font-medium">{r.salePerson}</TableCell>
-                    <TableCell>{r.manager}</TableCell>
-                    <TableCell>{r.type}</TableCell>
-                    <TableCell className="max-w-[160px] truncate">{r.detail}</TableCell>
-                    <TableCell className="whitespace-nowrap">{fmtDuration(r.durationSeconds)}</TableCell>
-                    <TableCell>
-                      <span className={r.status === "Complete" ? "text-emerald-600 font-semibold" : "text-amber-600 font-semibold"}>{r.status}</span>
-                    </TableCell>
-                    <TableCell className="whitespace-nowrap">{fmtDateTime(r.startsAt)}</TableCell>
-                    <TableCell className="whitespace-nowrap">{fmtDateTime(r.endsAt)}</TableCell>
-                    <TableCell>
-                      <CommentCell value={r.deptComment} onAdd={() => { setCommentState({ row: r, field: "dept" }); setCommentText(""); }} />
-                    </TableCell>
-                    <TableCell>
-                      <CommentCell value={r.hodComment} onAdd={() => { setCommentState({ row: r, field: "hod" }); setCommentText(""); }} />
-                    </TableCell>
-                  </TableRow>
-                ))
-              )}
-            </TableBody>
-          </Table>
-        </div>
-
-        {applied && rows.length > 0 && (
-          <div className="flex items-center justify-between mt-3 text-[12px] text-gray-500">
-            <span>Page {page} of {totalPages}</span>
-            <div className="flex gap-2">
-              <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>Previous</Button>
-              <Button variant="outline" size="sm" disabled={page >= totalPages} onClick={() => setPage((p) => p + 1)}>Next</Button>
-            </div>
-          </div>
-        )}
-      </CardContent>
-
-      <Dialog open={!!commentState} onOpenChange={(o) => !o && setCommentState(null)}>
-        <DialogContent>
-          <DialogHeader><DialogTitle>{commentState?.field === "dept" ? "Add Dep. Comment" : "Add HOD Comment"}</DialogTitle></DialogHeader>
-          <Textarea rows={4} placeholder="Enter comment" value={commentText} onChange={(e) => setCommentText(e.target.value)} />
-          <DialogFooter>
-            <Button onClick={submitComment} disabled={saving}>{saving ? "Saving..." : "Submit"}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </Card>
-  );
-}
-
-// ─── Section 2: Activities (Sales Manager -> agent hierarchy) ──────────
-interface ActivityMethod { done: number; target: number; minutes?: number }
-interface MeetingActivityRow {
-  userId: string;
-  name: string;
-  role: string;
-  isManager: boolean;
-  managerId: string | null;
-  methods: {
-    mobile: ActivityMethod; whatsapp: ActivityMethod; whCall: ActivityMethod;
-    inMeeting: ActivityMethod; onsite: ActivityMethod; email: ActivityMethod;
-    seminar: ActivityMethod; webinar: ActivityMethod; appointment: ActivityMethod;
-    meeting: ActivityMethod; aMinus: ActivityMethod; bPlus: ActivityMethod;
-  };
-  totals: { activities: number; timeMinutes: number };
-  meetingMinutes: number;
-  meetingCount: number;
-  spentMinutes: number;
-  freeMinutes: number;
-  latestMeetingId: string | null;
-  mComment: string | null;
-  deptComment: string | null;
-  hodComment: string | null;
-}
-interface ActivitiesResponse { rows: MeetingActivityRow[] }
-
-const METHOD_COLUMNS: { key: keyof MeetingActivityRow["methods"]; label: string }[] = [
-  { key: "mobile", label: "Mob" },
-  { key: "whatsapp", label: "WA" },
-  { key: "onsite", label: "Site" },
-  { key: "email", label: "Mail" },
-  { key: "seminar", label: "Sem" },
-  { key: "webinar", label: "Web" },
-  { key: "appointment", label: "Apt" },
-  { key: "aMinus", label: "A-" },
-  { key: "bPlus", label: "B+" },
-];
-
-function MeetingActivitiesSection() {
-  const { toast } = useToast();
-  const queryClient = useQueryClient();
-  const [startDate, setStartDate] = useState(todayMinus(30));
-  const [endDate, setEndDate] = useState(todayMinus(0));
-  const [applied, setApplied] = useState<{ start: string; end: string }>({ start: startDate, end: endDate });
-  const [commentState, setCommentState] = useState<{ row: MeetingActivityRow; field: "dept" | "hod" } | null>(null);
-  const [commentText, setCommentText] = useState("");
-  const [saving, setSaving] = useState(false);
-
-  const { data, isLoading, isError } = useQuery<ActivitiesResponse>({
-    queryKey: ["/api/reports/hod-meeting/activities", applied],
-    queryFn: () => apiRequestJson("GET", `/api/reports/hod-meeting/activities?startDate=${applied.start}&endDate=${applied.end}`),
-  });
-  const rows = data?.rows ?? [];
-
-  const managers = rows.filter((r) => r.isManager);
-  const groups = managers.map((m) => ({
-    manager: m,
-    agents: rows.filter((r) => r.managerId === m.userId),
-  }));
-  const assignedIds = new Set(groups.flatMap((g) => [g.manager.userId, ...g.agents.map((a) => a.userId)]));
-  const ungrouped = rows.filter((r) => !assignedIds.has(r.userId));
-
-  function subtotal(group: MeetingActivityRow[]): Record<string, number> {
-    const out: Record<string, number> = { spentMinutes: 0, freeMinutes: 0, meetingMinutes: 0 };
-    for (const col of METHOD_COLUMNS) out[col.key] = 0;
-    for (const r of group) {
-      for (const col of METHOD_COLUMNS) out[col.key] += r.methods[col.key]?.done ?? 0;
-      out.spentMinutes += r.spentMinutes ?? 0;
-      out.freeMinutes += r.freeMinutes ?? 0;
-      out.meetingMinutes += r.meetingMinutes ?? 0;
-    }
-    return out;
-  }
-  const grandTotal = subtotal(rows);
-  const colSpanAll = METHOD_COLUMNS.length + 7;
-
-  async function submitComment() {
-    if (!commentState || !commentText.trim() || !commentState.row.latestMeetingId) {
-      toast({ title: "Error", description: "Please enter comment", variant: "destructive" });
-      return;
-    }
-    setSaving(true);
-    try {
-      const endpoint = commentState.field === "dept" ? "dept-comment" : "hod-comment";
-      const res = await apiRequest("POST", `/api/reports/hod-meeting/${commentState.row.latestMeetingId}/${endpoint}`, { comment: commentText.trim() });
-      if (!res.ok) throw new Error((await res.json().catch(() => ({})))?.message || "Failed to save comment");
-      toast({ title: "Success", description: "Comment added successfully" });
-      setCommentState(null);
-      setCommentText("");
-      queryClient.invalidateQueries({ queryKey: ["/api/reports/hod-meeting/activities"] });
-      queryClient.invalidateQueries({ queryKey: ["/api/reports/hod-meeting/meetings"] });
-    } catch (e: any) {
-      toast({ title: "Error", description: e.message, variant: "destructive" });
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  function renderRow(r: MeetingActivityRow, indent: boolean) {
+function ShortText({ text, max, onOpen }: { text: string | null; max: number; onOpen: (t: string) => void }) {
+    const t = String(text ?? "").trim();
+    if (!t) return <span className="text-slate-400">—</span>;
+    if (t.length <= max) return <span>{t}</span>;
     return (
-      <TableRow key={r.userId} className={r.isManager ? "bg-slate-100 dark:bg-zinc-800/60 font-semibold" : ""}>
-        <TableCell className={indent ? "pl-8" : "font-medium"}>{r.name}</TableCell>
-        {METHOD_COLUMNS.map((c) => (
-          <TableCell key={c.key} className="text-center">{r.methods[c.key]?.done ?? 0}</TableCell>
-        ))}
-        <TableCell className="text-center">{Math.round(r.spentMinutes)}m</TableCell>
-        <TableCell className="text-center">{Math.round(r.freeMinutes)}m</TableCell>
-        <TableCell className="text-center">{Math.round(r.meetingMinutes)}m</TableCell>
-        <TableCell className="max-w-[140px] truncate" title={r.mComment ?? undefined}>{r.mComment || "-"}</TableCell>
-        <TableCell>
-          {r.latestMeetingId ? (
-            <CommentCell value={r.deptComment} onAdd={() => { setCommentState({ row: r, field: "dept" }); setCommentText(""); }} />
-          ) : "-"}
-        </TableCell>
-        <TableCell>
-          {r.latestMeetingId ? (
-            <CommentCell value={r.hodComment} onAdd={() => { setCommentState({ row: r, field: "hod" }); setCommentText(""); }} />
-          ) : "-"}
-        </TableCell>
-      </TableRow>
+        <span>
+            {t.slice(0, max)}…{" "}
+            <button type="button" className="text-[11px] font-semibold text-emerald-600 hover:underline" onClick={() => onOpen(t)}>See more</button>
+        </span>
     );
-  }
+}
 
-  return (
-    <Card>
-      <CardContent className="p-4">
-        <div className="flex flex-wrap items-end justify-between gap-3 mb-4">
-          <h4 className="card-title text-[15px] font-bold text-[#495057] dark:text-zinc-300">Activities</h4>
-          <div className="flex items-end gap-2">
-            <div className="space-y-1.5">
-              <Label className="text-xs text-gray-500">Start Date</Label>
-              <Input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+function CommentDialog({ state, onClose }: {
+    state: { kind: "dept" | "hod"; meetingId: string; refresh: string[] } | null;
+    onClose: () => void;
+}) {
+    const { toast } = useToast();
+    const queryClient = useQueryClient();
+    const [text, setText] = useState("");
+    useEffect(() => { setText(""); }, [state]);
+    const save = useMutation({
+        mutationFn: async () => {
+            if (!state) return;
+            const endpoint = state.kind === "hod" ? "hod-comment" : "dept-comment";
+            await apiRequest("POST", `/api/reports/hod-meeting/${encodeURIComponent(state.meetingId)}/${endpoint}`, { comment: text.trim() });
+        },
+        onSuccess: () => {
+            toast({ title: state?.kind === "hod" ? "HOD comment added" : "Department comment added" });
+            state?.refresh.forEach((k) => queryClient.invalidateQueries({ queryKey: [k] }));
+            onClose();
+        },
+        onError: (err: Error) => toast({ title: "Could not save comment", description: err.message, variant: "destructive" }),
+    });
+    return (
+        <Dialog open={!!state} onOpenChange={(o) => { if (!o) onClose(); }}>
+            <DialogContent className="max-w-md">
+                <DialogHeader><DialogTitle>{state?.kind === "hod" ? "Add HOD Comment" : "Add Department Comment"}</DialogTitle></DialogHeader>
+                <Textarea rows={4} value={text} onChange={(e) => setText(e.target.value)} placeholder={state?.kind === "hod" ? "Enter HOD comment" : "Enter department comment"} />
+                <DialogFooter>
+                    <Button disabled={!text.trim() || save.isPending} onClick={() => save.mutate()} className="bg-[#059669] text-white hover:bg-[#047857]">
+                        {save.isPending ? "Saving..." : "Submit"}
+                    </Button>
+                </DialogFooter>
+            </DialogContent>
+        </Dialog>
+    );
+}
+
+function MeetingsSection({ openText, openComment }: {
+    openText: (title: string, t: string) => void;
+    openComment: (kind: "dept" | "hod", meetingId: string) => void;
+}) {
+    const [start, setStart] = useState(pkToday());
+    const [end, setEnd] = useState(pkToday());
+    const [applied, setApplied] = useState<{ start: string; end: string } | null>(null);
+    const [page, setPage] = useState(1);
+    const [limit, setLimit] = useState(20);
+    const [searchDraft, setSearchDraft] = useState("");
+    const [search, setSearch] = useState("");
+    useEffect(() => { const t = window.setTimeout(() => { setSearch(searchDraft.trim()); setPage(1); }, 400); return () => window.clearTimeout(t); }, [searchDraft]);
+
+    const url = applied
+        ? `/api/reports/hod-meeting/meetings?${new URLSearchParams({ startDate: applied.start, endDate: applied.end, page: String(page), limit: String(limit), ...(search ? { search } : {}) })}`
+        : null;
+    const { data, isLoading, isFetching } = useQuery<MeetingsResponse>({
+        queryKey: ["/api/reports/hod-meeting/meetings", url],
+        queryFn: async () => (await apiRequest("GET", url!)).json(),
+        enabled: !!url,
+        placeholderData: keepPreviousData,
+    });
+    const total = data?.total ?? 0;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const startNo = total ? (page - 1) * limit + 1 : 0;
+    const endNo = Math.min(total, page * limit);
+
+    return (
+        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                <h2 className="text-[15px] font-bold text-slate-700 dark:text-zinc-200">{data?.title ?? "Meetings Report"}</h2>
+                <div className="flex flex-wrap items-center gap-2">
+                    <Input type="date" value={start} onChange={(e) => setStart(e.target.value)} className="h-8 w-[150px] text-[12px]" />
+                    <Input type="date" value={end} onChange={(e) => setEnd(e.target.value)} className="h-8 w-[150px] text-[12px]" />
+                    <Button size="sm" className="h-8 bg-[#059669] text-white hover:bg-[#047857]" disabled={!start || !end || start > end}
+                        onClick={() => { setApplied({ start, end }); setPage(1); }}>
+                        View Meetings
+                    </Button>
+                </div>
             </div>
-            <div className="space-y-1.5">
-              <Label className="text-xs text-gray-500">End Date</Label>
-              <Input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} />
+
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-[12px] text-slate-600 dark:text-zinc-400">
+                <div className="flex items-center gap-2">
+                    Show
+                    <Select value={String(limit)} onValueChange={(v) => { setLimit(Number(v)); setPage(1); }}>
+                        <SelectTrigger className="h-8 w-[72px] text-[12px]"><SelectValue /></SelectTrigger>
+                        <SelectContent>{[10, 20, 50, 100].map((n) => <SelectItem key={n} value={String(n)}>{n}</SelectItem>)}</SelectContent>
+                    </Select>
+                    entries
+                </div>
+                <div className="flex items-center gap-2">Search:<Input value={searchDraft} onChange={(e) => setSearchDraft(e.target.value)} className="h-8 w-[200px] text-[12px]" /></div>
             </div>
-            <Button onClick={() => setApplied({ start: startDate, end: endDate })}>View</Button>
-          </div>
-        </div>
-        <div className="overflow-x-auto">
-          <Table className="text-[12px]">
-            <TableHeader>
-              <TableRow>
-                <TableHead>Name</TableHead>
-                {METHOD_COLUMNS.map((c) => <TableHead key={c.key} className="text-center">{c.label}</TableHead>)}
-                <TableHead className="text-center">Spent</TableHead>
-                <TableHead className="text-center">Free</TableHead>
-                <TableHead className="text-center">M-Time</TableHead>
-                <TableHead>M-Comment</TableHead>
-                <TableHead>Dept-Comment</TableHead>
-                <TableHead>HOD-Comment</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {isLoading ? (
-                <TableRow><TableCell colSpan={colSpanAll} className="text-center py-6 text-gray-500">Loading...</TableCell></TableRow>
-              ) : isError ? (
-                <TableRow><TableCell colSpan={colSpanAll} className="text-center py-6 text-rose-600">Failed to load activities.</TableCell></TableRow>
-              ) : rows.length === 0 ? (
-                <TableRow><TableCell colSpan={colSpanAll} className="text-center py-6 text-gray-500">No records found.</TableCell></TableRow>
-              ) : (
-                <>
-                  {groups.map((g) => {
-                    const teamTotal = subtotal([g.manager, ...g.agents]);
-                    return (
-                      <Fragment key={g.manager.userId}>
-                        {renderRow(g.manager, false)}
-                        {g.agents.map((a) => renderRow(a, true))}
-                        <TableRow className="font-semibold bg-gray-50 dark:bg-zinc-900">
-                          <TableCell>Team Total ({g.agents.length + 1})</TableCell>
-                          {METHOD_COLUMNS.map((c) => <TableCell key={c.key} className="text-center">{teamTotal[c.key]}</TableCell>)}
-                          <TableCell className="text-center">{Math.round(teamTotal.spentMinutes)}m</TableCell>
-                          <TableCell className="text-center">{Math.round(teamTotal.freeMinutes)}m</TableCell>
-                          <TableCell className="text-center">{Math.round(teamTotal.meetingMinutes)}m</TableCell>
-                          <TableCell /><TableCell /><TableCell />
+
+            <div className={`max-h-[560px] overflow-auto rounded border border-slate-200 transition-opacity dark:border-zinc-800 ${isFetching && !isLoading ? "opacity-60" : ""}`}>
+                <Table>
+                    <TableHeader className="sticky top-0 z-10 bg-slate-100 dark:bg-zinc-800">
+                        <TableRow>
+                            {["#", "Create Date", "Sale Person", "Manager", "Type", "Detail", "Duration", "Status", "Start", "End", "Dep.Comment", "HOD Comment"].map((h) => (
+                                <TableHead key={h} className="whitespace-nowrap text-[12px] font-bold">{h}</TableHead>
+                            ))}
                         </TableRow>
-                      </Fragment>
-                    );
-                  })}
-                  {ungrouped.map((r) => renderRow(r, false))}
-                </>
-              )}
-            </TableBody>
-            {rows.length > 0 && (
-              <TableFooter>
-                <TableRow className="font-bold bg-gray-100 dark:bg-zinc-800">
-                  <TableCell>Grand Total ({rows.length})</TableCell>
-                  {METHOD_COLUMNS.map((c) => <TableCell key={c.key} className="text-center">{grandTotal[c.key]}</TableCell>)}
-                  <TableCell className="text-center">{Math.round(grandTotal.spentMinutes)}m</TableCell>
-                  <TableCell className="text-center">{Math.round(grandTotal.freeMinutes)}m</TableCell>
-                  <TableCell className="text-center">{Math.round(grandTotal.meetingMinutes)}m</TableCell>
-                  <TableCell /><TableCell /><TableCell />
-                </TableRow>
-              </TableFooter>
-            )}
-          </Table>
-        </div>
-      </CardContent>
+                    </TableHeader>
+                    <TableBody>
+                        {!applied ? (
+                            <TableRow><TableCell colSpan={12} className="py-8 text-center text-[13px] text-slate-500">Select date range and click View</TableCell></TableRow>
+                        ) : isLoading ? (
+                            <TableRowsSkeleton rows={6} cols={12} />
+                        ) : !data?.rows.length ? (
+                            <TableRow><TableCell colSpan={12} className="py-8 text-center text-[13px] text-slate-500">No meetings found</TableCell></TableRow>
+                        ) : data.rows.map((r) => (
+                            <TableRow key={r.id} className="text-[12px]">
+                                <TableCell>{r.no}</TableCell>
+                                <TableCell className="whitespace-nowrap">{r.createDate ?? "-"}</TableCell>
+                                <TableCell className="whitespace-nowrap font-medium">{r.salePerson}</TableCell>
+                                <TableCell className="whitespace-nowrap">{r.manager}</TableCell>
+                                <TableCell className="whitespace-nowrap">{r.type}</TableCell>
+                                <TableCell className="min-w-[160px]"><ShortText text={r.detail} max={15} onOpen={(t) => openText("Meeting Detail", t)} /></TableCell>
+                                <TableCell className="whitespace-nowrap tabular-nums">{formatDuration(r.durationSeconds)}</TableCell>
+                                <TableCell>
+                                    {r.status === "Complete"
+                                        ? <Badge className="bg-emerald-600 text-white hover:bg-emerald-600">Complete</Badge>
+                                        : <Badge className="bg-amber-400 text-slate-900 hover:bg-amber-400">In Progress</Badge>}
+                                </TableCell>
+                                <TableCell className="whitespace-nowrap">{r.start ?? "-"}</TableCell>
+                                <TableCell className="whitespace-nowrap">{r.end ?? "-"}</TableCell>
+                                <TableCell className="min-w-[120px]">
+                                    {r.deptComment ? <ShortText text={r.deptComment} max={30} onOpen={(t) => openText("Department Comment", t)} />
+                                        : data.canDeptComment ? (
+                                            <button type="button" title="Add department comment" onClick={() => openComment("dept", r.id)} className="text-emerald-600 hover:text-emerald-700"><PlusCircle className="h-5 w-5" /></button>
+                                        ) : "-"}
+                                </TableCell>
+                                <TableCell className="min-w-[120px]">
+                                    {r.hodComment ? <ShortText text={r.hodComment} max={30} onOpen={(t) => openText("HOD Comment", t)} />
+                                        : data.canHodComment ? (
+                                            <button type="button" title="Add HOD comment" onClick={() => openComment("hod", r.id)} className="text-emerald-600 hover:text-emerald-700"><PlusCircle className="h-5 w-5" /></button>
+                                        ) : "-"}
+                                </TableCell>
+                            </TableRow>
+                        ))}
+                    </TableBody>
+                </Table>
+            </div>
 
-      <Dialog open={!!commentState} onOpenChange={(o) => !o && setCommentState(null)}>
-        <DialogContent>
-          <DialogHeader><DialogTitle>{commentState?.field === "dept" ? "Add Dept Comment" : "Add HOD Comment"}</DialogTitle></DialogHeader>
-          <Textarea rows={4} placeholder="Enter comment" value={commentText} onChange={(e) => setCommentText(e.target.value)} />
-          <DialogFooter>
-            <Button onClick={submitComment} disabled={saving}>{saving ? "Saving..." : "Submit"}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </Card>
-  );
+            {applied && (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[12px] text-slate-600 dark:text-zinc-400">
+                    <span>Showing {startNo} to {endNo} of {total} entries</span>
+                    <div className="flex items-center gap-1">
+                        <Button variant="outline" size="sm" className="h-8 px-2" disabled={page <= 1} onClick={() => setPage(page - 1)} aria-label="Previous page"><ChevronLeft className="h-4 w-4" /></Button>
+                        <span className="px-2 tabular-nums">Page {page} of {totalPages}</span>
+                        <Button variant="outline" size="sm" className="h-8 px-2" disabled={page >= totalPages} onClick={() => setPage(page + 1)} aria-label="Next page"><ChevronRight className="h-4 w-4" /></Button>
+                    </div>
+                </div>
+            )}
+        </div>
+    );
+}
+
+function ActivitiesSection({ openText, openComment }: {
+    openText: (title: string, t: string) => void;
+    openComment: (kind: "dept" | "hod", meetingId: string) => void;
+}) {
+    const [start, setStart] = useState(pkToday());
+    const [end, setEnd] = useState(pkToday());
+    const [applied, setApplied] = useState({ start: pkToday(), end: pkToday() });
+    const url = `/api/reports/hod-meeting/activities?startDate=${applied.start}&endDate=${applied.end}`;
+    const { data, isLoading, isFetching, error } = useQuery<ActivitiesResponse>({
+        queryKey: ["/api/reports/hod-meeting/activities", url],
+        queryFn: async () => (await apiRequest("GET", url)).json(),
+        placeholderData: keepPreviousData,
+    });
+    const cols = data?.columns ?? [];
+    const colCount = 2 + cols.length + 10;
+    const td = "whitespace-nowrap px-2 py-1.5 text-center text-[11px]";
+    const comment = (t: string | null, title: string) => <ShortText text={t} max={5} onOpen={(x) => openText(title, x)} />;
+
+    return (
+        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                <h2 className="text-[15px] font-bold text-slate-700 dark:text-zinc-200">Activities</h2>
+                <div className="flex flex-wrap items-center gap-2">
+                    <Input type="date" value={start} onChange={(e) => setStart(e.target.value)} className="h-8 w-[150px] text-[12px]" />
+                    <Input type="date" value={end} onChange={(e) => setEnd(e.target.value)} className="h-8 w-[150px] text-[12px]" />
+                    <Button size="sm" className="h-8 bg-[#059669] text-white hover:bg-[#047857]" disabled={!start || !end || start > end}
+                        onClick={() => setApplied({ start, end })}>
+                        View Activities
+                    </Button>
+                </div>
+            </div>
+            {error ? (
+                <p className="py-6 text-center text-sm text-red-600">{(error as Error).message}</p>
+            ) : (
+                <div className={`max-h-[560px] overflow-auto rounded border border-slate-200 transition-opacity dark:border-zinc-800 ${isFetching && !isLoading ? "opacity-60" : ""}`}>
+                    <table className="w-full border-collapse">
+                        <thead className="sticky top-0 z-10 bg-emerald-50 dark:bg-emerald-950/60">
+                            <tr className="text-[10px] font-bold text-slate-700 dark:text-zinc-200">
+                                <th className="px-2 py-2 text-left">S.No</th>
+                                <th className="px-2 py-2 text-left">Name</th>
+                                {cols.map((c) => <th key={c.method} className="px-2 py-2 text-center">{c.method}<br />({c.target})</th>)}
+                                <th className="px-2 py-2 text-center">A-<br />(6)</th>
+                                <th className="px-2 py-2 text-center">B+<br />(13)</th>
+                                {["TT-Time", "D-Time", "Spent", "Free", "M-Time", "M-Comment", "Dept-Comment", "HOD-Comment"].map((h) => (
+                                    <th key={h} className="whitespace-nowrap px-2 py-2 text-center">{h}</th>
+                                ))}
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {isLoading || !data ? (
+                                <TableRowsSkeleton rows={8} cols={colCount} />
+                            ) : (
+                                <>
+                                    {data.rows.map((r) => (
+                                        <tr key={`${r.legacyId}-${r.isManager ? "m" : "a"}`} className={`border-t border-slate-100 dark:border-zinc-800 ${r.isManager ? "bg-slate-50 font-bold dark:bg-zinc-800/60" : ""}`}>
+                                            <td className="px-2 py-1.5 text-[11px]">{r.sn}</td>
+                                            <td className={`whitespace-nowrap px-2 py-1.5 text-[11px] ${r.isManager ? "" : "pl-5"}`}>{r.name}</td>
+                                            {r.cells.map((c) => <td key={c.method} className={td}>({c.achieved}) {c.percent}% {c.defaultMinutes}</td>)}
+                                            <td className={td}>({r.aMinus.n}) {r.aMinus.percent}%</td>
+                                            <td className={td}>({r.bPlus.n}) {r.bPlus.percent}%</td>
+                                            <td className={td}>{r.ttMinutes} M</td>
+                                            <td className={td}>{r.dMinutes} M</td>
+                                            <td className={td}>{r.spentMinutes} M</td>
+                                            <td className={td}>{r.freeMinutes} M</td>
+                                            <td className={td}>{r.meetMinutes} M</td>
+                                            <td className={td}>{comment(r.mComment, "Meeting Comment")}</td>
+                                            <td className={td}>{comment(r.deptComment, "Department Comment")}</td>
+                                            <td className={td}>
+                                                {r.hodComment ? comment(r.hodComment, "HOD Comment")
+                                                    : data.canHodComment && r.meetingId ? (
+                                                        <button type="button" title="Add HOD comment" onClick={() => openComment("hod", r.meetingId!)} className="text-emerald-600 hover:text-emerald-700"><PlusCircle className="mx-auto h-4 w-4" /></button>
+                                                    ) : "—"}
+                                            </td>
+                                        </tr>
+                                    ))}
+                                    <tr className="border-t-2 border-slate-300 bg-slate-100 font-bold dark:border-zinc-600 dark:bg-zinc-800">
+                                        <td colSpan={2} className="px-2 py-2 text-[11px]">Total</td>
+                                        {data.totals.methods.map((m) => <td key={m.method} className={td}>{m.achieved}/{m.target} = {m.percent}%</td>)}
+                                        <td className={td}>{data.totals.aMinus.n}/{data.totals.aMinus.target} = {data.totals.aMinus.percent}%</td>
+                                        <td className={td}>{data.totals.bPlus.n}/{data.totals.bPlus.target} = {data.totals.bPlus.percent}%</td>
+                                        <td className={td}>{data.totals.ttMinutes} M</td>
+                                        <td className={td}>{data.totals.dMinutes} M</td>
+                                        <td className={td}>{data.totals.spentMinutes} M</td>
+                                        <td className={td}>{data.totals.freeMinutes} M</td>
+                                        <td className={td}>{data.totals.meetMinutes} M</td>
+                                        <td className={td}>—</td><td className={td}>—</td><td className={td}>—</td>
+                                    </tr>
+                                </>
+                            )}
+                        </tbody>
+                    </table>
+                </div>
+            )}
+        </div>
+    );
 }
 
 export default function HodMeetingReport() {
-  return (
-    <div className="p-6 space-y-6">
-      <h4 className="mb-0 font-size-18 text-xl font-bold text-[#495057] dark:text-zinc-300">Follow-Up Meeting Report</h4>
-      <MeetingsSection />
-      <MeetingActivitiesSection />
-    </div>
-  );
+    const [textModal, setTextModal] = useState<{ title: string; text: string } | null>(null);
+    const [commentState, setCommentState] = useState<{ kind: "dept" | "hod"; meetingId: string; refresh: string[] } | null>(null);
+    const openText = (title: string, text: string) => setTextModal({ title, text });
+    const openComment = (kind: "dept" | "hod", meetingId: string) =>
+        setCommentState({ kind, meetingId, refresh: ["/api/reports/hod-meeting/meetings", "/api/reports/hod-meeting/activities"] });
+
+    return (
+        <div className="space-y-5 p-4 md:p-6">
+            <MeetingsSection openText={openText} openComment={openComment} />
+            <ActivitiesSection openText={openText} openComment={openComment} />
+
+            <Dialog open={!!textModal} onOpenChange={(o) => { if (!o) setTextModal(null); }}>
+                <DialogContent className="max-w-md">
+                    <DialogHeader><DialogTitle>{textModal?.title}</DialogTitle></DialogHeader>
+                    <div className="max-h-[50vh] overflow-y-auto whitespace-pre-wrap break-words text-[13px] text-slate-700 dark:text-zinc-200">{textModal?.text}</div>
+                    <DialogFooter><Button variant="outline" size="sm" onClick={() => setTextModal(null)}>Close</Button></DialogFooter>
+                </DialogContent>
+            </Dialog>
+            <CommentDialog state={commentState} onClose={() => setCommentState(null)} />
+        </div>
+    );
 }

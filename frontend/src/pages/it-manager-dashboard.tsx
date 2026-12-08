@@ -20,6 +20,7 @@ import { cn } from "@/lib/utils";
 import { useLocation } from "wouter";
 import { PromotionBannerWidget } from "@/components/promotion-banner-widget";
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip as RechartsTooltip, BarChart, Bar, XAxis, YAxis, CartesianGrid } from "recharts";
+import { DocumentTermsBlock } from "@/components/invoice/DocumentTermsBlock";
 
 export default function ItManagerDashboard() {
     const [, setLocation] = useLocation();
@@ -2151,9 +2152,10 @@ export default function ItManagerDashboard() {
                             </tbody>
                         </table>
 
-                        {/* Totals Box */}
-                        <div className="flex justify-end mb-16 pt-2">
-                            <div className="w-[280px] text-[12px] font-extrabold text-[#0f172a] space-y-2.5 dark:text-zinc-400">
+                        {/* Banner + Terms (left) and Totals Box (right) */}
+                        <div className="flex flex-col-reverse gap-6 sm:flex-row sm:items-start sm:justify-between mb-16 pt-2">
+                            <DocumentTermsBlock className="flex-1" />
+                            <div className="w-[280px] shrink-0 text-[12px] font-extrabold text-[#0f172a] space-y-2.5 dark:text-zinc-400">
                                 <div className="flex justify-between pl-4">
                                     <span>Sub Total:</span>
                                     <span>{currency} {subtotalNum.toFixed(2)}</span>
@@ -2905,9 +2907,10 @@ export default function ItManagerDashboard() {
                                 </table>
                             </div>
 
-                            {/* Totals */}
-                            <div className="flex justify-end mb-6">
-                                <div className="space-y-1.5 text-[12px] text-right min-w-[220px]">
+                            {/* Banner + Terms (left) and Totals (right) */}
+                            <div className="flex flex-col-reverse gap-6 sm:flex-row sm:items-start sm:justify-between mb-6">
+                                <DocumentTermsBlock className="flex-1" />
+                                <div className="space-y-1.5 text-[12px] text-right min-w-[220px] shrink-0">
                                     <div className="flex justify-between">
                                         <span className="font-bold text-slate-700 dark:text-zinc-400">Sub Total:</span>
                                         <span className="font-bold text-slate-800 dark:text-zinc-100">{selectedInvoice?.currency || "USD"} {Number(selectedInvoice?.subtotal || 0).toFixed(2)}</span>

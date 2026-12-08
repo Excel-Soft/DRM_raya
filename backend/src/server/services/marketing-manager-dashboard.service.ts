@@ -1,4 +1,5 @@
 import { pool } from "../db";
+import { ROLES } from "../utils/role-utils";
 
 export type MarketingEventRow = {
   id: string;
@@ -167,11 +168,35 @@ export async function fetchMarketingUploadedLeads(
     ownerFilter = `AND o.owner_id = $${params.length}::uuid`;
   }
 
+  const marketingRoles = [ROLES.MARKETING_MANAGER, ROLES.MARKETING_EXECUTIVE];
+  params.push(marketingRoles);
+  const marketingRoleIdx = params.length;
+
   const countRes = await pool.query<{ count: string }>(
     `
     SELECT count(*)::text AS count
     FROM drm.opportunities o
+    INNER JOIN drm.customers c ON c.id = o.customer_id AND coalesce(c.is_deleted, false) = false
     WHERE coalesce(o.is_deleted, false) = false
+      AND (
+        c.created_by_role = ANY($${marketingRoleIdx}::text[])
+        OR (
+          c.owner_user_id IS NULL
+          AND c.created_by_role IS NULL
+          AND EXISTS (
+            SELECT 1 FROM drm.users cu
+            WHERE cu.id = c.created_by
+              AND (
+                EXISTS (
+                  SELECT 1 FROM unnest(
+                    string_to_array(regexp_replace(coalesce(cu.role_id::text, ''), '\\s', '', 'g'), ',')
+                  ) rid WHERE rid IN ('60')
+                )
+                OR lower(regexp_replace(coalesce(cu.role::text, ''), '[\\s-]+', '_', 'g')) LIKE '%marketing%'
+              )
+          )
+        )
+      )
       ${ownerFilter}
     `,
     params,
@@ -196,9 +221,28 @@ export async function fetchMarketingUploadedLeads(
       NULLIF(btrim(c.country), '') AS country,
       o.stage
     FROM drm.opportunities o
-    LEFT JOIN drm.customers c ON c.id = o.customer_id
+    INNER JOIN drm.customers c ON c.id = o.customer_id AND coalesce(c.is_deleted, false) = false
     LEFT JOIN drm.users ou ON ou.id = o.owner_id
     WHERE coalesce(o.is_deleted, false) = false
+      AND (
+        c.created_by_role = ANY($${marketingRoleIdx}::text[])
+        OR (
+          c.owner_user_id IS NULL
+          AND c.created_by_role IS NULL
+          AND EXISTS (
+            SELECT 1 FROM drm.users cu
+            WHERE cu.id = c.created_by
+              AND (
+                EXISTS (
+                  SELECT 1 FROM unnest(
+                    string_to_array(regexp_replace(coalesce(cu.role_id::text, ''), '\\s', '', 'g'), ',')
+                  ) rid WHERE rid IN ('60')
+                )
+                OR lower(regexp_replace(coalesce(cu.role::text, ''), '[\\s-]+', '_', 'g')) LIKE '%marketing%'
+              )
+          )
+        )
+      )
       ${ownerFilter}
     ORDER BY o.created_at DESC NULLS LAST
     LIMIT $${listParams.length - 1} OFFSET $${listParams.length}

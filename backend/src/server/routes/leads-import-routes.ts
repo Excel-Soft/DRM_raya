@@ -16,7 +16,15 @@ import {
 } from "../utils/duplicate-policy";
 import { ActivityLogService } from "./services/activity-service";
 import { ensureServicesSchema } from "../repositories/services.repository";
-import { shouldSkipLeadAutoOwnership } from "../utils/role-utils";
+import { resolveActingRole, shouldSkipLeadAutoOwnership } from "../utils/role-utils";
+import {
+  LEGACY_LEAD_IMPORT_EXAMPLE_ROW,
+  LEGACY_LEAD_IMPORT_HEADERS,
+  LEAD_IMPORT_FIELD_ALIASES,
+  emptyLeadImportRow,
+  type LeadImportCanonicalField,
+  type LeadImportCanonicalRow,
+} from "@shared/lead-import-fields";
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -25,51 +33,53 @@ const upload = multer({
 
 const ALLOWED_EXTENSIONS = [".csv", ".xls", ".xlsx"];
 
-// Canonical lead fields and the header aliases used to auto-map uploaded columns.
-const FIELD_ALIASES: Record<string, string[]> = {
-  companyName: ["company name", "company", "companyname", "organization", "organisation", "org", "business", "business name"],
-  personName: ["contact person", "contact", "person", "person name", "contact name", "full name", "name", "account holder"],
-  phone: ["phone", "mobile", "contact number", "phone number", "number", "cell", "whatsapp", "contact no"],
-  email: ["email", "e-mail", "mail", "email address"],
-  city: ["city", "town"],
-  country: ["country", "nation"],
-  source: ["source", "lead source"],
-  serviceInterest: ["service/product interest", "service interest", "product interest", "service", "product", "interest", "services"],
-  notes: ["notes", "note", "comment", "comments", "remarks", "description"],
-  assignedUser: ["assigned user", "assigned to", "owner", "assigned", "salesperson", "executive", "assigned user optional"],
-};
-
-const TEMPLATE_COLUMNS = [
-  "Company Name",
-  "Contact Person",
-  "Phone",
-  "Email",
-  "City",
-  "Country",
-  "Source",
-  "Service/Product Interest",
-  "Notes",
-  "Assigned User",
-];
-
-type CanonicalRow = {
-  companyName: string;
-  personName: string;
-  phone: string;
-  email: string;
-  city: string;
-  country: string;
-  source: string;
-  serviceInterest: string;
-  notes: string;
-  assignedUser: string;
-};
+const FIELD_ALIASES = LEAD_IMPORT_FIELD_ALIASES;
+type CanonicalRow = LeadImportCanonicalRow;
 
 function normHeader(h: string): string {
   return (h || "").toString().trim().toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ");
 }
 
+/** Legacy sheet: fixed column order (column J is blank). */
+function tryLegacyColumnOrderMapping(headers: string[]): Record<string, string> | null {
+  if (headers.length < 12) return null;
+  if (normHeader(headers[0]) !== "company") return null;
+  const fields: LeadImportCanonicalField[] = [
+    "companyName",
+    "gm",
+    "country",
+    "mobile",
+    "city",
+    "address",
+    "companyType",
+    "personName",
+    "cnic",
+    "ntn",
+    "website",
+    "email",
+    "phone",
+    "designation",
+    "rcLink",
+    "source",
+    "grade",
+    "gmDate",
+    "years",
+    "notes",
+    "tags",
+  ];
+  const colIndexes = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21];
+  const mapping: Record<string, string> = {};
+  fields.forEach((field, i) => {
+    const idx = colIndexes[i];
+    if (idx < headers.length) mapping[field] = headers[idx];
+  });
+  return mapping;
+}
+
 function suggestMapping(headers: string[]): Record<string, string> {
+  const legacy = tryLegacyColumnOrderMapping(headers);
+  if (legacy) return legacy;
+
   const mapping: Record<string, string> = {};
   const claimed = new Set<string>();
 
@@ -90,7 +100,7 @@ function suggestMapping(headers: string[]): Record<string, string> {
   };
 
   // Pass over each field, choosing the highest-scoring unclaimed header.
-  for (const [field, aliases] of Object.entries(FIELD_ALIASES)) {
+  for (const [field, aliases] of Object.entries(FIELD_ALIASES) as [LeadImportCanonicalField, string[]][]) {
     let bestHeader: string | null = null;
     let bestScore = 0;
     for (const h of headers) {
@@ -138,33 +148,62 @@ function parseUpload(file: Express.Multer.File): { headers: string[]; rows: Reco
 }
 
 function applyMapping(raw: Record<string, any>, mapping: Record<string, string>): CanonicalRow {
-  const get = (field: string) => {
+  const row = emptyLeadImportRow();
+  for (const field of Object.keys(row) as LeadImportCanonicalField[]) {
     const col = mapping[field];
-    if (!col) return "";
+    if (!col) continue;
     const v = raw[col];
-    return v === undefined || v === null ? "" : v.toString().trim();
-  };
-  return {
-    companyName: get("companyName"),
-    personName: get("personName"),
-    phone: get("phone"),
-    email: get("email"),
-    city: get("city"),
-    country: get("country"),
-    source: get("source"),
-    serviceInterest: get("serviceInterest"),
-    notes: get("notes"),
-    assignedUser: get("assignedUser"),
-  };
+    row[field] = v === undefined || v === null ? "" : v.toString().trim();
+  }
+  return row;
+}
+
+function parseGmDate(value: string): Date | null {
+  const v = (value || "").trim();
+  if (!v) return null;
+  const d = new Date(v);
+  if (!Number.isNaN(d.getTime())) return d;
+  const m = v.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})$/);
+  if (m) {
+    const dd = Number(m[1]);
+    const mm = Number(m[2]);
+    let yyyy = Number(m[3]);
+    if (yyyy < 100) yyyy += 2000;
+    const alt = new Date(yyyy, mm - 1, dd);
+    if (!Number.isNaN(alt.getTime())) return alt;
+  }
+  return null;
+}
+
+function buildImportComment(row: CanonicalRow): string | null {
+  const parts: string[] = [];
+  if (row.notes.trim()) parts.push(row.notes.trim());
+  if (row.tags.trim()) parts.push(`Tags: ${row.tags.trim()}`);
+  if (row.years.trim()) parts.push(`Years: ${row.years.trim()}`);
+  return parts.length ? parts.join("\n") : null;
+}
+
+function primaryContactPhone(row: CanonicalRow): string {
+  return row.mobile.trim() || row.phone.trim();
+}
+
+function normalizeCommitRow(r: Record<string, unknown>): CanonicalRow {
+  const row = emptyLeadImportRow();
+  for (const field of Object.keys(row) as LeadImportCanonicalField[]) {
+    const v = r[field];
+    if (v !== undefined && v !== null) row[field] = String(v).trim();
+  }
+  return row;
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function validateRow(row: CanonicalRow): string[] {
   const errors: string[] = [];
-  if (!row.companyName) errors.push("Company Name is required");
-  if (!row.email && !row.phone) errors.push("Either Email or Phone is required");
-  if (row.email && !EMAIL_RE.test(row.email)) errors.push("Email format is invalid");
+  if (!row.companyName.trim()) errors.push("company is required");
+  const contact = primaryContactPhone(row);
+  if (!row.email.trim() && !contact) errors.push("Either email or mobile_number / phone_no is required");
+  if (row.email.trim() && !EMAIL_RE.test(row.email.trim())) errors.push("Email format is invalid");
   return errors;
 }
 
@@ -193,25 +232,13 @@ export function registerLeadsImportRoutes(app: Express) {
   // ── A. Lead import template (real CSV download) ──────────────────────────
   app.get("/api/leads/template", (req: Request, res: Response) => {
     if (!req.user) return res.status(401).json({ error: "Not authenticated" });
-    const header = TEMPLATE_COLUMNS.join(",");
-    const example = [
-      "Acme Trading Co",
-      "John Smith",
-      "+92 300 1234567",
-      "john@acme.com",
-      "Karachi",
-      "Pakistan",
-      "Website",
-      "Web Design & Development",
-      "Interested in e-commerce store",
-      "",
-    ]
-      .map((v) => (/[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v))
-      .join(",");
-    const csv = `${header}\n${example}\n`;
-    res.setHeader("Content-Type", "text/csv; charset=utf-8");
-    res.setHeader("Content-Disposition", 'attachment; filename="lead-import-template.csv"');
-    return res.send(csv);
+    const sheet = XLSX.utils.aoa_to_sheet([LEGACY_LEAD_IMPORT_HEADERS, LEGACY_LEAD_IMPORT_EXAMPLE_ROW]);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, sheet, "Leads");
+    const buf = XLSX.write(wb, { type: "buffer", bookType: "xlsx" }) as Buffer;
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.setHeader("Content-Disposition", 'attachment; filename="lead-import-template.xlsx"');
+    return res.send(buf);
   });
 
   // ── B. Import preview ────────────────────────────────────────────────────
@@ -257,7 +284,11 @@ export function registerLeadsImportRoutes(app: Express) {
         let duplicateCheckFailed = false;
 
         if (errors.length === 0) {
-          const key = [normalizeEmail(data.email), normalizePhone(data.phone), normalizeCompany(data.companyName)]
+          const key = [
+            normalizeEmail(data.email),
+            normalizePhone(primaryContactPhone(data)),
+            normalizeCompany(data.companyName),
+          ]
             .filter(Boolean)
             .join("|");
           if (key && seen.has(key)) withinFileDuplicate = true;
@@ -267,7 +298,7 @@ export function registerLeadsImportRoutes(app: Express) {
             try {
               duplicates = await findDuplicates({
                 email: data.email,
-                phone: data.phone,
+                phone: primaryContactPhone(data),
                 company: data.companyName,
               });
             } catch {
@@ -335,6 +366,7 @@ export function registerLeadsImportRoutes(app: Express) {
       // feed the pipeline for a Lead Manager to distribute) keep the
       // Public-pool default since they're importing for someone else, not themselves.
       const isUploaderManager = shouldSkipLeadAutoOwnership((req.user as any).activeRoleId || (req.user as any).roleId || role);
+      const createdByRole = resolveActingRole(req.user as any);
       const overrideAllowed = wantsOverride && canOverrideDuplicates(role);
       if (wantsOverride && !canOverrideDuplicates(role)) {
         return res.status(403).json({ error: "Your role is not permitted to override duplicate leads." });
@@ -352,18 +384,7 @@ export function registerLeadsImportRoutes(app: Express) {
 
       for (let i = 0; i < rows.length; i++) {
         const r = rows[i] || {};
-        const data: CanonicalRow = {
-          companyName: (r.companyName || "").toString().trim(),
-          personName: (r.personName || "").toString().trim(),
-          phone: (r.phone || "").toString().trim(),
-          email: (r.email || "").toString().trim(),
-          city: (r.city || "").toString().trim(),
-          country: (r.country || "").toString().trim(),
-          source: (r.source || "").toString().trim(),
-          serviceInterest: (r.serviceInterest || "").toString().trim(),
-          notes: (r.notes || "").toString().trim(),
-          assignedUser: (r.assignedUser || "").toString().trim(),
-        };
+        const data = normalizeCommitRow(r);
         const rowNumber = Number(r.rowNumber) || i + 2;
 
         const validationErrors = validateRow(data);
@@ -374,7 +395,11 @@ export function registerLeadsImportRoutes(app: Express) {
         }
 
         // Within-file duplicate guard (never insert the same lead twice in one batch).
-        const key = [normalizeEmail(data.email), normalizePhone(data.phone), normalizeCompany(data.companyName)]
+        const key = [
+          normalizeEmail(data.email),
+          normalizePhone(primaryContactPhone(data)),
+          normalizeCompany(data.companyName),
+        ]
           .filter(Boolean)
           .join("|");
         if (key && seen.has(key)) {
@@ -385,7 +410,11 @@ export function registerLeadsImportRoutes(app: Express) {
 
         let dupes: Awaited<ReturnType<typeof findDuplicates>>;
         try {
-          dupes = await findDuplicates({ email: data.email, phone: data.phone, company: data.companyName });
+          dupes = await findDuplicates({
+            email: data.email,
+            phone: primaryContactPhone(data),
+            company: data.companyName,
+          });
         } catch {
           // Fail closed: if duplicate verification cannot run, never insert —
           // record the row as an error so no silent duplicate slips through.
@@ -412,10 +441,13 @@ export function registerLeadsImportRoutes(app: Express) {
         }
 
         try {
+          const contactPhone = primaryContactPhone(data);
+          const serviceLabel = data.serviceInterest.trim() || data.gm.trim();
+          const crmDate = parseGmDate(data.gmDate);
           const drmId = await resolveOrCreateCanonicalDrmId(pool, {
             companyName: data.companyName,
             email: data.email,
-            phone: data.phone,
+            phone: contactPhone,
             country: data.country,
           });
           await db
@@ -424,20 +456,32 @@ export function registerLeadsImportRoutes(app: Express) {
               companyName: data.companyName,
               accountName: data.personName || data.companyName,
               email: data.email || "",
-              phone: data.phone || "",
-              phoneNormalized: normalizePhone(data.phone) || null,
-              region: data.country || "Other",
-              grade: "C",
+              phone: data.phone.trim() || contactPhone || "",
+              mobile: data.mobile.trim() || null,
+              mobiles: data.mobile.trim() ? [data.mobile.trim()] : [],
+              phoneNormalized: normalizePhone(contactPhone) || null,
+              region: data.country.trim() || "Other",
+              grade: data.grade.trim() || "C",
               status: "New",
-              country: data.country || null,
-              city: data.city || null,
-              source: data.source || "Import",
-              personName: data.personName || null,
-              comment: data.notes || null,
-              serviceTypes: data.serviceInterest ? [data.serviceInterest] : [],
+              country: data.country.trim() || null,
+              city: data.city.trim() || null,
+              address: data.address.trim() || null,
+              companyType: data.companyType.trim() || null,
+              cnic: data.cnic.trim() || null,
+              ntn: data.ntn.trim() || null,
+              website: data.website.trim() || null,
+              designation: data.designation.trim() || null,
+              rcLink: data.rcLink.trim() || null,
+              source: data.source.trim() || "Import",
+              personName: data.personName.trim() || null,
+              comment: buildImportComment(data),
+              businessLine: data.gm.trim() || null,
+              serviceTypes: serviceLabel ? [serviceLabel] : [],
+              crmDate: crmDate || undefined,
               poolType: ownerUserId ? "Private" : "Public",
               ownerUserId: ownerUserId as any,
               createdBy: req.user.userId as any,
+              createdByRole,
               drmId,
             } as any)
             .returning({ id: customers.id });

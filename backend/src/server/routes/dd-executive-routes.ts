@@ -292,7 +292,7 @@ export function registerDdExecutiveRoutes(app: Express) {
                 SELECT
                     u.name as "userName",
                     coalesce(nullif(trim(a.soft_task_cname), ''), 'Unknown') as "companyName",
-                    coalesce(nullif(trim(tl.task_name), ''), nullif(trim(a.soft_task_name), ''), '-') as "projectName",
+                    coalesce(nullif(trim(tl.name), ''), nullif(trim(a.soft_task_name), ''), '-') as "projectName",
                     CASE
                       WHEN lower(coalesce(a.stauts, '')) IN ('end', 'completed', 'done', 'finish', 'finished') THEN 'Completed'
                       ELSE coalesce(nullif(trim(a.stauts), ''), 'Completed')

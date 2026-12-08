@@ -1,41 +1,37 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Check, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequestJson, queryClient } from "@/lib/queryClient";
-import { isSupportModuleEnabled } from "@/lib/feature-flags";
+import { MY_COMPLAINTS } from "@/lib/my-complaints-api";
+import type { ComplaintDisplayTicket } from "@/lib/complaint-display";
+import { ComplaintSummaryLines } from "@/components/complaint-summary-lines";
 
-type PendingReview = {
-  id: string;
-  subject: string;
+type PendingReview = ComplaintDisplayTicket & {
   priority: string;
   status: string;
-  customer?: { companyName?: string } | null;
   assignedTo?: { name?: string } | null;
+  submittedByName?: string | null;
 };
 
-// Sticky "complaint submitted for review" popup — shown app-wide (mounted
-// once in App.tsx) for whoever created the ticket (usually the complaint
-// manager). Mirrors ticket-assignment-popup.tsx: no close button, no
-// escape/overlay dismiss — it only goes away once every submission is
-// approved.
+// Sticky review popup for Complaint Manager after executive submits resolution.
 export function TicketReviewPopup() {
   const { toast } = useToast();
 
-  const supportEnabled = isSupportModuleEnabled();
   const pendingQuery = useQuery<PendingReview[]>({
-    queryKey: ["/api/support/tickets/my-submissions/pending-review"],
-    enabled: supportEnabled,
-    refetchInterval: supportEnabled ? 30_000 : false,
-    refetchOnWindowFocus: supportEnabled,
+    queryKey: [MY_COMPLAINTS.pendingReview],
+    refetchInterval: 30_000,
+    refetchOnWindowFocus: true,
+    refetchOnMount: true,
   });
 
   const approveMutation = useMutation({
-    mutationFn: async (id: string) => apiRequestJson("POST", `/api/support/tickets/${id}/approve`),
+    mutationFn: async (id: string) => apiRequestJson("POST", MY_COMPLAINTS.ticketAction(id, "approve")),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["/api/support/tickets/my-submissions/pending-review"] });
-      queryClient.invalidateQueries({ queryKey: ["/api/support/tickets"] });
-      toast({ title: "Complaint approved" });
+      queryClient.invalidateQueries({ queryKey: [MY_COMPLAINTS.pendingReview] });
+      queryClient.invalidateQueries({ queryKey: ["/api/complaint-manager/tickets"] });
+      toast({ title: "Complaint closed" });
     },
     onError: (error: any) => {
       toast({ title: "Failed to approve", description: error?.message || "Please try again", variant: "destructive" });
@@ -47,35 +43,42 @@ export function TicketReviewPopup() {
 
   return (
     <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/60 p-4">
-      <div className="w-full max-w-md rounded-xl bg-background border border-border shadow-2xl">
+      <div className="w-full max-w-lg rounded-xl bg-background border border-border shadow-2xl">
         <div className="px-5 py-4 border-b border-border">
           <h2 className="text-[15px] font-bold">
-            {pending.length === 1 ? "A complaint was submitted for review" : `${pending.length} complaints submitted for review`}
+            {pending.length === 1 ? "Complaint resolved — your review" : `${pending.length} complaints awaiting your review`}
           </h2>
-          <p className="text-[12px] text-muted-foreground mt-0.5">Approve to close it out.</p>
+          <p className="text-[12px] text-muted-foreground mt-0.5">An executive submitted a resolution. Approve to close.</p>
         </div>
         <div className="max-h-[60vh] overflow-y-auto divide-y divide-border">
-          {pending.map((t) => (
-            <div key={t.id} className="px-5 py-4 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[13px] font-bold">{t.customer?.companyName || "No company linked"}</span>
-                <span className="text-[11px] font-bold uppercase text-rose-600">{t.priority}</span>
+          {pending.map((t) => {
+            const by = t.submittedByName || t.assignedTo?.name || t.taskerName;
+            return (
+              <div key={t.id} className="px-5 py-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <Badge variant="outline" className="text-[10px] font-bold uppercase text-rose-600 border-rose-200">
+                    {t.priority} priority
+                  </Badge>
+                  <Badge className="bg-emerald-50 text-emerald-700 border-none text-[10px]">Submitted</Badge>
+                </div>
+                <ComplaintSummaryLines ticket={t} />
+                {by && (
+                  <p className="text-[11px] text-muted-foreground">
+                    Resolved by <span className="font-bold text-foreground">{by}</span>
+                  </p>
+                )}
+                <Button
+                  size="sm"
+                  disabled={approveMutation.isPending}
+                  onClick={() => approveMutation.mutate(t.id)}
+                  className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold h-9"
+                >
+                  {approveMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4 mr-1" />}
+                  OK / Approve and close
+                </Button>
               </div>
-              <p className="text-[12px] text-muted-foreground">{t.subject}</p>
-              {t.assignedTo?.name && (
-                <p className="text-[11px] text-muted-foreground">Submitted by <span className="font-bold">{t.assignedTo.name}</span></p>
-              )}
-              <Button
-                size="sm"
-                disabled={approveMutation.isPending}
-                onClick={() => approveMutation.mutate(t.id)}
-                className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold h-9"
-              >
-                {approveMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4 mr-1" />}
-                OK / Approve
-              </Button>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
     </div>

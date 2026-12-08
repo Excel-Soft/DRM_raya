@@ -8,34 +8,11 @@ import { pool } from "../db";
 import { ActivityLogService } from "./services/activity-service";
 import { getDepartmentFilterUserIds } from "./dashboard-routes";
 import { isManagerialRole, normalizeRole, ROLES } from "../utils/role-utils";
+import { LEGACY_LEAD_SOURCES } from "@shared/lead-sources";
 
 const TITLES = ["Mr", "Mrs", "Miss", "Ms", "Dr"];
 const GRADES = ["A+", "A", "A-", "B+", "B", "B-", "C+", "C", "D"];
-const SOURCES = [
-  "Facebook",
-  "Instagram",
-  "Twitter",
-  "LinkedIn",
-  "YouTube",
-  "SCCI",
-  "GCCI",
-  "LCCI",
-  "FCCI",
-  "KCCI",
-  "PCCI",
-  "ICCI",
-  "Office Visit",
-  "Google",
-  "others",
-  "Alibaba",
-  "Zain Reference",
-  "Arooj Reference",
-  "Webxl",
-  "Random Visit",
-  "Random Call",
-  "Seminar",
-  "Refer Partner",
-];
+const SOURCES = [...LEGACY_LEAD_SOURCES];
 const SERVICE_TYPES = [
   "Mobile Responsive Website",
   "Domain Registration / Hosting",

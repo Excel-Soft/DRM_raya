@@ -1500,7 +1500,7 @@ export default function SuperHODDashboard() {
                                     { label: "Add Penalty", value: 0, nav: "/drm/add-penalty", hasArrow: true },
                                     { label: "Sale & Service Report", value: 0, nav: "/reports/sale-service", hasArrow: true },
                                     { label: "Update Sale And Service", value: 0, nav: "/reports/sale-service/update", hasArrow: true },
-                                    { label: "Annual Leaves Reports", value: 0, nav: "/hr/leave-request", hasArrow: true },
+                                    { label: "Annual Leaves Reports", value: 0, nav: "/hr/annual-leaves", hasArrow: true },
                                     { label: "Ab Closing Report", value: 0, nav: "/account/ab-report", hasArrow: true },
                                     { label: "In Progress", value: importantStats?.inProgress || 0, nav: "/projects?status=in-progress" },
                                     { label: "Pending", value: importantStats?.pending || 0, nav: "/projects?status=pending" },

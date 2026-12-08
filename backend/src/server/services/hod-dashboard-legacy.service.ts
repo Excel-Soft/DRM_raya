@@ -82,13 +82,13 @@ export async function fetchHodLegacyDailyReport(period: string): Promise<HodDail
           'Unknown'
         ) AS company,
         COALESCE(
-          NULLIF(trim(tl.task_name), ''),
+          NULLIF(trim(tl.name), ''),
           NULLIF(trim(cp.project), ''),
           NULLIF(trim(a.soft_task_name), ''),
           '-'
         ) AS project,
         CASE WHEN COALESCE(li.grand_total, -1) = 0 THEN '1' ELSE '0' END AS free,
-        COALESCE(NULLIF(trim(tl.task_name), ''), NULLIF(trim(a.soft_task_name), ''), 'Task') AS task,
+        COALESCE(NULLIF(trim(tl.name), ''), NULLIF(trim(a.soft_task_name), ''), 'Task') AS task,
         CASE
           WHEN lower(trim(coalesce(a.stauts, ''))) IN ('end', 'completed', 'done', 'finish', 'finished', 'closed')
             THEN 'Completed'

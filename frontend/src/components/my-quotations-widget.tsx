@@ -4,6 +4,8 @@ import { useLocation } from "wouter";
 import { apiRequest } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { Loader2 } from "lucide-react";
+import { QuotationDocumentDialog } from "@/components/invoice/QuotationDocumentDialog";
+import { InvoiceDocumentDialog } from "@/components/invoice/InvoiceDocumentDialog";
 
 type QuotationRow = {
   rowNumber: number;
@@ -19,6 +21,7 @@ type QuotationRow = {
   downstreamKind?: "gm" | "invoice" | null;
   isGmConverted?: boolean;
   isConverted?: boolean;
+  invoiceId?: string | null;
 };
 
 type SummaryResponse = {
@@ -127,6 +130,8 @@ export function MyQuotationsWidget() {
   // Pagination: 10 rows per page, back to page 1 when the tab changes.
   const PAGE_SIZE = 10;
   const [page, setPage] = useState(1);
+  const [viewQuotationId, setViewQuotationId] = useState<string | null>(null);
+  const [viewInvoiceId, setViewInvoiceId] = useState<string | null>(null);
   useEffect(() => setPage(1), [activeTab]);
   const totalPages = Math.max(1, Math.ceil(allActiveItems.length / PAGE_SIZE));
   const currentPage = Math.min(page, totalPages);
@@ -255,9 +260,7 @@ export function MyQuotationsWidget() {
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className="text-emerald-600 dark:text-emerald-400">{item.statusComment}</span>
                         <button
-                          onClick={() =>
-                            setLocation(`/sales/quotation?id=${encodeURIComponent(item.id)}&view=1`)
-                          }
+                          onClick={() => setViewQuotationId(item.id)}
                           className="bg-slate-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-slate-700 transition-all shrink-0"
                         >
                           View Quotation
@@ -284,6 +287,24 @@ export function MyQuotationsWidget() {
                             className="bg-indigo-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-indigo-700 transition-all shrink-0"
                           >
                             Create Invoice
+                          </button>
+                        )}
+                      </div>
+                    ) : activeTab === "convertedInvoices" ? (
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-slate-600 dark:text-zinc-300">{item.statusComment}</span>
+                        <button
+                          onClick={() => setViewQuotationId(item.id)}
+                          className="bg-slate-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-slate-700 transition-all shrink-0"
+                        >
+                          View Quotation
+                        </button>
+                        {item.invoiceId && (
+                          <button
+                            onClick={() => setViewInvoiceId(item.invoiceId!)}
+                            className="bg-emerald-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-emerald-700 transition-all shrink-0"
+                          >
+                            View Invoice
                           </button>
                         )}
                       </div>
@@ -327,6 +348,8 @@ export function MyQuotationsWidget() {
           )}
         </div>
       )}
+      <QuotationDocumentDialog quotationId={viewQuotationId} onClose={() => setViewQuotationId(null)} />
+      <InvoiceDocumentDialog invoiceId={viewInvoiceId} onClose={() => setViewInvoiceId(null)} />
     </div>
   );
 }

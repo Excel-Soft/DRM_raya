@@ -805,6 +805,7 @@ export class CustomersRepositoryExtended extends CustomersRepository {
         poolType: (data as any).poolType ?? "Private",
         ownerUserId: (data as any).ownerUserId !== undefined ? (data as any).ownerUserId : userId,
         createdBy: userId,
+        createdByRole: (data as any).createdByRole ?? null,
         lastFollowUpDate: (data as any).lastFollowUpDate ?? null,
         expiresAt: (data as any).expiresAt ?? null,
         emails: (data as any).emails ?? (requiredEmail ? [requiredEmail] : []),

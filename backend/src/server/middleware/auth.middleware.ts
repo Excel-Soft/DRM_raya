@@ -2,6 +2,7 @@ import type { Request, Response, NextFunction, CookieOptions } from "express";
 import { authService, type TokenPayload } from "../services/auth.service.js";
 import { looksLikeLegacyRoleCsv, normalizeRole, resolveActiveRoleId } from "../utils/role-utils";
 import { isTokenRevoked } from "../services/session-control.service";
+import { touchPresence } from "../services/presence.service";
 
 // Extend Express Request to include user
 declare global {
@@ -151,6 +152,8 @@ export async function authMiddleware(req: Request, res: Response, next: NextFunc
       roles: tokenRoles.length ? tokenRoles : [roleIdForRequest],
       activeRoleId: resolvedActiveRoleId,
     };
+    // Super Admin → System Monitor "online now" (in memory; the real person, not an impersonated user).
+    touchPresence((payload as any)?.impersonatorId || userId, String(req.ip || "").replace(/^::ffff:/, ""));
     // --------------------------------------------------------------
     // 👇 NEW: Ensure per‑executive tables exist and expose the target table name
     // --------------------------------------------------------------

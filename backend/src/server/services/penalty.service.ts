@@ -265,6 +265,15 @@ export async function getPendingAcknowledgementForEmployee(employeeId: string) {
   return rows;
 }
 
+/** Old DRM: the penalized employee never sees who recorded the penalty. */
+export function redactPenaltyIssuerForEmployeeView<T extends { employeeId?: string; addedByName?: unknown; addedById?: unknown }>(
+  row: T,
+  viewerUserId: string,
+): T {
+  if (!row?.employeeId || String(row.employeeId) !== String(viewerUserId)) return row;
+  return { ...row, addedByName: null, addedById: null };
+}
+
 /** Raw row (incl. created_by/employee_id/status/deleted_at) for permission checks. */
 export async function getPenaltyRaw(id: string) {
   const { rows } = await pool.query(

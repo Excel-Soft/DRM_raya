@@ -14,7 +14,12 @@ import {
   gmPoolEntries,
   insertCustomerSchema,
 } from "@shared/schema";
-import { eq, and, or, ilike, gte, lte, desc, asc, sql, getTableColumns } from "drizzle-orm";
+import { eq, and, or, ilike, gte, lte, desc, asc, sql, getTableColumns, inArray } from "drizzle-orm";
+import { normalizeRole } from "../utils/role-utils";
+import {
+  buildCustomerCreatedByRoleFilter,
+  kickCustomerCreatedByRoleBackfill,
+} from "../utils/customer-created-by-role";
 import { requireFinancialPermission, FINANCIAL_ACTIONS, FINANCIAL_VIEW_ROLES } from "./middleware/financial-permission";
 import { resolveOrCreateCanonicalDrmId } from "../utils/drm-id-utils";
 import {
@@ -43,15 +48,32 @@ function parseDateRange(dateFrom?: string, dateTo?: string) {
   return { from, to };
 }
 
-function parsePagination(page?: string, pageSize?: string) {
+function parsePagination(page?: string, pageSize?: string, maxPageSize = 100) {
   const p = parseInt(page || "1");
   const ps = parseInt(pageSize || "10");
-  return { page: Math.max(1, p), pageSize: Math.min(100, Math.max(1, ps)) };
+  return { page: Math.max(1, p), pageSize: Math.min(maxPageSize, Math.max(1, ps)) };
 }
 
 router.get("/customers", async (req, res) => {
   try {
-    const { page, pageSize } = parsePagination(req.query.page as string, req.query.pageSize as string);
+    kickCustomerCreatedByRoleBackfill(pool);
+    const createdByRoleParam = (req.query.createdByRole as string | undefined)?.trim();
+    const createdByRoles = createdByRoleParam
+      ? Array.from(
+          new Set(
+            createdByRoleParam
+              .split(",")
+              .map((s) => normalizeRole(s.trim()))
+              .filter(Boolean),
+          ),
+        )
+      : [];
+    const maxPageSize = createdByRoles.length > 0 ? 1000 : 100;
+    const { page, pageSize } = parsePagination(
+      req.query.page as string,
+      req.query.pageSize as string,
+      maxPageSize,
+    );
     const { from, to } = parseDateRange(req.query.dateFrom as string, req.query.dateTo as string);
     const search = req.query.search as string;
     const grade = req.query.grade as string;
@@ -76,6 +98,10 @@ router.get("/customers", async (req, res) => {
     if (poolType) conditions.push(eq(customers.poolType, poolType as any));
     if (from) conditions.push(gte(customers.createdAt, from));
     if (to) conditions.push(lte(customers.createdAt, to));
+    const createdByRoleCond = buildCustomerCreatedByRoleFilter(createdByRoles);
+    if (createdByRoleCond) {
+      conditions.push(createdByRoleCond);
+    }
 
     const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
 

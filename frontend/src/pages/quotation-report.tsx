@@ -24,6 +24,7 @@ import {
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { apiRequest, apiRequestJson } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
+import { QuotationDocumentDialog } from "@/components/invoice/QuotationDocumentDialog";
 
 /**
  * Rebuild of a legacy PHP admin report (quotation_report.php, gated
@@ -102,6 +103,7 @@ export default function QuotationReport() {
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
   const [rejectRow, setRejectRow] = useState<QuotationReportRow | null>(null);
+  const [viewQuotationId, setViewQuotationId] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState("");
   const [actingId, setActingId] = useState<string | null>(null);
   const limit = 20;
@@ -234,7 +236,7 @@ export default function QuotationReport() {
                             <Button
                               variant="outline"
                               size="sm"
-                              onClick={() => setLocation(`/sales/quotation?id=${r.id}&view=1`)}
+                              onClick={() => setViewQuotationId(r.id)}
                             >
                               View
                             </Button>
@@ -284,6 +286,7 @@ export default function QuotationReport() {
           </DialogContent>
         </Dialog>
       </Card>
+      <QuotationDocumentDialog quotationId={viewQuotationId} onClose={() => setViewQuotationId(null)} />
     </div>
   );
 }

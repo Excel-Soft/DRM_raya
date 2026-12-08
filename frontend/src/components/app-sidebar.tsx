@@ -69,6 +69,7 @@ import {
   NotebookPen,
   CheckCircle2,
   type LucideIcon,
+  CalendarClock,
 } from "lucide-react";
 import {
   Sidebar,
@@ -93,11 +94,11 @@ import { Link, useLocation, useSearch } from "wouter";
 import { useQuery } from "@tanstack/react-query";
 import { isSupportModuleEnabled, isBotSystemEnabled, isOnlineFormEnabled, isFbPostEnabled } from "@/lib/feature-flags";
 import { useState, useEffect } from "react";
-import { canonicalRoleKeys } from "@/lib/legacy-role-keys";
+import { canonicalRoleKey, canonicalRoleKeys } from "@/lib/legacy-role-keys";
 import { grantingRows, subItemVisible } from "@/lib/sidebar-access";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
-interface MenuItem {
+export interface MenuItem {
   title: string;
   icon: LucideIcon;
   url?: string;
@@ -206,11 +207,15 @@ const menuItems: MenuItem[] = [
   {
     title: "DRM Setting", icon: Settings, permKey: "DRM Setting",
     items: [
-      { title: "Super Admin", url: "/super-admin", icon: Crown, permKey: "Admin" },
-      { title: "Admin", url: "/admin", icon: ShieldCheck, permKey: "Admin" },
-      { title: "Audit Logs", url: "/admin/audit-logs", icon: ScrollText, permKey: "Admin" },
-      { title: "Login Audit", url: "/admin/login-audit", icon: ScrollText, permKey: "Admin" },
-      { title: "Old Data Import", url: "/admin/legacy-import", icon: DatabaseBackup, permKey: "Admin" },
+      // Admin pages: real admins always see them; any other role only when its DRM Setting
+      // permission row lists the slug (DRM Permission page).
+      { title: "Super Admin", url: "/super-admin", icon: Crown, slug: "super-admin" },
+      { title: "Admin", url: "/admin", icon: ShieldCheck, slug: "admin-panel" },
+      { title: "Audit Logs", url: "/admin/audit-logs", icon: ScrollText, slug: "audit-logs" },
+      { title: "Login Audit", url: "/admin/login-audit", icon: ScrollText, slug: "login-audit" },
+      { title: "Security", url: "/drm/security", icon: ShieldCheck, slug: "drm-security" },
+      { title: "Old Data Import", url: "/admin/legacy-import", icon: DatabaseBackup, slug: "legacy-import" },
+      { title: "Scheduled Jobs", url: "/drm/scheduled-jobs", icon: CalendarClock, slug: "scheduled-jobs" },
       { title: "Attributes", url: "/drm/attributes", icon: List, slug: "drm-attributes" },
       { title: "Drm Permission", url: "/drm/permission", icon: Shield, slug: "drm-permission" },
       { title: "Promotion", url: "/drm/promotion", icon: Megaphone, slug: "add-promotion" },
@@ -352,6 +357,9 @@ const menuItems: MenuItem[] = [
   },
 ];
 
+/** Every sidebar menu and its pages (DRM Permission page lists them per menu). */
+export const SIDEBAR_MENU_ITEMS: readonly MenuItem[] = menuItems;
+
 // ─── Permission check: DRM Permission page only (see lib/sidebar-access.ts) ──
 function hasAccess(
   menuPermissions: MenuPermission[],
@@ -453,10 +461,10 @@ export function AppSidebar() {
   })();
 
   const isImpersonating = !!(jwtPayload?.impersonatorId);
-  const isAdminByJwt = adminKeys.includes((jwtPayload?.roleId || "").toLowerCase()) ||
-    (Array.isArray(jwtPayload?.roles) && jwtPayload.roles.some((r: string) => adminKeys.includes(r.toLowerCase())));
-  const isAdminByStorage = adminKeys.includes((userRoleName || "").toLowerCase().replace(/\s+/g, "_")) ||
-    userAllRoles.some(r => adminKeys.includes(r.toLowerCase().replace(/\s+/g, "_")));
+  const isAdminByJwt = adminKeys.includes(canonicalRoleKey(jwtPayload?.roleId || "")) ||
+    (Array.isArray(jwtPayload?.roles) && jwtPayload.roles.some((r: string) => adminKeys.includes(canonicalRoleKey(r))));
+  const isAdminByStorage = adminKeys.includes(canonicalRoleKey(userRoleName || "")) ||
+    userAllRoles.some(r => adminKeys.includes(canonicalRoleKey(r)));
 
   // For menu visibility, we now respect the DRM settings for everyone.
   // We keep isRealAdmin for other non-sidebar safety checks if needed,
@@ -513,12 +521,12 @@ export function AppSidebar() {
     ...(Array.isArray(jwtPayload?.roles) ? jwtPayload.roles : []),
   ]
     .filter(Boolean)
-    .map((r: string) => String(r).toLowerCase().replace(/\s+/g, "_"));
+    .map((r: string) => canonicalRoleKey(String(r)));
     return items.filter(subItem => {
       const currentUserRoles = Array.from(
         new Set([
-          ...(userRoleName ? [userRoleName.toLowerCase().replace(/\s+/g, "_")] : []),
-          ...rolesToUse.map((r) => r.toLowerCase().replace(/\s+/g, "_")),
+          ...(userRoleName ? [canonicalRoleKey(userRoleName)] : []),
+          ...rolesToUse.map((r) => canonicalRoleKey(r)),
           ...jwtRoleKeys,
         ]),
       );
@@ -607,7 +615,7 @@ export function AppSidebar() {
     if (item.permKey === "LEAD") return false;
     // Modify Dashboard URL based on role
     if (item.title === "Dashboard") {
-      const activeRoleKey = (userRoleName || "").toLowerCase().replace(/\s+/g, "_");
+      const activeRoleKey = canonicalRoleKey(userRoleName || "");
       item.url = ROLE_SIDEBAR_DASHBOARDS[activeRoleKey] || "/";
       return true;
     }

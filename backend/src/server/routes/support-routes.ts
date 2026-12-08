@@ -1,6 +1,6 @@
 import type { Express } from "express";
 import { authMiddleware, requireRole } from "../middleware/auth.middleware";
-import { ticketsRepository } from "../repositories/tickets.repository";
+import { ensureSupportTicketsSchema, ticketsRepository } from "../repositories/tickets.repository";
 import { supportMessagesRepository } from "../repositories/support-messages.repository";
 import { channelConfigRepository } from "../repositories/channel-config.repository";
 import {
@@ -10,6 +10,9 @@ import {
 import { z } from "zod";
 
 export function registerSupportRoutes(app: Express) {
+  void ensureSupportTicketsSchema().catch((err) =>
+    console.error("support_tickets schema ensure on boot:", err),
+  );
   // NOTE: Patch 4 Stage 6 (ISS-02 P2) mounts a Support module deactivation gate
   // in `server/routes.ts` (before global auth) that returns 404 for the entire
   // `/api/support/*` surface when `SUPPORT_MODULE_ENABLED` is not "true". The
@@ -131,7 +134,7 @@ export function registerSupportRoutes(app: Express) {
     try {
       if (!req.user) return res.status(401).json({ error: "Not authenticated" });
       const userId = (req.user as any).userId || (req.user as any).id;
-      const updated = await ticketsRepository.approveReview(req.params.id, userId);
+      const updated = await ticketsRepository.approveReview(req.params.id, userId, false);
       if (!updated) return res.status(404).json({ error: "Ticket not found or not created by you" });
       res.json(updated);
     } catch (error) {

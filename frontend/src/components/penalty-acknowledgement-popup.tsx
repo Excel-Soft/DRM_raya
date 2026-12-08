@@ -17,7 +17,6 @@ type PendingPenalty = {
   reason: string;
   amount: string | number;
   penaltyDate: string;
-  addedByName?: string | null;
 };
 
 // Sticky "you have a penalty to review" popup — shown app-wide (mounted once
@@ -81,9 +80,7 @@ export function PenaltyAcknowledgementPopup() {
                   <span className="text-[13px] font-bold text-rose-600">PKR {Number(p.amount || 0).toLocaleString()}</span>
                 </div>
                 <p className="text-[12px] text-muted-foreground">{p.reason}</p>
-                <p className="text-[11px] text-muted-foreground">
-                  {safeDate(p.penaltyDate)}{p.addedByName ? ` · Added by ${p.addedByName}` : ""}
-                </p>
+                <p className="text-[11px] text-muted-foreground">{safeDate(p.penaltyDate)}</p>
 
                 {isDisputing ? (
                   <div className="space-y-2 pt-1">

@@ -54,13 +54,47 @@ export const LEGACY_ROLE_KEYS: Record<string, string> = {
   "74": "developer",
 };
 
-/** "Sales Executive [L25]" -> "sales_executive"; anything else is returned trimmed. */
+function toUnderscoreKey(s: string): string {
+  return s
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+/**
+ * Map legacy role labels/ids to the canonical role KEY used in permissions and JWT.
+ * Examples: "Sales Executive [L25]", "SALES EXECUTIVE L25", "sales_executive_l25" -> "sales_executive"
+ */
 export function canonicalRoleKey(value: string): string {
-  const v = String(value ?? "").trim();
-  const m = /\[L(\d+)\]\s*$/.exec(v);
-  if (m && LEGACY_ROLE_KEYS[m[1]]) return LEGACY_ROLE_KEYS[m[1]];
-  if (m) return v.replace(/\s*\[L\d+\]\s*$/, "").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
-  return v;
+  let v = String(value ?? "").trim();
+  if (!v) return "";
+
+  const bracket = /\[L(\d+)\]\s*$/i.exec(v);
+  if (bracket) {
+    if (LEGACY_ROLE_KEYS[bracket[1]]) return LEGACY_ROLE_KEYS[bracket[1]];
+    v = v.replace(/\s*\[L\d+\]\s*$/i, "").trim();
+  }
+
+  const spaceLegacy = /\s+L(\d+)\s*$/i.exec(v);
+  if (spaceLegacy) {
+    if (LEGACY_ROLE_KEYS[spaceLegacy[1]]) return LEGACY_ROLE_KEYS[spaceLegacy[1]];
+    v = v.replace(/\s+L\d+\s*$/i, "").trim();
+  }
+
+  let key = toUnderscoreKey(v);
+
+  const legacySuffix = /_l(\d+)$/i.exec(key);
+  if (legacySuffix) {
+    if (LEGACY_ROLE_KEYS[legacySuffix[1]]) return LEGACY_ROLE_KEYS[legacySuffix[1]];
+    key = key.replace(/_l\d+$/i, "");
+  }
+
+  if (/^\d+$/.test(key) && LEGACY_ROLE_KEYS[key]) {
+    return LEGACY_ROLE_KEYS[key];
+  }
+
+  return key || toUnderscoreKey(v);
 }
 
 export function canonicalRoleKeys(values: string[] | null | undefined): string[] {

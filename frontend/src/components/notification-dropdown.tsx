@@ -27,7 +27,8 @@ export function NotificationDropdown() {
             return json;
         },
         // Dynamic interval: poll every 30s, but stop if the request fails to prevent DB hammering
-        refetchInterval: (query: any) => (query.state.status === "error" ? false : 30000), 
+        refetchInterval: (query: any) => (query.state.status === "error" ? false : 15_000),
+        refetchOnWindowFocus: true,
     });
 
     const notifications = useMemo(() => {

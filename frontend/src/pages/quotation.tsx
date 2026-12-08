@@ -13,6 +13,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { cn } from "@/lib/utils";
 import Swal from "sweetalert2";
+import { DocumentTermsBlock } from "@/components/invoice/DocumentTermsBlock";
 import {
   QUOTATION_TYPE_OPTIONS,
   computeLineItemUsd,
@@ -1108,6 +1109,11 @@ export default function QuotationPage() {
               onChange={e => setForm({...form, note: e.target.value})} 
             />
           </div>
+        </div>
+
+        {/* Support-app banner (all quotations) + Terms & Conditions (domain / hosting quotations) */}
+        <div className="rounded-lg border border-slate-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
+          <DocumentTermsBlock showTerms={hasAnyDomainHosting} />
         </div>
 
         {!viewOnly ? (

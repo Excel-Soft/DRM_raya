@@ -2393,6 +2393,8 @@ function fmtMoney(n: number) {
   return Number(n || 0).toLocaleString(undefined, { maximumFractionDigits: 0 });
 }
 
+const LOAN_DETAIL_PREVIEW = 20;
+
 function LoanReportTable({
   loans,
   totals,
@@ -2413,6 +2415,8 @@ function LoanReportTable({
   const safeLoans = employeeLoans ?? loans ?? [];
   const [search, setSearch] = useState("");
   const [viewItem, setViewItem] = useState<LoanDetail | null>(null);
+  // Full-detail modal for long loan details (> 20 characters).
+  const [detailLoan, setDetailLoan] = useState<LoanDetail | null>(null);
   const [showAddLoan, setShowAddLoan] = useState(false);
   const [showLoanHistory, setShowLoanHistory] = useState(false);
   const [historyStart, setHistoryStart] = useState("");
@@ -3080,7 +3084,36 @@ function LoanReportTable({
                     <TableCell className="py-3 px-3 text-[#555] dark:text-zinc-300">{rowNo}</TableCell>
                     <TableCell className="py-3 px-3 text-[#555] dark:text-zinc-300 font-semibold">{loan.employeeName} (Main)</TableCell>
                     <TableCell className="py-3 px-3 text-[#555] dark:text-zinc-300">{Number(loan.amount || 0).toString()}</TableCell>
-                    <TableCell className="py-3 px-3 text-[#555] dark:text-zinc-300 truncate max-w-[200px]">{loan.detail}</TableCell>
+                    <TableCell className="py-3 px-3 text-[#555] dark:text-zinc-300 max-w-[260px]">
+                      {(() => {
+                        const text = String(loan.detail ?? "").trim();
+                        if (!text) return "-";
+                        if (text.length <= LOAN_DETAIL_PREVIEW) return text;
+                        return (
+                          <div className="flex items-center gap-1.5">
+                            <span className="min-w-0">
+                              {text.slice(0, LOAN_DETAIL_PREVIEW).trimEnd()}…{" "}
+                              <button
+                                type="button"
+                                onClick={() => setDetailLoan(loan)}
+                                className="whitespace-nowrap text-[12px] font-semibold text-emerald-600 hover:underline dark:text-emerald-400"
+                              >
+                                See more
+                              </button>
+                            </span>
+                            <button
+                              type="button"
+                              title="View full detail"
+                              aria-label="View full detail"
+                              onClick={() => setDetailLoan(loan)}
+                              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-emerald-50 text-emerald-600 transition-colors hover:bg-emerald-100 dark:bg-emerald-500/10 dark:text-emerald-400"
+                            >
+                              <Eye className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })()}
+                    </TableCell>
                     <TableCell className="py-3 px-3 text-[#555] dark:text-zinc-300">{Number(loan.installmentAmount || 0).toString()}</TableCell>
                     <TableCell className="py-3 px-3 text-[#555] dark:text-zinc-300">{Number(loan.remainingAmount || 0).toString()}</TableCell>
                     <TableCell className="py-3 px-3 text-[#555] dark:text-zinc-300 whitespace-nowrap">
@@ -3186,6 +3219,40 @@ function LoanReportTable({
             {filtered.length !== safeLoans.length ? ` — based on ${filtered.length} filtered rows` : ` — all ${safeLoans.length} loans`}
           </p>
         )}
+        <Dialog open={!!detailLoan} onOpenChange={(open) => { if (!open) setDetailLoan(null); }}>
+          <DialogContent className="max-w-[560px]">
+            <DialogHeader>
+              <DialogTitle className="text-[17px] font-bold text-slate-700 dark:text-zinc-100">Loan Detail</DialogTitle>
+              <DialogDescription>{detailLoan?.employeeName}</DialogDescription>
+            </DialogHeader>
+            {detailLoan && (
+              <div className="space-y-4">
+                <div className="max-h-[45vh] overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-slate-200 bg-slate-50 p-3 text-[13px] leading-relaxed text-slate-700 dark:border-zinc-800 dark:bg-zinc-800/50 dark:text-zinc-200">
+                  {detailLoan.detail}
+                </div>
+                <div className="grid grid-cols-2 gap-x-4 gap-y-3 text-[13px] sm:grid-cols-3">
+                  {[
+                    ["Advance", fmtMoney(Number(detailLoan.amount || 0))],
+                    ["Instalment", fmtMoney(Number(detailLoan.installmentAmount || 0))],
+                    ["Remaining", fmtMoney(Number(detailLoan.remainingAmount || 0))],
+                    ["Status", detailLoan.status || "-"],
+                    ["Manager", detailLoan.managerName || "-"],
+                    ["HOD", detailLoan.hodName || "-"],
+                    ["Date", detailLoan.date ? new Date(detailLoan.date).toLocaleString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true }) : "-"],
+                  ].map(([label, value]) => (
+                    <div key={label}>
+                      <p className="text-[11px] text-slate-500 dark:text-zinc-400">{label}</p>
+                      <p className="font-semibold text-slate-800 dark:text-zinc-100">{value}</p>
+                    </div>
+                  ))}
+                </div>
+                <div className="flex justify-end">
+                  <Button type="button" variant="outline" size="sm" onClick={() => setDetailLoan(null)}>Close</Button>
+                </div>
+              </div>
+            )}
+          </DialogContent>
+        </Dialog>
         <Dialog open={!!viewItem} onOpenChange={(open) => { if (!open) { setViewItem(null); setPayAmount(""); } }}>
           <DialogContent className="max-w-[450px] p-0 gap-0">
             <DialogHeader className="p-4 border-b border-slate-100 dark:border-zinc-800 bg-white dark:bg-zinc-900">

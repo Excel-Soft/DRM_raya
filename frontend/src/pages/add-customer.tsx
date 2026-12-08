@@ -58,36 +58,84 @@ import {
   Minus,
 } from "lucide-react";
 
-const customerFormSchema = z.object({
-  companyName: z.string().min(2, "Company name is required").trim(),
-  country: z.string().optional(),
-  city: z.string().optional(),
-  address: z.string().optional(),
-  crmId: z.string().optional(),
-  crmDate: z.string().optional(),
-  phone: z.string().regex(/^\d*$/, "Digits only").max(11, "Max 11 digits").optional(),
-  companyType: z.string().optional(),
-  title: z.string().min(1, "Title is required"),
-  personName: z.string().optional(),
-  accountName: z.string().min(1, "Account holder name is required"),
-  cnic: z.string().regex(/^\d*$/, "Digits only").max(13, "Max 13 digits").optional(),
-  ntn: z.string().regex(/^\d*$/, "Digits only").max(13, "Max 13 digits").optional(),
-  website: z.string().optional(),
-  email: z.string().email("Valid email is required").trim().toLowerCase(),
-  emails: z.array(z.string()).default([]),
-  mobile: z.string().min(1, "Mobile number is required").regex(/^\d+$/, "Digits only").max(11, "Max 11 digits"),
-  mobiles: z.array(z.string()).default([]),
-  designation: z.string().optional(),
-  comment: z.string().optional(),
-  rcLink: z.string().optional(),
-  source: z.string().optional(),
-  grade: z.string().optional(),
-  status: z.string().default("New"),
-  serviceTypes: z.array(z.string()).default([]),
-  businessLine: z.string().optional(),
-  abType: z.string().optional(),
-  region: z.string().optional(),
-});
+function normalizeMobileInput(value: string, international: boolean): string {
+  if (!international) {
+    return value.replace(/\D/g, "").slice(0, 11);
+  }
+  const trimmed = value.trimStart();
+  let out = "";
+  for (let i = 0; i < trimmed.length && out.length < 20; i++) {
+    const ch = trimmed[i];
+    if (ch === "+" && out.length === 0) out += ch;
+    else if (/\d/.test(ch)) out += ch;
+    else if (/[\s\-()]/.test(ch)) out += ch;
+  }
+  return out;
+}
+
+function mobileDigits(value: string) {
+  return value.replace(/\D/g, "");
+}
+
+const customerFormSchema = z
+  .object({
+    companyName: z.string().min(2, "Company name is required").trim(),
+    country: z.string().optional(),
+    city: z.string().optional(),
+    address: z.string().optional(),
+    crmId: z.string().optional(),
+    crmDate: z.string().optional(),
+    internationalMobile: z.boolean().default(false),
+    phone: z.string().optional(),
+    companyType: z.string().optional(),
+    title: z.string().min(1, "Title is required"),
+    personName: z.string().optional(),
+    accountName: z.string().min(1, "Account holder name is required"),
+    cnic: z.string().regex(/^\d*$/, "Digits only").max(13, "Max 13 digits").optional(),
+    ntn: z.string().regex(/^\d*$/, "Digits only").max(13, "Max 13 digits").optional(),
+    website: z.string().optional(),
+    email: z.string().email("Valid email is required").trim().toLowerCase(),
+    emails: z.array(z.string()).default([]),
+    mobile: z.string().min(1, "Mobile number is required"),
+    mobiles: z.array(z.string()).default([]),
+    designation: z.string().optional(),
+    comment: z.string().optional(),
+    rcLink: z.string().optional(),
+    source: z.string().optional(),
+    grade: z.string().optional(),
+    status: z.string().default("New"),
+    serviceTypes: z.array(z.string()).default([]),
+    businessLine: z.string().optional(),
+    abType: z.string().optional(),
+    region: z.string().optional(),
+  })
+  .superRefine((data, ctx) => {
+    const intl = data.internationalMobile;
+    const phone = (data.phone || "").trim();
+    if (phone) {
+      if (intl) {
+        const digits = mobileDigits(phone);
+        if (digits.length < 8 || digits.length > 15 || !/^\+?[\d\s\-()]+$/.test(phone)) {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Enter a valid international contact number", path: ["phone"] });
+        }
+      } else if (!/^\d+$/.test(phone) || phone.length > 11) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Max 11 digits", path: ["phone"] });
+      }
+    }
+    const mobile = data.mobile.trim();
+    const mDigits = mobileDigits(mobile);
+    if (intl) {
+      if (mDigits.length < 8 || mDigits.length > 15 || !/^\+?[\d\s\-()]+$/.test(mobile)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Use country code (e.g. +971 50 123 4567)",
+          path: ["mobile"],
+        });
+      }
+    } else if (!/^\d+$/.test(mobile) || mobile.length < 10 || mobile.length > 11) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Enter 10–11 digit mobile number", path: ["mobile"] });
+    }
+  });
 
 type CustomerFormData = z.infer<typeof customerFormSchema>;
 
@@ -222,7 +270,7 @@ const EmailFieldsList = memo(function EmailFieldsList({
 });
 
 const MobileFieldsList = memo(function MobileFieldsList({
-  mobiles, fieldChecks, onChange, onBlur, onAdd, onRemove,
+  mobiles, fieldChecks, onChange, onBlur, onAdd, onRemove, internationalMobile,
 }: {
   mobiles: string[];
   fieldChecks: Record<string, { available: boolean; message: string }>;
@@ -230,6 +278,7 @@ const MobileFieldsList = memo(function MobileFieldsList({
   onBlur: (index: number, value: string) => void;
   onAdd: () => void;
   onRemove: (index: number) => void;
+  internationalMobile: boolean;
 }) {
   return (
     <div className="space-y-2">
@@ -243,10 +292,18 @@ const MobileFieldsList = memo(function MobileFieldsList({
           <div key={index} className="space-y-1">
             <div className="flex items-center gap-2">
               <Input
-                placeholder={index === 0 ? "Enter company mobile no" : "Enter additional mobile no"}
+                placeholder={
+                  internationalMobile
+                    ? index === 0
+                      ? "+92 300 1234567 or +971 50 123 4567"
+                      : "Additional international mobile"
+                    : index === 0
+                      ? "Enter company mobile no"
+                      : "Enter additional mobile no"
+                }
                 autoComplete="off"
                 value={mobileVal}
-                maxLength={11}
+                maxLength={internationalMobile ? 20 : 11}
                 onChange={(e) => onChange(index, e.target.value)}
                 onBlur={(e) => onBlur(index, e.target.value)}
                 data-testid={`input-mobile-${index}`}
@@ -310,6 +367,7 @@ export default function AddCustomer() {
   const [, setLocation] = useLocation();
   const search = useSearch();
   const fromTempContactId = new URLSearchParams(search).get("fromTempContact") || undefined;
+  const customerIdFromUrl = new URLSearchParams(search).get("customerId") || undefined;
   const isFromPublicPool = new URLSearchParams(search).get("fromPublicPool") === "true";
   const [selectedServices, setSelectedServices] = useState<string[]>([]);
   const [isImporting, setIsImporting] = useState(false);
@@ -354,8 +412,11 @@ export default function AddCustomer() {
       businessLine: "",
       abType: "",
       region: "Pakistan",
+      internationalMobile: false,
     },
   });
+
+  const internationalMobile = form.watch("internationalMobile");
 
   const addEmailField = useCallback(() => {
     if (emailsList.length < 5) {
@@ -404,7 +465,8 @@ export default function AddCustomer() {
   }, [mobilesList, form]);
 
   const updateMobileValue = useCallback((index: number, value: string) => {
-    const cleanVal = value.replace(/\D/g, "").slice(0, 11);
+    const intl = form.getValues("internationalMobile");
+    const cleanVal = normalizeMobileInput(value, intl);
     const next = [...mobilesList];
     next[index] = cleanVal;
     setMobilesList(next);
@@ -435,6 +497,61 @@ export default function AddCustomer() {
       return null;
     }
   });
+
+  // Edit existing customer opened from Check Duplication (company details).
+  useEffect(() => {
+    if (!customerIdFromUrl || sourceTempContact) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await apiRequest("GET", `/api/sales/customers/${customerIdFromUrl}`);
+        const json = await res.json();
+        if (!res.ok || cancelled || !json?.data) return;
+        const c = json.data as Record<string, unknown>;
+        setEditCustomerId(customerIdFromUrl);
+        const emailList = c.email ? [String(c.email)] : [""];
+        const mobileList = c.mobile || c.phone ? [String(c.mobile || c.phone)] : [""];
+        setEmailsList(emailList);
+        setMobilesList(mobileList);
+        if (Array.isArray(c.serviceTypes)) setSelectedServices(c.serviceTypes as string[]);
+        form.reset({
+          companyName: String(c.companyName ?? c.company_name ?? ""),
+          accountName: String(c.accountName ?? c.account_name ?? ""),
+          email: emailList[0] || "",
+          emails: emailList,
+          phone: String(c.phone ?? ""),
+          mobile: mobileList[0] || "",
+          mobiles: mobileList,
+          country: String(c.country ?? ""),
+          city: String(c.city ?? ""),
+          address: String(c.address ?? ""),
+          website: String(c.website ?? ""),
+          cnic: String(c.cnic ?? ""),
+          ntn: String(c.ntn ?? ""),
+          source: String(c.source ?? ""),
+          grade: String(c.grade ?? ""),
+          status: String(c.status ?? "New"),
+          comment: String(c.comment ?? c.lastNote ?? c.last_note ?? ""),
+          region: String(c.region ?? c.country ?? "Pakistan"),
+          title: String(c.title ?? ""),
+          personName: String(c.personName ?? c.person_name ?? ""),
+          designation: String(c.designation ?? ""),
+          companyType: String(c.companyType ?? c.company_type ?? ""),
+          crmId: String(c.crmId ?? c.crm_id ?? ""),
+          crmDate: c.crmDate ? String(c.crmDate).slice(0, 10) : c.crm_date ? String(c.crm_date).slice(0, 10) : "",
+          rcLink: String(c.rcLink ?? c.rc_link ?? ""),
+          businessLine: String(c.businessLine ?? c.business_line ?? ""),
+          abType: String(c.abType ?? c.ab_type ?? ""),
+          serviceTypes: (c.serviceTypes as string[]) ?? [],
+        });
+      } catch {
+        /* ignore — form stays blank */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [customerIdFromUrl, sourceTempContact, form]);
 
   // Prefill from the temp contact's own captured fields once it loads.
   // Title, Person Name, Account Holder Name, and Mobile are deliberately
@@ -1261,9 +1378,13 @@ export default function AddCustomer() {
                       <FormLabel>Contact No</FormLabel>
                       <FormControl>
                         <Input 
-                          placeholder="Enter contact number" 
+                          placeholder={internationalMobile ? "+92 42 1234567" : "Enter contact number"} 
                           {...field} 
-                          maxLength={11} 
+                          maxLength={internationalMobile ? 20 : 11}
+                          onChange={(e) => {
+                            const next = normalizeMobileInput(e.target.value, !!internationalMobile);
+                            field.onChange(next);
+                          }}
                           onBlur={(e) => {
                             field.onBlur();
                             handleFieldBlur("phone", e.target.value);
@@ -1493,6 +1614,28 @@ export default function AddCustomer() {
                   onRemove={removeEmailField}
                 />
 
+                <FormField
+                  control={form.control}
+                  name="internationalMobile"
+                  render={({ field }) => (
+                    <FormItem className="flex flex-row items-start gap-3 space-y-0 rounded-md border border-slate-200 p-3 dark:border-zinc-800">
+                      <FormControl>
+                        <Checkbox
+                          checked={field.value}
+                          onCheckedChange={(checked) => field.onChange(checked === true)}
+                          data-testid="checkbox-international-mobile"
+                        />
+                      </FormControl>
+                      <div className="space-y-1 leading-none">
+                        <FormLabel className="text-sm font-medium">International mobile number</FormLabel>
+                        <p className="text-xs text-muted-foreground">
+                          Enable to enter numbers with country code (e.g. +971, +1). Leave off for Pakistan 11-digit format.
+                        </p>
+                      </div>
+                    </FormItem>
+                  )}
+                />
+
                 <MobileFieldsList
                   mobiles={mobilesList}
                   fieldChecks={fieldChecks}
@@ -1500,6 +1643,7 @@ export default function AddCustomer() {
                   onBlur={handleMobileBlur}
                   onAdd={addMobileField}
                   onRemove={removeMobileField}
+                  internationalMobile={!!internationalMobile}
                 />
 
                 <FormField

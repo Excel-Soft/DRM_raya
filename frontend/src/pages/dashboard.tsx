@@ -12,7 +12,6 @@ import {
 } from "@/components/ui/popover";
 import { Link } from "wouter";
 import { Breadcrumb } from "@/components/breadcrumb";
-import { ComplaintBoxWidget } from "@/components/complaint-box-widget";
 import { PromotionBannerWidget } from "@/components/promotion-banner-widget";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -201,7 +200,7 @@ const activityColumns = [
   { key: "bPlus", prefix: "B+", fallback: 13 },
 ];
 
-const quickEntries = [
+const quickEntries: { label: string; to: string; countKey?: string }[] = [
   { label: "Duplication Check", to: "/sales/duplicate-checker" },
   { label: "Services Pool", to: "/sales/lead-pools?pool=Service" },
   { label: "Leave Application", to: "/hr/leave-request" },
@@ -214,6 +213,24 @@ const quickEntries = [
   { label: "Grade List", to: "/reports/grade-system" },
   { label: "Appointment Request", to: "/sales/appointments" },
   { label: "D&D Manager", to: "/dashboard/dd-manager" },
+  // Old DRM admin "Important" box
+  { label: "Dollar System", to: "/account/dollar-system" },
+  { label: "Ab Closing Report", to: "/account/ab-report" },
+  { label: "Balance Report", to: "/reports/balance-report" },
+  { label: "Sale Report", to: "/reports/admin-sale-report" },
+  { label: "All Graph", to: "/reports/all-graph" },
+  { label: "Project List", to: "/pms/overall-projects" },
+  { label: "Increment", to: "/drm/increment" },
+  { label: "In Service", to: "/reports/in-service" },
+  { label: "Delay Projects", to: "/drm/delay-project" },
+  { label: "Loan Request", to: "/reports/loan?scope=company" },
+  { label: "Related Customer", to: "/drm/related-customer" },
+  { label: "Penalties", to: "/drm/add-penalty", countKey: "penalties" },
+  { label: "Target Overview", to: "/target-system/view" },
+  { label: "Users Information", to: "/drm/users/list" },
+  { label: "Activet Team", to: "/users", countKey: "activeTeam" },
+  { label: "Follow Up Report For Admin", to: "/reports/hod-follow-up" },
+  { label: "Admin Follow-Up Meeting Report", to: "/reports/hod-meeting" },
 ];
 
 const denseHeader = "flex flex-row items-center justify-between gap-3 p-4 sm:p-5";
@@ -257,6 +274,11 @@ export default function Dashboard() {
   const isAdminDashboardRole = ["admin", "super_admin", "super_hod", "hod"].includes(
     String(sessionStorage.getItem("userRole") || "").toLowerCase().replace(/\s+/g, "_"),
   );
+  // Counts beside the old-DRM "Important" quick entries (penalties, active team).
+  const { data: quickCounts } = useQuery<{ success: boolean; counts: Record<string, string> }>({
+    queryKey: ["/api/dashboard/admin-quick-counts"],
+    enabled: isAdminDashboardRole,
+  });
   const ACTIVITY_ROWS_PER_PAGE = 20;
   const [queuePeriod, setQueuePeriod] = useState<string>("MONTH");
   const [queuePage, setQueuePage] = useState<number>(1);
@@ -888,8 +910,6 @@ export default function Dashboard() {
           <div className="space-y-3 min-w-0 dashboard-col">
             <PromotionBannerWidget />
 
-            <ComplaintBoxWidget />
-
             <Card className="overflow-hidden dashboard-card">
               <CardHeader className={`${denseHeaderPlain} flex flex-row items-center justify-between space-y-0`}>
                 <CardTitle className="flex items-center gap-2">
@@ -1085,15 +1105,19 @@ export default function Dashboard() {
               <CardHeader className={denseHeaderPlain}>
                 <CardTitle>Quick Entries</CardTitle>
               </CardHeader>
-              <CardContent className="space-y-2 px-4 pb-4 pt-0 sm:px-5 sm:pb-5">
+              <CardContent className="grid grid-cols-1 gap-2 px-4 pb-4 pt-0 sm:grid-cols-2 sm:px-5 sm:pb-5">
                 {quickEntries.map((entry) => (
                   <Link
                     key={entry.label}
                     href={entry.to}
-                    className="flex items-center justify-between rounded-md px-3 py-2 hover:bg-muted transition shadow-sm"
+                    className="flex items-center justify-between gap-2 rounded-md px-3 py-2 text-sm hover:bg-muted transition shadow-sm"
                   >
-                    <span>{entry.label}</span>
-                    <span className="text-muted-foreground text-xs">Open</span>
+                    <span className="min-w-0">{entry.label}</span>
+                    {entry.countKey && quickCounts?.counts?.[entry.countKey] != null ? (
+                      <span className="shrink-0 text-xs font-semibold italic tabular-nums">{quickCounts.counts[entry.countKey]}</span>
+                    ) : (
+                      <span className="shrink-0 text-muted-foreground text-xs">Open</span>
+                    )}
                   </Link>
                 ))}
               </CardContent>

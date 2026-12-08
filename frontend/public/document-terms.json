@@ -1,0 +1,17 @@
+{
+  "title": "TERMS & CONDITIONS",
+  "items": [
+    { "label": "Payment", "text": "100% advance payment is required unless otherwise agreed in writing. Services will be activated after payment confirmation." },
+    { "label": "Domain Ownership", "text": "Domains will be registered using customer-provided details. Customers are responsible for the accuracy of registration and ownership information." },
+    { "label": "Renewals", "text": "Customers are responsible for timely renewal of domains, hosting, SSL and email services before expiry." },
+    { "label": "Expiry & Suspension", "text": "Late renewal may result in service suspension, downtime or permanent loss of the domain. Restoration and redemption charges, where applicable, will be charged separately." },
+    { "label": "Usage & Security", "text": "Hosting and email services must be used lawfully. Spam, malicious activities, unauthorized access and resource abuse are prohibited." },
+    { "label": "Third-Party Access & Shared Hosting Security", "text": "Customers must not share cPanel credentials or allow unauthorized third parties to access or deploy websites, scripts or applications without prior approval. Any activity that compromises or threatens shared hosting security, server performance or other customers' services may result in immediate suspension or termination of the affected website or hosting account, without prior notice, to protect other customers and infrastructure." },
+    { "label": "Backup & Data", "text": "Customers are responsible for maintaining independent backups of their data. Backup and restoration services are subject to the selected package." },
+    { "label": "Service Availability", "text": "We strive to maintain reliable services but cannot guarantee uninterrupted availability due to maintenance, technical issues or third-party service disruptions." },
+    { "label": "Support & Additional Work", "text": "Support is limited to the services included in the quoted package. Additional development, customization and technical work will be charged separately." },
+    { "label": "Refund Policy", "text": "Successfully registered domains, activated services and completed renewals are non-refundable, subject to applicable law and provider policies." },
+    { "label": "Liability & Acceptance", "text": "Our liability is limited to the amount paid for the affected service, to the extent permitted by law. Approval of this quotation or payment constitutes acceptance of these terms." }
+  ],
+  "note": "Any service or requirement not specifically mentioned in this quotation will be considered additional and charged separately with customer approval."
+}

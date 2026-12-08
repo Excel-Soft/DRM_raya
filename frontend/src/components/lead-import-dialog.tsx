@@ -30,21 +30,11 @@ import { getAuthHeader, queryClient } from "@/lib/queryClient";
 import { downloadAuthedFile } from "@/lib/download";
 import { useToast } from "@/hooks/use-toast";
 import { Loader2, Upload, Download, AlertTriangle, CheckCircle2 } from "lucide-react";
+import { LEAD_IMPORT_UI_FIELDS } from "@shared/lead-import-fields";
 
 type Step = "upload" | "preview" | "result";
 
-const TARGET_FIELDS: { key: string; label: string; required?: boolean }[] = [
-  { key: "companyName", label: "Company Name", required: true },
-  { key: "personName", label: "Contact Person" },
-  { key: "phone", label: "Phone" },
-  { key: "email", label: "Email" },
-  { key: "city", label: "City" },
-  { key: "country", label: "Country" },
-  { key: "source", label: "Source" },
-  { key: "serviceInterest", label: "Service Interest" },
-  { key: "notes", label: "Notes" },
-  { key: "assignedUser", label: "Assigned User" },
-];
+const TARGET_FIELDS = LEAD_IMPORT_UI_FIELDS;
 
 interface PreviewRow {
   rowNumber: number;
@@ -121,7 +111,7 @@ export function LeadImportDialog({
 
   async function downloadTemplate() {
     try {
-      await downloadAuthedFile("/api/leads/template", "lead-import-template.csv");
+      await downloadAuthedFile("/api/leads/template", "lead-import-template.xlsx");
     } catch (e: any) {
       toast({ title: "Template download failed", description: e.message, variant: "destructive" });
     }
@@ -362,7 +352,7 @@ export function LeadImportDialog({
                       <TableCell>{cell(r, "companyName")}</TableCell>
                       <TableCell>{cell(r, "personName")}</TableCell>
                       <TableCell>{cell(r, "email")}</TableCell>
-                      <TableCell>{cell(r, "phone")}</TableCell>
+                      <TableCell>{cell(r, "mobile") || cell(r, "phone")}</TableCell>
                       <TableCell>
                         {!r.valid ? (
                           <span className="text-xs text-red-600" title={r.errors.join("; ")}>

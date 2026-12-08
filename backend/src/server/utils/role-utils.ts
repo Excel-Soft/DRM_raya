@@ -4,8 +4,11 @@
 // unchanged.
 export { ROLES, type RoleKey } from "@shared/roles";
 import { ROLES, type RoleKey } from "@shared/roles";
+import { canonicalRoleKey } from "@shared/legacy-role-keys";
 
 export function normalizeRole(role: string): RoleKey {
+  if (!role) return ROLES.SALES_EXECUTIVE;
+  role = canonicalRoleKey(role);
   if (!role) return ROLES.SALES_EXECUTIVE;
 
   // Unify separators (spaces AND hyphens) so hyphenated and spaced variants
@@ -47,6 +50,7 @@ export function normalizeRole(role: string): RoleKey {
   if (normalized.includes("software") && (normalized.includes("exec") || normalized.includes("exce"))) return ROLES.SOFTWARE_EXECUTIVE;
   if (normalized.includes("posting") && normalized.includes("exec")) return ROLES.PRODUCT_POSTING_EXECUTIVE;
   if (normalized.includes("posting") && normalized.includes("manager")) return ROLES.PRODUCT_POSTING_MANAGER;
+  if (normalized.includes("marketing") && normalized.includes("exec")) return ROLES.MARKETING_EXECUTIVE;
   if (normalized.includes("marketing") && normalized.includes("manager")) return ROLES.MARKETING_MANAGER;
 
   // Clean up and collapse underscores
@@ -153,6 +157,12 @@ export function isManagerialRole(role?: string | null): boolean {
 export function shouldSkipLeadAutoOwnership(role?: string | null): boolean {
   if (!role) return false;
   return isManagerialRole(role) || normalizeRole(role) === ROLES.LEAD_EXECUTIVE;
+}
+
+/** Role the user was acting as when creating a lead (JWT activeRoleId preferred). */
+export function resolveActingRole(user: { activeRoleId?: string; roleId?: string; role?: string } | null | undefined): RoleKey {
+  const raw = user?.activeRoleId || user?.roleId || user?.role || "";
+  return normalizeRole(String(raw));
 }
 
 const PRIMARY_ROLE_PRIORITY: RoleKey[] = [

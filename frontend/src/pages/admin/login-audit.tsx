@@ -5,12 +5,22 @@ import { useQuery } from "@tanstack/react-query";
 import { apiRequestJson } from "@/lib/queryClient";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
+import { TableRowsSkeleton } from "@/components/skeletons";
 
 type Row = {
   id: string; event: string; reason: string | null; ip: string | null; browser: string | null; os: string | null;
   device: string | null; userAgent: string | null; loginId: string | null; createdAt: string;
   userId: string | null; userName: string | null; userEmail: string | null; actorName: string | null;
 };
+
+// Pakistan time, 12-hour clock, e.g. "03 Dec 2026, 05:28:55 PM" (same on every computer).
+const PKT_DATE = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Karachi", day: "2-digit", month: "short", year: "numeric" });
+const PKT_TIME = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Karachi", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true });
+function formatWhen(v: string) {
+  const d = new Date(v);
+  if (Number.isNaN(d.getTime())) return { date: "—", time: "" };
+  return { date: PKT_DATE.format(d), time: PKT_TIME.format(d) };
+}
 
 const EVENTS: Record<string, { label: string; cls: string }> = {
   login_success: { label: "Login", cls: "bg-emerald-100 text-emerald-700" },
@@ -68,14 +78,17 @@ export default function LoginAuditPage() {
             </tr>
           </thead>
           <tbody>
-            {isLoading && <tr><td colSpan={8} className="px-3 py-6 text-center text-muted-foreground">Loading...</td></tr>}
+            {isLoading && <TableRowsSkeleton rows={8} cols={8} />}
             {isError && <tr><td colSpan={8} className="px-3 py-6 text-center text-red-500">Failed to load (admin only).</td></tr>}
             {data && data.items.length === 0 && <tr><td colSpan={8} className="px-3 py-6 text-center text-muted-foreground">No records found.</td></tr>}
             {data?.items.map((r) => {
               const ev = EVENTS[r.event] || { label: r.event, cls: "" };
               return (
                 <tr key={r.id} className="border-t" title={r.userAgent || ""}>
-                  <td className="px-3 py-2 whitespace-nowrap">{new Date(r.createdAt).toLocaleString("en-GB")}</td>
+                  <td className="px-3 py-2 whitespace-nowrap">
+                    <div className="font-medium">{formatWhen(r.createdAt).date}</div>
+                    <div className="text-[11px] text-muted-foreground">{formatWhen(r.createdAt).time}</div>
+                  </td>
                   <td className="px-3 py-2">
                     <div className="font-semibold">{r.userName || r.loginId || "Unknown"}</div>
                     <div className="text-[11px] text-muted-foreground">{r.userEmail || (r.userName ? "" : "typed login id")}</div>

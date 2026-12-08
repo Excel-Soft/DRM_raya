@@ -207,7 +207,9 @@ export async function resolveDownstreamKindForQuotation(
   quotationId: string,
 ): Promise<DownstreamKind | null> {
   const items = await client.query(
-    `select qi.detail, s.name as product_name
+    `select qi.detail,
+            -- old-DRM quotations keep the product name in product_id
+            coalesce(s.name, case when qi.product_id !~* '^[0-9a-f]{8}-[0-9a-f]{4}-' then qi.product_id end) as product_name
        from quotation_items qi
        left join drm.service_subservices s on s.id::text = qi.product_id
       where qi.quotation_id = $1`,
@@ -282,6 +284,19 @@ export async function revalidateStoredQuotationEligibility(
     [quotationId],
   );
   const productIds = items.rows.map((r) => r.product_id).filter(Boolean);
+  // Quotations migrated from the old DRM store the product *name* in product_id
+  // ("Basic Plus Package", "KWA-KAP package"), not a catalog id, and were made without
+  // the new follow-up eligibility rule. Old DRM let them go to the HOD as they were:
+  // keep that — they only need at least one line. New-app quotations are unchanged.
+  const hasCatalogIds = productIds.some((id) => UUID_RE.test(String(id)));
+  if (!hasCatalogIds && productIds.length > 0) {
+    const legacy = await client.query(
+      `select 1 from migration_meta.migration_legacy_ids
+        where modern_table = 'quotations' and modern_id = $1 limit 1`,
+      [quotationId],
+    );
+    if (legacy.rowCount) return { ok: true };
+  }
   const check = await validateQuotationItemsForCustomer(client, q.customer_id, productIds, q.created_by, {
     forQuotationId: quotationId,
   });

@@ -4,7 +4,8 @@ import { apiRequestJson } from "@/lib/queryClient";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { Loader2, ShieldCheck, RotateCcw } from "lucide-react";
+import { Loader2, ShieldCheck, RotateCcw, Eye } from "lucide-react";
+import { TableRowsSkeleton } from "@/components/skeletons";
 
 interface AuditEntry {
   id: string;
@@ -31,7 +32,30 @@ interface AuditResponse {
 
 const PAGE_SIZE = 50;
 
-const fmtDateTime = (v?: string) => (v ? new Date(v).toLocaleString() : "—");
+// Pakistan time, 12-hour clock: "03 Dec 2026" / "05:28:55 PM" (same on every computer).
+const PKT_DATE = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Karachi", day: "2-digit", month: "short", year: "numeric" });
+const PKT_TIME = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Karachi", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true });
+function formatWhen(v?: string) {
+  const d = v ? new Date(v) : null;
+  if (!d || Number.isNaN(d.getTime())) return { date: "—", time: "" };
+  return { date: PKT_DATE.format(d), time: PKT_TIME.format(d) };
+}
+
+// "followups.create" -> "Added followups", "penalty.dispute" -> "Disputed penalty".
+const VERBS: Record<string, string> = {
+  create: "Added", add: "Added", update: "Updated", edit: "Edited", delete: "Deleted", remove: "Removed",
+  approve: "Approved", reject: "Rejected", dispute: "Disputed", assign: "Assigned", complete: "Completed",
+  start: "Started", submit: "Submitted", resubmit: "Resubmitted", cancel: "Cancelled", verify: "Verified",
+  actions: "Action on", import: "Imported", export: "Exported", upload: "Uploaded", rollback: "Rolled back",
+};
+function actionLabel(action: string): string {
+  if (action === "page.view") return "Viewed page";
+  const parts = action.split(".");
+  const verb = parts.length > 1 ? parts[parts.length - 1] : "";
+  const thing = (parts.length > 1 ? parts.slice(0, -1) : parts).join(" ").replace(/[-_]+/g, " ");
+  const v = VERBS[verb.toLowerCase()] ?? (verb ? verb.replace(/[-_]+/g, " ").replace(/^\w/, (c) => c.toUpperCase()) : "");
+  return `${v} ${thing}`.trim();
+}
 
 export default function AuditLogsPage() {
   const [filters, setFilters] = useState({
@@ -42,6 +66,7 @@ export default function AuditLogsPage() {
     action: "",
     dateFrom: "",
     dateTo: "",
+    kind: "",
   });
   const [applied, setApplied] = useState(filters);
   const [page, setPage] = useState(1);
@@ -66,7 +91,7 @@ export default function AuditLogsPage() {
     setApplied(filters);
   };
   const onReset = () => {
-    const cleared = { actor: "", module: "", entityType: "", entityId: "", action: "", dateFrom: "", dateTo: "" };
+    const cleared = { actor: "", module: "", entityType: "", entityId: "", action: "", dateFrom: "", dateTo: "", kind: "" };
     setFilters(cleared);
     setApplied(cleared);
     setPage(1);
@@ -93,6 +118,15 @@ export default function AuditLogsPage() {
           <Input placeholder="Action" value={filters.action} onChange={set("action")} className="text-[13px] h-9" />
           <Input type="date" placeholder="From" value={filters.dateFrom} onChange={set("dateFrom")} className="text-[13px] h-9" />
           <Input type="date" placeholder="To" value={filters.dateTo} onChange={set("dateTo")} className="text-[13px] h-9" />
+          <select
+            value={filters.kind}
+            onChange={(e) => setFilters((f) => ({ ...f, kind: e.target.value }))}
+            className="h-9 rounded-md border border-input bg-background px-3 text-[13px]"
+          >
+            <option value="">All activity</option>
+            <option value="changes">Changes only (add / edit / delete / approve)</option>
+            <option value="views">Page views only</option>
+          </select>
           <div className="flex gap-2">
             <Button onClick={onApply} className="h-9 text-[13px] flex-1">Apply</Button>
             <Button onClick={onReset} variant="outline" className="h-9 text-[13px]"><RotateCcw className="w-3.5 h-3.5" /></Button>
@@ -115,11 +149,7 @@ export default function AuditLogsPage() {
             </TableHeader>
             <TableBody>
               {isLoading ? (
-                <TableRow>
-                  <TableCell colSpan={6} className="py-10 text-center text-slate-500">
-                    <Loader2 className="w-5 h-5 animate-spin inline-block mr-2" /> Loading audit logs…
-                  </TableCell>
-                </TableRow>
+                <TableRowsSkeleton rows={10} cols={6} />
               ) : isError ? (
                 <TableRow>
                   <TableCell colSpan={6} className="py-10 text-center text-rose-500">
@@ -134,18 +164,27 @@ export default function AuditLogsPage() {
               ) : (
                 rows.map((r) => (
                   <TableRow key={r.id} className="border-b border-slate-50 dark:border-zinc-800 hover:bg-slate-50/50 dark:hover:bg-zinc-800">
-                    <TableCell className="text-[12px] text-slate-600 py-2.5 whitespace-nowrap dark:text-zinc-400">{fmtDateTime(r.createdAt)}</TableCell>
+                    <TableCell className="text-[12px] text-slate-600 py-2.5 whitespace-nowrap dark:text-zinc-400">
+                      <div className="font-medium text-slate-700 dark:text-zinc-300">{formatWhen(r.createdAt).date}</div>
+                      <div className="text-[11px] text-slate-400">{formatWhen(r.createdAt).time}</div>
+                    </TableCell>
                     <TableCell className="text-[12px] text-slate-600 py-2.5 dark:text-zinc-400">
                       <div className="font-semibold">{r.actorName || r.actorEmail || r.actorId || "—"}</div>
                       {r.actorRole && <div className="text-[11px] text-slate-400" title={r.actorRoleFull || ""}>{r.actorRole}</div>}
                     </TableCell>
-                    <TableCell className="text-[12px] font-medium text-slate-700 py-2.5 dark:text-zinc-300">{r.action}</TableCell>
+                    <TableCell className="text-[12px] py-2.5">
+                      <div className={`font-medium flex items-center gap-1 ${r.action === "page.view" ? "text-sky-700 dark:text-sky-400" : "text-slate-700 dark:text-zinc-300"}`}>
+                        {r.action === "page.view" && <Eye className="w-3.5 h-3.5" />}{actionLabel(r.action)}
+                      </div>
+                      <div className="text-[11px] text-slate-400">{r.action}</div>
+                    </TableCell>
                     <TableCell className="text-[12px] text-slate-600 py-2.5 dark:text-zinc-400">{r.module || "—"}</TableCell>
                     <TableCell className="text-[12px] text-slate-600 py-2.5 dark:text-zinc-400">
                       <div className="font-medium text-slate-700 dark:text-zinc-300">{r.entityLabel || r.entityType}</div>
                       <div className="text-[11px] text-slate-400">
-                        {r.entityType}
-                        {r.entityId ? ` · ${r.entityId.slice(0, 8)}` : ""}
+                        {r.action === "page.view"
+                          ? r.entityId
+                          : <>{r.entityType}{r.entityId ? ` · ${r.entityId.slice(0, 8)}` : ""}</>}
                       </div>
                     </TableCell>
                     <TableCell className="text-[12px] text-slate-600 py-2.5 max-w-[260px] truncate dark:text-zinc-400" title={r.reason || ""}>{r.reason || "—"}</TableCell>

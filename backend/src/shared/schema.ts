@@ -168,6 +168,8 @@ export const customers = drmSchema.table("customers", {
   poolType: poolTypeEnum("pool_type").default("Private"),
   ownerUserId: uuid("owner_user_id").references(() => users.id),
   createdBy: uuid("created_by").references(() => users.id),
+  /** Normalized role key (e.g. lead_manager) of the user when the lead was created. */
+  createdByRole: text("created_by_role"),
   lastFollowUpDate: timestamp("last_followup_date"),
   expiresAt: timestamp("expires_at"),
   isGoldMember: integer("is_gold_member").default(0),

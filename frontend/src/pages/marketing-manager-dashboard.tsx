@@ -32,7 +32,7 @@ export default function MarketingManagerDashboard() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = "lead-import-template.csv";
+      a.download = "lead-import-template.xlsx";
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -352,7 +352,7 @@ export default function MarketingManagerDashboard() {
                     EXCEL
                   </div>
                   <div>
-                    <h4 className="font-bold text-[#344767] text-[15px] dark:text-zinc-100">lead-import-template.csv</h4>
+                    <h4 className="font-bold text-[#344767] text-[15px] dark:text-zinc-100">lead-import-template.xlsx</h4>
                     <p className="text-[13px] text-gray-500 mt-0.5 dark:text-zinc-400">Expected columns for import</p>
                   </div>
                 </div>

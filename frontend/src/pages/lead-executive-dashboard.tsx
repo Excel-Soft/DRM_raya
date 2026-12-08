@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
+import { downloadAuthedFile } from "@/lib/download";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Button } from "@/components/ui/button";
@@ -8,6 +9,7 @@ import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
 import { PromotionBannerWidget } from "@/components/promotion-banner-widget";
+import { LeadSourceSelect } from "@/components/lead-source-select";
 import { 
   Users, 
   ArrowRightLeft, 
@@ -196,6 +198,19 @@ export default function LeadExecutiveDashboard() {
 
   const { toast } = useToast();
   const queryClient = useQueryClient();
+
+  const handleDownloadLeadTemplate = async () => {
+    try {
+      await downloadAuthedFile("/api/leads/template", "lead-import-template.xlsx");
+      toast({ title: "Downloaded", description: "Lead import template saved." });
+    } catch (err: any) {
+      toast({
+        title: "Download failed",
+        description: err?.message || "Could not download template. Please sign in and try again.",
+        variant: "destructive",
+      });
+    }
+  };
 
   const addCustomerMutation = useMutation({
     mutationFn: async (data: any) => {
@@ -1235,9 +1250,9 @@ export default function LeadExecutiveDashboard() {
                   <p className="text-[14px] font-bold text-slate-800 dark:text-zinc-100">Template.xlsx</p>
                   <p className="text-[12px] text-slate-400">Size : 133 KB</p>
                 </div>
-                <a href="/api/leads/template" download="Template.xlsx" title="Download Template">
+                <button type="button" onClick={() => void handleDownloadLeadTemplate()} title="Download Template" className="rounded p-1">
                   <Download className="w-5 h-5 text-slate-400 hover:text-emerald-600 cursor-pointer transition-colors" />
-                </a>
+                </button>
               </CardContent>
             </Card>
 
@@ -1293,21 +1308,7 @@ export default function LeadExecutiveDashboard() {
           <div className="px-6 py-6 space-y-5">
             <div className="space-y-2">
               <label className="text-[13px] font-bold text-slate-700 dark:text-zinc-400">Source</label>
-              <div className="relative">
-                <select
-                  value={uploadSource}
-                  onChange={(e) => setUploadSource(e.target.value)}
-                  className="w-full h-11 border border-slate-200 rounded-lg px-3 text-sm appearance-none outline-none bg-white text-slate-500 dark:bg-zinc-900 dark:text-zinc-400 dark:border-zinc-800"
-                >
-                  <option value="">Choose...</option>
-                  <option>LinkedIn</option>
-                  <option>Facebook</option>
-                  <option>Walk-in</option>
-                  <option>Cold Call</option>
-                  <option>Referral</option>
-                </select>
-                <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 pointer-events-none" />
-              </div>
+              <LeadSourceSelect value={uploadSource} onChange={setUploadSource} />
             </div>
             <div className="space-y-2">
               <label className="text-[13px] font-bold text-slate-700 dark:text-zinc-400">File</label>

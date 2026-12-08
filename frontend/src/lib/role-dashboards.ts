@@ -1,3 +1,5 @@
+import { canonicalRoleKey } from "@/lib/legacy-role-keys";
+
 /** Default landing path when switching to or operating as a given role. */
 export const ROLE_HOME_PATH: Record<string, string> = {
   admin: "/admin",
@@ -33,8 +35,16 @@ export const ROLE_HOME_PATH: Record<string, string> = {
   complaint_manager: "/dashboard/complaint-manager",
 };
 
+/** Exact paths that are a role's home dashboard (My Complaints widget only here). */
+const ROLE_DASHBOARD_PATHS = new Set(Object.values(ROLE_HOME_PATH));
+
+export function isRoleDashboardPath(path: string): boolean {
+  const p = (path.split("?")[0] || "/").replace(/\/+$/, "") || "/";
+  return ROLE_DASHBOARD_PATHS.has(p);
+}
+
 export function getRoleHome(role: string): string {
-  const key = role.toLowerCase().trim().replace(/[\s-]+/g, "_");
+  const key = canonicalRoleKey(role);
   return ROLE_HOME_PATH[key] || "/";
 }
 

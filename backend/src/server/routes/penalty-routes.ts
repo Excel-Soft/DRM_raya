@@ -40,6 +40,7 @@ import {
   softDeletePenalty,
   voidPenalty,
   monthlyReport,
+  redactPenaltyIssuerForEmployeeView,
 } from "../services/penalty.service";
 import { recordAuditLog } from "../services/activity-service";
 import { loadRoleTitles, userRoleInfo } from "../utils/user-role-titles";
@@ -142,7 +143,9 @@ export function registerPenaltyRoutes(app: Express) {
       if (!req.user) return res.status(401).json({ error: "Unauthorized" });
       const myId = getUserId(req);
       if (!myId) return res.status(401).json({ error: "Unauthorized" });
-      const rows = await getPendingAcknowledgementForEmployee(String(myId));
+      const rows = (await getPendingAcknowledgementForEmployee(String(myId))).map((r) =>
+        redactPenaltyIssuerForEmployeeView(r, String(myId)),
+      );
       res.json({ penalties: rows });
     } catch (err) {
       console.error("[penalty] pending-acknowledgement error", err);
@@ -210,6 +213,7 @@ export function registerPenaltyRoutes(app: Express) {
       const createdBy = mine
         ? String(getUserId(req))
         : (req.query.createdBy ? String(req.query.createdBy) : undefined);
+      const viewerId = String(getUserId(req));
       const result = await listPenalties({
         page: Number(req.query.page ?? 1) || 1,
         limit: Number(req.query.limit ?? 10) || 10,
@@ -225,6 +229,7 @@ export function registerPenaltyRoutes(app: Express) {
         createdBy,
         allowedEmployeeIds: allowed,
       });
+      result.data = result.data.map((r) => redactPenaltyIssuerForEmployeeView(r, viewerId));
       res.json(result);
     } catch (err) {
       console.error("[penalty] list error", err);
@@ -241,7 +246,7 @@ export function registerPenaltyRoutes(app: Express) {
       if (!(await canViewEmployee(req, row.employeeId))) {
         return res.status(403).json({ error: "Forbidden", message: "You are not authorized to view this penalty" });
       }
-      res.json(row);
+      res.json(redactPenaltyIssuerForEmployeeView(row, String(getUserId(req))));
     } catch (err) {
       console.error("[penalty] get error", err);
       res.status(500).json({ error: "InternalError", message: "Failed to fetch penalty" });

@@ -2,7 +2,7 @@
 // (func.php accessUrls): a menu row grants a role when the role's DEPARTMENT is in the
 // row's departments, or the role itself is in the row's allowed roles. A sub-item shows
 // only if a granting row lists its sub-URL slug. No hardcoded role lists.
-import { canonicalRoleKeys } from "@/lib/legacy-role-keys";
+import { canonicalRoleKey, canonicalRoleKeys } from "@/lib/legacy-role-keys";
 
 export interface MenuPermissionRow {
   name: string;
@@ -43,7 +43,8 @@ export const ROLE_DEPARTMENT: Record<string, string> = {
 const MENU_NAME_ALIASES: Record<string, string> = { "user reports": "user report" };
 
 const norm = (s: string) => String(s ?? "").replace(/\s+/g, " ").trim().toLowerCase();
-const roleKey = (s: string) => String(s ?? "").trim().toLowerCase().replace(/\s+/g, "_");
+/** User/JWT roles and allowed roles both map through legacy L-suffix stripping. */
+const roleKey = (s: string) => canonicalRoleKey(s);
 /** "Reports [L21]" -> "reports" (old DRM had several rows per menu). */
 const baseMenuName = (s: string) => norm(String(s ?? "").replace(/\s*\[L\d+\]\s*$/, ""));
 /** "Add Penalty → add-penalty" -> "add-penalty". */

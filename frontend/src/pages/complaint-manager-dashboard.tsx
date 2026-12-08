@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useLocation } from "wouter";
 import { Breadcrumb } from "@/components/breadcrumb";
-import { ComplaintBoxWidget } from "@/components/complaint-box-widget";
 import { PromotionBannerWidget } from "@/components/promotion-banner-widget";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -50,6 +49,7 @@ import {
   BadgeCheck,
   PlusCircle,
   Loader2,
+  Send,
 } from "lucide-react";
 
 // Backed by the real /api/support/tickets endpoint (support_tickets table) —
@@ -65,6 +65,11 @@ type Ticket = {
   externalReference?: string | null;
   customer?: { companyName?: string; phone?: string } | null;
   assignedTo?: { name?: string } | null;
+  project?: string | null;
+  detail?: string | null;
+  userStatus?: string | null;
+  displayStatus?: string | null;
+  taskerName?: string | null;
 };
 
 type ComplaintTicketsResponse = {
@@ -107,7 +112,64 @@ function ticketNo(t: Ticket) {
 function formatTicketDate(iso: string) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "-";
-  return d.toLocaleString([], { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+  return d.toLocaleString("en-GB", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: true,
+  });
+}
+
+function displayTicketStatus(t: Ticket) {
+  return t.displayStatus || (t.status === "Open" || t.status === "InProgress" ? "Pending" : t.status);
+}
+
+function displayUserStatus(t: Ticket) {
+  return t.userStatus || "Pending";
+}
+
+function statusBadgeClass(label: string) {
+  const s = label.toLowerCase();
+  if (s.includes("pending")) return "bg-rose-50 text-rose-600 border-rose-100";
+  if (s.includes("resolved") || s.includes("closed")) return "bg-emerald-50 text-emerald-700 border-emerald-100";
+  if (s.includes("received")) return "bg-cyan-50 text-cyan-700 border-cyan-100";
+  return "bg-slate-100 text-slate-600 border-slate-200";
+}
+
+function taskerLabel(t: Ticket) {
+  return t.taskerName || t.assignedTo?.name || "Unassigned";
+}
+
+function projectLabel(t: Ticket) {
+  if (t.project?.trim()) return t.project.trim();
+  const subj = t.subject?.trim() || "";
+  if (subj && !/^\d+$/.test(subj)) return subj;
+  return "—";
+}
+
+function detailLabel(t: Ticket) {
+  if (t.detail?.trim()) return t.detail.trim();
+  const parts = (t.subject || "").split("·").map((p) => p.trim()).filter(Boolean);
+  if (parts.length >= 2) return parts[parts.length - 1];
+  return "—";
+}
+
+function formatThreadMessage(raw: string) {
+  const m = raw.trim();
+  if (m.startsWith("[Rejected assignment]")) return m.replace("[Rejected assignment]", "").trim() || m;
+  if (m.startsWith("[Submitted for review]")) return m.replace("[Submitted for review]", "").trim() || m;
+  if (m.startsWith("[Complaint Manager]")) return m.replace("[Complaint Manager]", "").trim() || m;
+  return m;
+}
+
+function threadAuthorLabel(message: string, senderName?: string | null) {
+  if (message.startsWith("[Rejected assignment]")) return "Assignee (rejected)";
+  if (message.startsWith("[Submitted for review]")) return "Executive (resolved)";
+  if (message.startsWith("[Complaint Manager]")) return "Complaint Manager";
+  return senderName || "Staff";
 }
 
 /** Compact page list — avoids rendering 80+ page buttons on legacy data. */
@@ -220,7 +282,7 @@ function isToday(iso: string) {
 }
 
 const PRIORITY_OPTIONS = ["Low", "Medium", "High"];
-const STATUS_OPTIONS = ["Open", "InProgress", "Resolved", "Failed", "Closed"];
+const STATUS_OPTIONS = ["Open", "InProgress", "Resolved", "Failed"];
 
 function StatCard({ icon: Icon, label, value }: { icon: any; label: string; value: number | string }) {
   return (
@@ -342,7 +404,7 @@ export default function ComplaintManagerDashboard() {
   const { toast } = useToast();
 
   const [period, setPeriod] = useState("LD");
-  const [ticketTab, setTicketTab] = useState<"today" | "pending" | "resolved">("today");
+  const [ticketTab, setTicketTab] = useState<"today" | "pending" | "resolved">("pending");
   const [ticketsSearch, setTicketsSearch] = useState("");
   const [ticketsPageSize, setTicketsPageSize] = useState(10);
   const [ticketsPage, setTicketsPage] = useState(1);
@@ -473,8 +535,18 @@ export default function ComplaintManagerDashboard() {
     const query = ticketsSearch.trim().toLowerCase();
     if (!query) return byTab;
     return byTab.filter((t) =>
-      [ticketNo(t), t.customer?.companyName || "", t.assignedTo?.name || "", t.subject, t.status]
-        .some((field) => field.toLowerCase().includes(query))
+      [
+        ticketNo(t),
+        t.customer?.companyName || "",
+        taskerLabel(t),
+        projectLabel(t),
+        detailLabel(t),
+        displayTicketStatus(t),
+        displayUserStatus(t),
+        t.subject,
+        t.status,
+      ]
+        .some((field) => String(field).toLowerCase().includes(query))
     );
   }, [ticketTab, todayList, pendingList, resolvedList, ticketsSearch]);
 
@@ -572,7 +644,7 @@ export default function ComplaintManagerDashboard() {
       if (statusForm.comment.trim()) {
         await apiRequestJson("POST", "/api/complaint-manager/messages", {
           ticketId: statusDialogTicket.id,
-          message: statusForm.comment.trim(),
+          message: `[Complaint Manager] ${statusForm.comment.trim()}`,
         });
       }
       if (selectedReassignee) {
@@ -583,6 +655,11 @@ export default function ComplaintManagerDashboard() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/complaint-manager/tickets"] });
+      if (statusDialogTicket?.id) {
+        queryClient.invalidateQueries({
+          queryKey: ["/api/complaint-manager/tickets", statusDialogTicket.id, "messages"],
+        });
+      }
       toast({
         title: "Project status updated",
         description: selectedReassignee
@@ -691,19 +768,21 @@ export default function ComplaintManagerDashboard() {
                         <TableHead className="text-[11px] font-bold uppercase">Tasker</TableHead>
                         <TableHead className="text-[11px] font-bold uppercase">Project</TableHead>
                         <TableHead className="text-[11px] font-bold uppercase">Status</TableHead>
-                        <TableHead className="text-[11px] font-bold uppercase pr-6">Action</TableHead>
+                        <TableHead className="text-[11px] font-bold uppercase">User Status</TableHead>
+                        <TableHead className="text-[11px] font-bold uppercase min-w-[140px]">Detail</TableHead>
+                        <TableHead className="text-[11px] font-bold uppercase pr-6 text-center">Action</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
                       {ticketsQuery.isLoading ? (
                         <TableRow>
-                          <TableCell colSpan={8} className="text-center py-16 text-muted-foreground text-[12px]">
+                          <TableCell colSpan={10} className="text-center py-16 text-muted-foreground text-[12px]">
                             <Loader2 className="h-5 w-5 animate-spin mx-auto" />
                           </TableCell>
                         </TableRow>
                       ) : pagedTicketRows.length === 0 ? (
                         <TableRow>
-                          <TableCell colSpan={8} className="text-center py-16 text-muted-foreground font-bold uppercase tracking-widest text-[12px]">
+                          <TableCell colSpan={10} className="text-center py-16 text-muted-foreground font-bold uppercase tracking-widest text-[12px]">
                             No tickets in this queue
                           </TableCell>
                         </TableRow>
@@ -711,18 +790,34 @@ export default function ComplaintManagerDashboard() {
                         pagedTicketRows.map((t, i) => (
                           <TableRow key={t.id}>
                             <TableCell className="pl-6">{(ticketsPage - 1) * ticketsPageSize + i + 1}</TableCell>
-                            <TableCell>{ticketNo(t)}</TableCell>
-                            <TableCell className="whitespace-nowrap text-xs">{formatTicketDate(t.createdAt)}</TableCell>
-                            <TableCell className="font-bold">{t.customer?.companyName || "-"}</TableCell>
-                            <TableCell>{t.assignedTo?.name || "Unassigned"}</TableCell>
-                            <TableCell>{t.subject}</TableCell>
-                            <TableCell><Badge variant="outline">{t.status}</Badge></TableCell>
-                            <TableCell className="pr-6">
+                            <TableCell className="font-mono text-[11px] whitespace-nowrap">{ticketNo(t)}</TableCell>
+                            <TableCell className="whitespace-nowrap text-[11px]">{formatTicketDate(t.createdAt)}</TableCell>
+                            <TableCell className="font-bold text-[12px] max-w-[160px] truncate" title={t.customer?.companyName || ""}>
+                              {t.customer?.companyName || "-"}
+                            </TableCell>
+                            <TableCell className="text-[12px] whitespace-nowrap">{taskerLabel(t)}</TableCell>
+                            <TableCell className="text-[12px] max-w-[140px] truncate" title={projectLabel(t)}>{projectLabel(t)}</TableCell>
+                            <TableCell>
+                              <Badge variant="outline" className={cn("border text-[10px] font-bold", statusBadgeClass(displayTicketStatus(t)))}>
+                                {displayTicketStatus(t)}
+                              </Badge>
+                            </TableCell>
+                            <TableCell>
+                              <Badge variant="outline" className={cn("border text-[10px] font-bold", statusBadgeClass(displayUserStatus(t)))}>
+                                {displayUserStatus(t)}
+                              </Badge>
+                            </TableCell>
+                            <TableCell className="text-[11px] text-muted-foreground max-w-[180px] truncate" title={detailLabel(t)}>
+                              {detailLabel(t)}
+                            </TableCell>
+                            <TableCell className="pr-6 text-center">
                               <button
+                                type="button"
+                                title="Open ticket / Project status"
                                 onClick={() => openProjectStatus(t)}
-                                className="h-8 w-8 rounded-md bg-emerald-500 hover:bg-emerald-600 flex items-center justify-center transition-colors"
+                                className="h-8 w-8 rounded-md bg-emerald-500 hover:bg-emerald-600 flex items-center justify-center transition-colors mx-auto"
                               >
-                                <ChevronRight className="h-4 w-4 text-white" />
+                                <Send className="h-4 w-4 text-white" />
                               </button>
                             </TableCell>
                           </TableRow>
@@ -767,15 +862,16 @@ export default function ComplaintManagerDashboard() {
                         <TableHead className="text-[11px] font-bold uppercase">Company</TableHead>
                         <TableHead className="text-[11px] font-bold uppercase">Tasker</TableHead>
                         <TableHead className="text-[11px] font-bold uppercase">Project</TableHead>
-                        <TableHead className="text-[11px] font-bold uppercase">Priority</TableHead>
                         <TableHead className="text-[11px] font-bold uppercase">Status</TableHead>
+                        <TableHead className="text-[11px] font-bold uppercase">User Status</TableHead>
+                        <TableHead className="text-[11px] font-bold uppercase">Detail</TableHead>
                         <TableHead className="text-[11px] font-bold uppercase pr-6">Action</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
                       {pagedResolved.length === 0 ? (
                         <TableRow>
-                          <TableCell colSpan={9} className="text-center py-16 text-muted-foreground font-bold uppercase tracking-widest text-[12px]">
+                          <TableCell colSpan={10} className="text-center py-16 text-muted-foreground font-bold uppercase tracking-widest text-[12px]">
                             No resolved tickets
                           </TableCell>
                         </TableRow>
@@ -783,20 +879,22 @@ export default function ComplaintManagerDashboard() {
                         pagedResolved.map((r, i) => (
                           <TableRow key={r.id}>
                             <TableCell className="pl-6">{(resolvedPage - 1) * RESOLVED_PAGE_SIZE + i + 1}</TableCell>
-                            <TableCell>{ticketNo(r)}</TableCell>
-                            <TableCell className="whitespace-nowrap text-xs">{formatTicketDate(r.createdAt)}</TableCell>
-                            <TableCell className="font-bold">{r.customer?.companyName || "-"}</TableCell>
-                            <TableCell>{r.assignedTo?.name || "Unassigned"}</TableCell>
-                            <TableCell>{r.subject}</TableCell>
+                            <TableCell className="font-mono text-[11px]">{ticketNo(r)}</TableCell>
+                            <TableCell className="whitespace-nowrap text-[11px]">{formatTicketDate(r.createdAt)}</TableCell>
+                            <TableCell className="font-bold text-[12px]">{r.customer?.companyName || "-"}</TableCell>
+                            <TableCell className="text-[12px]">{taskerLabel(r)}</TableCell>
+                            <TableCell className="text-[12px] max-w-[140px] truncate">{projectLabel(r)}</TableCell>
                             <TableCell>
-                              <Badge className={cn(
-                                "border-none",
-                                r.priority === "High" ? "bg-rose-50 text-rose-600" : "bg-slate-100 text-slate-600"
-                              )}>
-                                {r.priority}
+                              <Badge variant="outline" className={cn("border text-[10px] font-bold", statusBadgeClass(displayTicketStatus(r)))}>
+                                {displayTicketStatus(r)}
                               </Badge>
                             </TableCell>
-                            <TableCell><Badge className="bg-emerald-50 text-emerald-600 border-none">{r.status}</Badge></TableCell>
+                            <TableCell>
+                              <Badge variant="outline" className={cn("border text-[10px] font-bold", statusBadgeClass(displayUserStatus(r)))}>
+                                {displayUserStatus(r)}
+                              </Badge>
+                            </TableCell>
+                            <TableCell className="text-[11px] max-w-[160px] truncate">{detailLabel(r)}</TableCell>
                             <TableCell className="pr-6">
                               <Button size="sm" variant="ghost" onClick={() => openProjectStatus(r)}>View</Button>
                             </TableCell>
@@ -992,8 +1090,6 @@ export default function ComplaintManagerDashboard() {
                 </div>
               </CardContent>
             </Card>
-
-            <ComplaintBoxWidget />
           </div>
         </div>
 
@@ -1032,10 +1128,10 @@ export default function ComplaintManagerDashboard() {
                         <TableCell className="font-bold whitespace-nowrap">{ticketNo(h)}</TableCell>
                         <TableCell className="font-bold">{h.customer?.companyName || "-"}</TableCell>
                         <TableCell className="whitespace-nowrap">{h.customer?.phone || "-"}</TableCell>
-                        <TableCell>{h.assignedTo?.name || "Unassigned"}</TableCell>
-                        <TableCell>{h.subject}</TableCell>
+                        <TableCell>{taskerLabel(h)}</TableCell>
+                        <TableCell className="max-w-[140px] truncate">{projectLabel(h)}</TableCell>
                         <TableCell><Badge className="bg-rose-50 text-rose-600 border-none">{h.priority}</Badge></TableCell>
-                        <TableCell><Badge className="bg-rose-50 text-rose-600 border-none">{h.status}</Badge></TableCell>
+                        <TableCell><Badge variant="outline" className={cn("border text-[10px] font-bold", statusBadgeClass(displayTicketStatus(h)))}>{displayTicketStatus(h)}</Badge></TableCell>
                         <TableCell className="pr-6">
                           <Button size="sm" variant="ghost" onClick={() => openProjectStatus(h)}>View</Button>
                         </TableCell>
@@ -1056,48 +1152,74 @@ export default function ComplaintManagerDashboard() {
         </Card>
 
         <Dialog open={!!statusDialogTicket} onOpenChange={(open) => !open && setStatusDialogTicket(null)}>
-          <DialogContent className="sm:max-w-md">
+          <DialogContent className="sm:max-w-xl max-h-[90vh] overflow-y-auto">
             <DialogHeader>
               <DialogTitle>Project Status</DialogTitle>
             </DialogHeader>
-            <div className="grid grid-cols-2 gap-4">
-              <div className="space-y-1.5">
-                <label className="text-[12px] font-bold text-muted-foreground">Company</label>
-                <div className="h-10 flex items-center rounded-md border border-border bg-muted/40 px-3 text-[13px]">
-                  {statusDialogTicket?.customer?.companyName || "-"}
-                </div>
-              </div>
-              <div className="space-y-1.5">
-                <label className="text-[12px] font-bold text-muted-foreground">Project</label>
-                <div className="h-10 flex items-center rounded-md border border-border bg-muted/40 px-3 text-[13px]">
-                  {statusDialogTicket?.subject}
-                </div>
-              </div>
-            </div>
-            {(ticketMessagesQuery.data?.length ?? 0) > 0 && (
-              <div className="space-y-1.5">
-                <label className="text-[12px] font-bold text-muted-foreground">Comments</label>
-                <div className="max-h-32 overflow-y-auto space-y-2 rounded-md border border-border bg-muted/20 p-2">
-                  {[...ticketMessagesQuery.data!].reverse().map((m) => (
-                    <div key={m.id} className="text-[12px]">
-                      <span className={cn(
-                        "font-bold text-[10px] mr-1.5",
-                        m.message.startsWith("[Rejected assignment]") ? "text-rose-600" : "text-muted-foreground"
-                      )}>
-                        {m.senderName || "Staff"}:
-                      </span>
-                      <span>{m.message}</span>
-                    </div>
-                  ))}
+            {statusDialogTicket && (
+              <div className="rounded-lg border bg-muted/20 p-3 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <p className="text-[10px] font-bold uppercase text-muted-foreground">Ticket No</p>
+                    <p className="text-[13px] font-mono font-bold">{ticketNo(statusDialogTicket)}</p>
+                  </div>
+                  <div className="space-y-1">
+                    <p className="text-[10px] font-bold uppercase text-muted-foreground">Priority</p>
+                    <p className="text-[13px] font-bold">{statusDialogTicket.priority}</p>
+                  </div>
+                  <div className="space-y-1 sm:col-span-2">
+                    <p className="text-[10px] font-bold uppercase text-muted-foreground">Company</p>
+                    <p className="text-[13px] font-bold break-words">{statusDialogTicket.customer?.companyName || "—"}</p>
+                  </div>
+                  <div className="space-y-1 sm:col-span-2">
+                    <p className="text-[10px] font-bold uppercase text-muted-foreground">Project / Service</p>
+                    <p className="text-[13px] break-words">{projectLabel(statusDialogTicket)}</p>
+                  </div>
+                  <div className="space-y-1 sm:col-span-2">
+                    <p className="text-[10px] font-bold uppercase text-muted-foreground">Detail</p>
+                    <p className="text-[13px] text-muted-foreground break-words whitespace-pre-wrap">{detailLabel(statusDialogTicket)}</p>
+                  </div>
+                  <div className="space-y-1">
+                    <p className="text-[10px] font-bold uppercase text-muted-foreground">Tasker</p>
+                    <p className="text-[13px]">{taskerLabel(statusDialogTicket)}</p>
+                  </div>
+                  <div className="space-y-1 flex flex-wrap items-end gap-2">
+                    <Badge variant="outline" className={cn("text-[10px] font-bold border", statusBadgeClass(displayTicketStatus(statusDialogTicket)))}>
+                      Status: {displayTicketStatus(statusDialogTicket)}
+                    </Badge>
+                    <Badge variant="outline" className={cn("text-[10px] font-bold border", statusBadgeClass(displayUserStatus(statusDialogTicket)))}>
+                      User: {displayUserStatus(statusDialogTicket)}
+                    </Badge>
+                  </div>
                 </div>
               </div>
             )}
             <div className="space-y-1.5">
-              <label className="text-[12px] font-bold text-muted-foreground">
-                Assign To {!selectedReassignee && statusDialogTicket?.assignedTo?.name && `(currently ${statusDialogTicket.assignedTo.name})`}
+              <label className="text-[12px] font-bold text-muted-foreground">Comments (history)</label>
+              <div className="min-h-[72px] max-h-40 overflow-y-auto space-y-2 rounded-md border border-border bg-muted/10 p-2">
+                {(ticketMessagesQuery.data?.length ?? 0) === 0 ? (
+                  <p className="text-[12px] text-muted-foreground italic px-1">No comments yet.</p>
+                ) : (
+                  ticketMessagesQuery.data!.map((m) => (
+                    <div key={m.id} className="rounded-md bg-background border border-border/60 px-2.5 py-2 text-[12px]">
+                      <p className={cn(
+                        "font-bold text-[10px] uppercase mb-0.5",
+                        m.message.startsWith("[Rejected assignment]") ? "text-rose-600" : m.message.startsWith("[Submitted for review]") ? "text-emerald-700" : "text-muted-foreground",
+                      )}>
+                        {threadAuthorLabel(m.message, m.senderName)}
+                      </p>
+                      <p className="text-foreground leading-snug break-words">{formatThreadMessage(m.message)}</p>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+            <div className="space-y-1.5 mt-2">
+              <label className="text-[12px] font-bold text-muted-foreground block leading-snug break-words">
+                Assign To {!selectedReassignee && statusDialogTicket && `(currently ${taskerLabel(statusDialogTicket)})`}
               </label>
               <SearchCombobox
-                placeholder={statusDialogTicket?.assignedTo?.name ? `Reassign from ${statusDialogTicket.assignedTo.name}...` : "Unassigned — search to assign..."}
+                placeholder={statusDialogTicket ? `Reassign from ${taskerLabel(statusDialogTicket)}...` : "Search staff to assign..."}
                 selectedLabel={selectedReassignee ? `${selectedReassignee.fullName} — ${formatRoleLabel(selectedReassignee.role)}` : null}
                 searchValue={reassignSearch}
                 onSearchChange={(v) => { setReassignSearch(v); setSelectedReassignee(null); }}
@@ -1124,11 +1246,11 @@ export default function ComplaintManagerDashboard() {
               </Select>
             </div>
             <div className="space-y-1.5">
-              <label className="text-[12px] font-bold text-muted-foreground">Comment</label>
+              <label className="text-[12px] font-bold text-muted-foreground">Your comment</label>
               <textarea
                 value={statusForm.comment}
                 onChange={(e) => setStatusForm((f) => ({ ...f, comment: e.target.value }))}
-                placeholder="Add your comment here..."
+                placeholder="Add an update for the tasker or internal note..."
                 rows={4}
                 className="w-full rounded-md border border-border bg-transparent p-2 text-[13px] resize-none focus:outline-none focus:ring-2 focus:ring-primary/20"
               />

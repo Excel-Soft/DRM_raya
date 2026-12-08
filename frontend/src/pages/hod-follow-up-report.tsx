@@ -43,10 +43,12 @@ function todayMinus(days: number): string {
   d.setDate(d.getDate() - days);
   return d.toISOString().slice(0, 10);
 }
+// Server sends Pakistan wall-clock text "YYYY-MM-DD HH:MM" — format without timezone shifting.
 function fmtDate(v: string | null): string {
   if (!v) return "-";
-  const d = new Date(v);
-  return Number.isNaN(d.getTime()) ? "-" : d.toLocaleDateString();
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?/.exec(v);
+  if (!m) return "-";
+  return m[4] ? `${m[3]}-${m[2]}-${m[1]} ${m[4]}:${m[5]}` : `${m[3]}-${m[2]}-${m[1]}`;
 }
 
 function HodCommentCell({ value, onAdd }: { value: string | null | undefined; onAdd: () => void }) {

@@ -22,7 +22,7 @@ import { customers, targetSystemDailyTargets, targetSystemUserTargets, users, se
 import crypto from "crypto";
 import { ensureBvReportsSchema } from "../repositories/bv-reports.repository";
 import { generateDrmId, resolveOrCreateCanonicalDrmId } from "../utils/drm-id-utils";
-import { isLeadPoolOrgWideViewer, isManagerialRole, normalizeRole, ROLES, shouldSkipLeadAutoOwnership } from "../utils/role-utils";
+import { isLeadPoolOrgWideViewer, isManagerialRole, normalizeRole, resolveActingRole, ROLES, shouldSkipLeadAutoOwnership } from "../utils/role-utils";
 import { assertCanEditCustomer } from "../utils/ownership";
 import { closedServicesForCustomer } from "../services/public-pool-followup.service";
 import { sendError, ApiError } from "../utils/api-error";
@@ -56,6 +56,7 @@ async function ensureCustomersSchema() {
       add column if not exists source text,
       add column if not exists owner_user_id uuid,
       add column if not exists created_by uuid,
+      add column if not exists created_by_role text,
       add column if not exists company_type text,
       add column if not exists person_name text,
       add column if not exists designation text,
@@ -2950,6 +2951,7 @@ export function registerSalesRoutes(app: Express) {
             drmId,
             ownerUserId: shouldSkipLeadAutoOwnership((req.user as any).activeRoleId || req.user.roleId) ? null : req.user.userId,
             createdBy: req.user.userId,
+            createdByRole: resolveActingRole(req.user as any),
             designation: req.body.designation || null,
             personName: req.body.personName || null,
             title: req.body.title || null,
@@ -4781,12 +4783,16 @@ export function registerSalesRoutes(app: Express) {
 
       const result = await pool.query(
         `
-        with last_follow as (
-          select
-            customer_id,
-            max(date_time) as last_follow_date
-          from followups
-          group by customer_id
+        with latest_follow as (
+          select distinct on (f.customer_id)
+            f.customer_id,
+            f.date_time,
+            f.notes,
+            f.status,
+            coalesce(f.assigned_to, f.created_by) as actor_user_id
+          from drm.follow_ups f
+          where coalesce(f.is_deleted, false) = false
+          order by f.customer_id, f.date_time desc nulls last, f.created_at desc
         )
         select
           c.id,
@@ -4796,9 +4802,13 @@ export function registerSalesRoutes(app: Express) {
           c.account_name as "accountName",
           c.email as email,
           c.phone as phone,
+          c.created_at as "createdAt",
           coalesce(c.owner_user_id, c.created_by) as "salesPersonId",
           u.name as "salesPersonName",
-          lf.last_follow_date as "lastFollowDate",
+          coalesce(lf.date_time, c.last_followup_date) as "lastFollowDate",
+          nullif(btrim(coalesce(lf.notes, c.last_note, c.comment, '')), '') as "lastFollowDetail",
+          fu.name as "lastFollowUserName",
+          lf.status as "lastFollowStatus",
           case
             when $2 <> '' and c.email ilike ('%' || $2 || '%') then 'email'
             when $3 <> '' and c.phone ilike ('%' || $3 || '%') then 'phone'
@@ -4807,8 +4817,11 @@ export function registerSalesRoutes(app: Express) {
           end as "matchType"
         from drm.customers c
         left join users u on u.id = coalesce(c.owner_user_id, c.created_by)
-        left join last_follow lf on lf.customer_id = c.id
+        left join latest_follow lf on lf.customer_id = c.id
+        left join users fu on fu.id = lf.actor_user_id
         where
+          coalesce(c.is_deleted, false) = false
+          and
           (
             ($1 <> '' and (c.company_name ilike ('%' || $1 || '%') or c.drm_id ilike ('%' || $1 || '%')))
             or ($2 <> '' and c.email ilike ('%' || $2 || '%'))
@@ -4942,6 +4955,7 @@ export function registerSalesRoutes(app: Express) {
         // `ownerUserId !== undefined ? ... : userId` fallback), so this must
         // pass `null`, not `undefined`, to actually land in the unowned pool.
         ownerUserId: shouldSkipLeadAutoOwnership((req.user as any).activeRoleId || req.user.roleId) ? null : req.user.userId,
+        createdByRole: resolveActingRole(req.user as any),
       }, req.user.userId);
 
       res.status(201).json(customer);
@@ -5454,5 +5468,111 @@ export function registerSalesRoutes(app: Express) {
       "select table_name, array_agg(column_name order by ordinal_position) as cols from information_schema.columns where table_schema='public' and table_name in ('opportunities','targets') group by table_name",
     );
     return res.json(cols.rows);
+  });
+
+  app.get("/api/lead-manager/followup-report/filters", async (req, res) => {
+    try {
+      if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+      const { rows } = await pool.query<{ city: string }>(
+        `
+        select distinct trim(val) as city
+        from (
+          select city as val from drm.customers
+          where coalesce(is_deleted, false) = false and nullif(trim(city), '') is not null
+          union
+          select branch as val from drm.users where nullif(trim(branch), '') is not null
+        ) t
+        where trim(val) <> ''
+        order by city asc
+        `,
+      );
+      return res.json({ cities: rows.map((r) => r.city) });
+    } catch (error) {
+      console.error("Error loading followup report filters:", error);
+      return res.status(500).json({ error: "Failed to load filters" });
+    }
+  });
+
+  app.get("/api/lead-manager/followup-report", async (req, res) => {
+    try {
+      if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+      await ensureCustomersSchema();
+
+      const startRaw = String(req.query.startDate || "").trim();
+      const endRaw = String(req.query.endDate || "").trim();
+      if (!startRaw || !endRaw) {
+        return res.status(400).json({ error: "startDate and endDate are required" });
+      }
+      const start = new Date(startRaw);
+      const end = new Date(endRaw);
+      if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+        return res.status(400).json({ error: "Invalid date range" });
+      }
+      end.setHours(23, 59, 59, 999);
+
+      const userId = String(req.query.userId || "").trim();
+      const city = String(req.query.city || "").trim();
+      const source = String(req.query.source || "").trim();
+
+      const params: unknown[] = [start, end];
+      let extra = "";
+      if (userId && userId !== "all") {
+        params.push(userId);
+        extra += ` and coalesce(c.owner_user_id, c.created_by) = $${params.length}::uuid`;
+      }
+      if (city && city.toLowerCase() !== "all") {
+        params.push(`%${city}%`);
+        extra += ` and (
+          coalesce(nullif(trim(c.city), ''), '') ilike $${params.length}
+          or coalesce(nullif(trim(u.branch), ''), '') ilike $${params.length}
+        )`;
+      }
+      if (source && source.toLowerCase() !== "all") {
+        params.push(source);
+        extra += ` and c.source = $${params.length}`;
+      }
+
+      const { rows } = await pool.query<{
+        person: string;
+        city: string;
+        leads: number;
+        follow: number;
+        not_follow: number;
+      }>(
+        `
+        select
+          coalesce(nullif(trim(u.full_name), ''), nullif(trim(u.name), ''), 'Unknown') as person,
+          coalesce(nullif(trim(u.branch), ''), nullif(trim(max(c.city)), ''), '—') as city,
+          count(c.id)::int as leads,
+          count(*) filter (where c.status::text <> 'New')::int as follow,
+          count(*) filter (where c.status::text = 'New')::int as not_follow
+        from drm.customers c
+        left join drm.users u on u.id = coalesce(c.owner_user_id, c.created_by)
+        where coalesce(c.is_deleted, false) = false
+          and c.created_at between $1 and $2
+          ${extra}
+        group by u.id, u.full_name, u.name, u.branch
+        having count(c.id) > 0
+        order by person
+        `,
+        params,
+      );
+
+      return res.json({
+        rows: rows.map((r) => ({
+          person: r.person,
+          city: r.city,
+          leads: Number(r.leads ?? 0),
+          follow: Number(r.follow ?? 0),
+          notFollow: Number(r.not_follow ?? 0),
+          startDate: startRaw,
+          endDate: endRaw,
+        })),
+        total: rows.length,
+      });
+    } catch (error) {
+      console.error("Error loading lead followup report:", error);
+      return res.status(500).json({ error: "Failed to load followup report" });
+    }
   });
 }

@@ -1,4 +1,5 @@
 import { Switch, Route, Redirect, useLocation } from "wouter";
+import { reportPageView } from "@/lib/page-view-audit";
 import { queryClient } from "./lib/queryClient";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { Toaster } from "@/components/ui/toaster";
@@ -14,6 +15,8 @@ import { AIAssistantButton } from "@/components/ai-assistant-button";
 import { UnpaidInvoiceReminder } from "@/components/unpaid-invoice-reminder";
 import { TicketAssignmentPopup } from "@/components/ticket-assignment-popup";
 import { TicketReviewPopup } from "@/components/ticket-review-popup";
+import { ComplaintBoxWidget } from "@/components/complaint-box-widget";
+import { isRoleDashboardPath } from "@/lib/my-complaints-api";
 import { PenaltyAcknowledgementPopup } from "@/components/penalty-acknowledgement-popup";
 import { BvCommissionAckPopup } from "@/components/bv-commission-ack-popup";
 import { lazy, Suspense, useEffect, useState } from "react";
@@ -95,6 +98,9 @@ const CustomerAttributePage = lazy(() => import("@/pages/customer-attribute-page
 const AddUser = lazy(() => import("@/pages/add-user"));
 const CreateInvoice = lazy(() => import("@/pages/sales/create-invoice"));
 const ActiveClientsPage = lazy(() => import("@/pages/active-clients"));
+const AnnualLeaveReportPage = lazy(() => import("@/pages/annual-leave-report"));
+const AdminSaleReportPage = lazy(() => import("@/pages/admin-sale-report"));
+const AllGraphPage = lazy(() => import("@/pages/all-graph"));
 const CreateTarget = lazy(() => import("./pages/create-target"));
 const SetTarget = lazy(() => import("./pages/set-target"));
 const ViewTarget = lazy(() => import("./pages/view-target"));
@@ -131,6 +137,8 @@ const SocialMedia = lazy(() => import("@/pages/social-media"));
 const VasSystem = lazy(() => import("@/pages/vas-system"));
 const OfficeTrialBalance = lazy(() => import("@/pages/office-trial-balance"));
 const AllowedIpList = lazy(() => import("@/pages/allowed-ip-list"));
+const SecurityPage = lazy(() => import("@/pages/drm/security"));
+const ScheduledJobsPage = lazy(() => import("@/pages/drm/scheduled-jobs"));
 
 // ---------------------------------------------------------------------------
 // Lazily loaded (code-split) heavy pages: dashboards, reports, service, PMS,
@@ -367,6 +375,7 @@ function Router() {
       <Route path="/customers/public-pool-followup" component={PublicPoolFollowup} />
       <Route path="/sales/lead-pools" component={LeadPools} />
       <Route path="/sales/active-clients" component={ActiveClientsPage} />
+      <Route path="/hr/annual-leaves" component={AnnualLeaveReportPage} />
       <Route path="/sales/invoice-pool" component={InvoicePool} />
       <Route path="/drm/attributes" component={AttributesPage} />
       {/* Branches are managed in DRM Setting -> Attributes -> Company Branch; old links land there. */}
@@ -472,6 +481,8 @@ function Router() {
       <Route path="/reports/event" component={EventReport} />
       <Route path="/reports/department" component={DepartmentReport} />
       <Route path="/reports/edit-att" component={EditAtt} />
+      <Route path="/reports/admin-sale-report" component={AdminSaleReportPage} />
+      <Route path="/reports/all-graph" component={AllGraphPage} />
       <Route path="/reports/due-payment" component={DuePaymentReport} />
       <Route path="/reports" component={UserReports} />
       <Route path="/reports/:type" component={UserReports} />
@@ -550,6 +561,8 @@ function Router() {
       <Route path="/target-system/add-kwa" component={AddKwa} />
       <Route path="/target-system/kwa-history" component={KwaHistory} />
       <Route path="/allowed-ip/drm-ip-list" component={AllowedIpList} />
+      <Route path="/drm/security" component={SecurityPage} />
+      <Route path="/drm/scheduled-jobs" component={ScheduledJobsPage} />
       <Route path="/daily-reports/added-gm" component={DailyAddedGmReport} />
 
       <Route component={NotFound} />
@@ -573,6 +586,13 @@ function AppContent() {
   const [authStatus, setAuthStatus] = useState<AuthStatus>("loading");
 
   const isAuthRoute = location === "/auth";
+
+  // Audit: every page a logged-in user opens (Admin → Audit Logs, "Viewed").
+  useEffect(() => {
+    if (authStatus !== "authed" || isAuthRoute) return;
+    const t = setTimeout(() => reportPageView(location), 600);
+    return () => clearTimeout(t);
+  }, [location, authStatus, isAuthRoute]);
 
   // Add route protection driven by the authoritative server auth state.
   useRouteProtection({
@@ -715,8 +735,15 @@ function AppContent() {
             onNavigate={(path) => setLocation(path)}
             showPeriodFilter={location.startsWith("/product-posting")}
           />
-          <main className="page-frame">
-            <Router />
+          <main className="page-frame flex flex-col min-h-0">
+            <div className="flex-1 min-w-0">
+              <Router />
+            </div>
+            {isRoleDashboardPath(location) && (
+              <div className="px-3 md:px-6 pb-4 pt-2 w-full max-w-[1800px]">
+                <ComplaintBoxWidget />
+              </div>
+            )}
           </main>
         </div>
       </div>
@@ -732,8 +759,8 @@ function AppContent() {
               {renderBody()}
             </SidebarProvider>
             <AIAssistantButton />
-            {authStatus === "authed" && isSupportModuleEnabled() && <TicketAssignmentPopup />}
-            {authStatus === "authed" && isSupportModuleEnabled() && <TicketReviewPopup />}
+            {authStatus === "authed" && <TicketAssignmentPopup />}
+            {authStatus === "authed" && <TicketReviewPopup />}
             {authStatus === "authed" && <PenaltyAcknowledgementPopup />}
             {authStatus === "authed" && <BvCommissionAckPopup />}
             {authStatus === "authed" && <UnpaidInvoiceReminder />}

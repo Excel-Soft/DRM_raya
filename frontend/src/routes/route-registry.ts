@@ -317,6 +317,8 @@ export const routeRegistry: RouteEntry[] = [
   { path: "/drm/users/add", component: "AddUser", title: "Add User", module: "Users", sidebarVisible: true, sidebarGroup: "Users", permissionKey: "Users", allowedRoles: ADMIN_ONLY },
   { path: "/drm/users/list", component: "UserList", title: "User List", module: "Users", sidebarVisible: true, sidebarGroup: "Users", permissionKey: "Users", allowedRoles: ADMIN_ONLY },
   { path: "/drm/users/groups", component: "UserGroups", title: "User Groups", module: "Users", sidebarVisible: true, sidebarGroup: "Users", permissionKey: "Users", allowedRoles: ADMIN_ONLY },
+  { path: "/drm/scheduled-jobs", component: "ScheduledJobsPage", title: "Scheduled Jobs", module: "Settings", sidebarVisible: true, sidebarGroup: "DRM Setting", permissionKey: "Admin", allowedRoles: ADMIN_ONLY },
+  { path: "/drm/security", component: "SecurityPage", title: "Security", module: "Settings", sidebarVisible: true, sidebarGroup: "DRM Setting", permissionKey: "Admin", allowedRoles: ADMIN_ONLY },
   { path: "/allowed-ip/drm-ip-list", component: "AllowedIpList", title: "DRM IP List", module: "Settings", sidebarVisible: true, sidebarGroup: "Allowed IP", permissionKey: "Allowed IP", allowedRoles: ADMIN_ONLY },
 
   // ── IT / Domain Hosting ───────────────────────────────────────────────

@@ -68,6 +68,9 @@ const MODULE_LABELS: Record<string, string> = {
   drm_promotion: "Promotions",
   user: "Users",
   allowed_ip: "Security",
+  allowed_mac: "Security",
+  scheduled_job: "Scheduled Jobs",
+  email_template: "Scheduled Jobs",
   workflow: "Product Posting",
   productpostingworkflow: "Product Posting",
   penalty: "Penalties",
@@ -269,6 +272,7 @@ router.get("/", requireRole(...ROLES), async (req, res) => {
     const action = (req.query.action as string)?.trim();
     const dateFrom = (req.query.dateFrom as string)?.trim();
     const dateTo = (req.query.dateTo as string)?.trim();
+    const kind = (req.query.kind as string)?.trim(); // "changes" | "views" | all
 
     const parseDate = (v?: string): Date | null | undefined => {
       if (!v) return undefined;
@@ -286,6 +290,8 @@ router.get("/", requireRole(...ROLES), async (req, res) => {
     if (entityType) add("a.resource_type = $?", entityType);
     if (entityId) add("a.resource_id = $?", entityId);
     if (action) add("a.action ILIKE $?", `%${action}%`);
+    if (kind === "views") where.push("a.action = 'page.view'");
+    else if (kind === "changes") where.push("a.action <> 'page.view'");
     if (from) add("a.created_at >= $?", from.toISOString());
     if (to) add("a.created_at <= $?", to.toISOString());
 
@@ -339,6 +345,7 @@ router.get("/", requireRole(...ROLES), async (req, res) => {
         }
       }
       const typeKey = (r.resource_type || "").toLowerCase();
+      const isView = r.action === "page.view";
       const roles = describeRoles(r.actor_role, names);
       return {
         id: r.id,
@@ -350,7 +357,9 @@ router.get("/", requireRole(...ROLES), async (req, res) => {
         action: r.action,
         entityType: r.resource_type,
         entityId: r.resource_id,
-        entityLabel: entityLabels.get(`${typeKey}:${r.resource_id}`) ?? null,
+        entityLabel: isView
+          ? (parsedDetails?.title || r.resource_id)
+          : (entityLabels.get(`${typeKey}:${r.resource_id}`) ?? null),
         module: module ?? MODULE_LABELS[typeKey] ?? null,
         reason: reason ?? null,
         details: parsedDetails ?? null,

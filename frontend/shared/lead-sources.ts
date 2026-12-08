@@ -1,0 +1,31 @@
+// Legacy DRM lead / excel-upload sources (attribute id 5). Keep in sync with temp contact pickers.
+export const LEGACY_LEAD_SOURCES = [
+  "Facebook",
+  "Instagram",
+  "Twitter",
+  "LinkedIn",
+  "YouTube",
+  "Walk-in",
+  "Cold Call",
+  "Referral",
+  "SCCI",
+  "GCCI",
+  "LCCI",
+  "FCCI",
+  "KCCI",
+  "PCCI",
+  "ICCI",
+  "Office Visit",
+  "Google",
+  "others",
+  "Alibaba",
+  "Zain Reference",
+  "Arooj Reference",
+  "Webxl",
+  "Random Visit",
+  "Random Call",
+  "Seminar",
+  "Refer Partner",
+] as const;
+
+export type LegacyLeadSource = (typeof LEGACY_LEAD_SOURCES)[number];

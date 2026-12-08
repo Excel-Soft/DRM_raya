@@ -45,6 +45,7 @@ import {
 } from "lucide-react";
 import { format } from "date-fns";
 import { InvoiceReceipt } from "@/components/invoice/InvoiceReceipt";
+import { quotationToDocumentData } from "@/components/invoice/quotation-document";
 import {
   Dialog,
   DialogContent,
@@ -191,6 +192,23 @@ export default function HodDashboard() {
   // Invoice preview state
   const [selectedInvoiceView, setSelectedInvoiceView] = useState<any>(null);
   const [showInvoicePreview, setShowInvoicePreview] = useState(false);
+  // The preview modal shows invoices and quotations with the same document template.
+  const [previewDocType, setPreviewDocType] = useState<"invoice" | "quotation">("invoice");
+  const [loadingQuotationId, setLoadingQuotationId] = useState<string | null>(null);
+  const openQuotationDocument = async (id: string) => {
+    setLoadingQuotationId(id);
+    try {
+      const res = await apiRequest("GET", `/api/quotations/${id}`);
+      const json = await res.json();
+      setSelectedInvoiceView(quotationToDocumentData(json.data));
+      setPreviewDocType("quotation");
+      setShowInvoicePreview(true);
+    } catch (err: any) {
+      toast({ title: "Could not open quotation", description: err?.message, variant: "destructive" });
+    } finally {
+      setLoadingQuotationId(null);
+    }
+  };
 
   const openInvoicePreview = (item: any) => {
     let rawCompany = item.companyName || item.company_name || "Client";
@@ -349,6 +367,7 @@ export default function HodDashboard() {
       totalPkr,
     };
     setSelectedInvoiceView(invoiceData);
+    setPreviewDocType("invoice");
     setShowInvoicePreview(true);
   };
 
@@ -1335,7 +1354,7 @@ export default function HodDashboard() {
                         : "bg-gray-200 hover:bg-gray-300 text-gray-700"
                         }`}
                     >
-                      Update Request
+                      Refund GM
                       <span className="ml-2 inline-flex items-center justify-center w-5 h-5 text-[10px] font-bold text-white bg-red-600 rounded-full border border-white">
                         {updateRequestsQuery.data?.data?.length || 0}
                       </span>
@@ -1644,10 +1663,11 @@ export default function HodDashboard() {
                                       size="sm"
                                       variant="outline"
                                       className="h-7 text-xs px-3"
-                                      onClick={() => setLocation(`/sales/quotation?id=${item.id}&view=1`)}
+                                      onClick={() => openQuotationDocument(item.id)}
+                                      disabled={loadingQuotationId === item.id}
                                       data-testid={`button-view-quotation-${item.id}`}
                                     >
-                                      View
+                                      {loadingQuotationId === item.id ? <Loader2 className="h-3 w-3 animate-spin" /> : "View"}
                                     </Button>
                                     <Button
                                       size="sm"
@@ -1976,7 +1996,7 @@ export default function HodDashboard() {
                             ) : (
                               <TableRow>
                                 <TableCell colSpan={7} className="text-center text-muted-foreground py-4">
-                                  No update requests
+                                  No refund GM requests
                                 </TableCell>
                               </TableRow>
                             )}
@@ -2457,7 +2477,7 @@ export default function HodDashboard() {
                       { label: "Increment", value: ">", nav: "/drm/increment" },
                       { label: "Update Sale And Service Report", value: ">", nav: "/reports/sale-service/update" },
                       { label: "Roles Details", value: ">", nav: "/drm/users/list" },
-                      { label: "Annual Leaves Reports", value: ">", nav: "/hr/leave-request" },
+                      { label: "Annual Leaves Reports", value: ">", nav: "/hr/annual-leaves" },
                       { label: "Daily Added GM Report", value: ">", nav: "/daily-reports/added-gm" },
                       { label: "Follow Up Report", value: ">", nav: "/reports/hod-follow-up" },
                       { label: "Follow-Up Meeting Report", value: ">", nav: "/reports/hod-meeting" },
@@ -3346,6 +3366,7 @@ export default function HodDashboard() {
           {selectedInvoiceView && (
             <InvoiceReceipt 
               invoiceData={selectedInvoiceView} 
+              documentType={previewDocType}
               onClose={() => setShowInvoicePreview(false)} 
             />
           )}

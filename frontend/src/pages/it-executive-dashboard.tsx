@@ -9,7 +9,6 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from "@/components/ui/table";
 import { ItAssetManagementSection } from "@/components/it-asset-management-section";
-import { ComplaintBoxWidget } from "@/components/complaint-box-widget";
 import { Server, CheckCircle, Archive, AlertTriangle, ChevronRight, Play, CheckSquare } from "lucide-react";
 
 interface AssetStats {
@@ -317,8 +316,6 @@ export default function ItExecutiveDashboard() {
                             ))}
                         </div>
                     </Card>
-
-                    <ComplaintBoxWidget />
                 </div>
 
                 {/* Right column (4 cols): Promotion Banners, Projects Overview, Important, Asset Distribution */}

@@ -42,6 +42,8 @@ interface Props {
   /** false = one plain A-Z list (no role sections); disabled users still hidden. */
   grouped?: boolean;
   disabled?: boolean;
+  /** Raise above dialogs (e.g. z-[200] inside custom modals). */
+  popoverContentClassName?: string;
 }
 
 const defaultLabel = (u: any) => String(u?.fullName || u?.full_name || u?.name || u?.username || "");
@@ -58,6 +60,7 @@ export function RoleGroupedUserSelect({
   searchPlaceholder = "Search user...",
   grouped = true,
   disabled = false,
+  popoverContentClassName,
 }: Props) {
   const [open, setOpen] = useState(false);
   // Which role section the current value was picked from (for the tick + label).
@@ -117,7 +120,15 @@ export function RoleGroupedUserSelect({
           <ChevronDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
         </Button>
       </PopoverTrigger>
-      <PopoverContent className="w-[--radix-popover-trigger-width] min-w-[16rem] p-0" align="start">
+      <PopoverContent
+        className={cn(
+          "w-[--radix-popover-trigger-width] min-w-[16rem] p-0 z-[200]",
+          popoverContentClassName,
+        )}
+        align="start"
+        side="bottom"
+        collisionPadding={12}
+      >
         <Command>
           <CommandInput placeholder={searchPlaceholder} />
           <CommandList className="max-h-80">

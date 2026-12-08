@@ -470,6 +470,11 @@ export default function AddPenaltyPage() {
     return u && u.isDeactive ? [{ value: u.id, label: `${userLabel(u)} (disabled)` }] : [];
   };
   const canReviewRejection = !!perms?.canReviewEmployeeRejection;
+  // Old DRM: penalized employees never see who added the penalty (managers/HR still do).
+  const showPenaltyIssuer = !!(
+    perms?.canCreate || perms?.canDecide || perms?.canReviewEmployeeRejection || perms?.canVoid
+    || perms?.canEdit || perms?.canDelete || perms?.isFullAccess || perms?.canViewReports
+  );
   const editApproved = editOpen && editForm.approvalStatus === "APPROVED" && !perms?.isFullAccess;
 
   return (
@@ -600,20 +605,20 @@ export default function AddPenaltyPage() {
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="bg-[#f4f6f9] border-y border-gray-200 dark:border-zinc-800 dark:bg-zinc-900">
-                  {["No", "Name", "Penalty Head", "Amount", "Date", "Add By", "Approval Status", "Action"].map((h) => (
+                  {["No", "Name", "Penalty Head", "Amount", "Date", ...(showPenaltyIssuer ? ["Add By"] : []), "Approval Status", "Action"].map((h) => (
                     <th key={h} className="px-4 py-3 text-[12px] font-bold text-[#495057] dark:text-zinc-400 whitespace-nowrap">{h}</th>
                   ))}
                 </tr>
               </thead>
               <tbody>
                 {listQuery.isLoading && (
-                  <tr><td colSpan={8} className="px-4 py-10 text-center text-[13px] text-[#6c757d]">Loading…</td></tr>
+                  <tr><td colSpan={showPenaltyIssuer ? 8 : 7} className="px-4 py-10 text-center text-[13px] text-[#6c757d]">Loading…</td></tr>
                 )}
                 {listQuery.isError && (
-                  <tr><td colSpan={8} className="px-4 py-10 text-center text-[13px] text-red-600">Failed to load penalties.</td></tr>
+                  <tr><td colSpan={showPenaltyIssuer ? 8 : 7} className="px-4 py-10 text-center text-[13px] text-red-600">Failed to load penalties.</td></tr>
                 )}
                 {!listQuery.isLoading && !listQuery.isError && rows.length === 0 && (
-                  <tr><td colSpan={8} className="px-4 py-10 text-center text-[13px] text-[#6c757d]">No penalty records found.</td></tr>
+                  <tr><td colSpan={showPenaltyIssuer ? 8 : 7} className="px-4 py-10 text-center text-[13px] text-[#6c757d]">No penalty records found.</td></tr>
                 )}
                 {rows.map((row, idx) => {
                   const no = pagination ? (pagination.page - 1) * pagination.limit + idx + 1 : idx + 1;
@@ -631,7 +636,9 @@ export default function AddPenaltyPage() {
                       <td className="px-4 py-3 text-[13px] text-[#495057] dark:text-zinc-400">{row.penaltyHead}</td>
                       <td className="px-4 py-3 text-[13px] text-[#495057] dark:text-zinc-400">{fmtMoney(row.amount)}</td>
                       <td className="px-4 py-3 text-[13px] text-[#495057] dark:text-zinc-400">{fmtDate(row.penaltyDate)}</td>
-                      <td className="px-4 py-3 text-[13px] text-[#495057] dark:text-zinc-400">{row.addedByName ?? "—"}</td>
+                      {showPenaltyIssuer && (
+                        <td className="px-4 py-3 text-[13px] text-[#495057] dark:text-zinc-400">{row.addedByName ?? "—"}</td>
+                      )}
                       <td className="px-4 py-3 text-[13px]">
                         <Badge className="bg-slate-100 text-slate-800 dark:bg-zinc-800 dark:text-zinc-200 border-0 text-[11px] font-medium">
                           {penaltyApprovalLabel(row)}
@@ -910,7 +917,7 @@ export default function AddPenaltyPage() {
               <Detail label="Penalty Head" value={viewRow.penaltyHead} />
               <Detail label="Amount" value={fmtMoney(viewRow.amount)} />
               <Detail label="Penalty Date" value={fmtDate(viewRow.penaltyDate)} />
-              <Detail label="Added By" value={viewRow.addedByName} />
+              {showPenaltyIssuer && <Detail label="Added By" value={viewRow.addedByName} />}
               <Detail label="Status" valueNode={statusBadge(viewRow.approvalStatus)} />
               <div className="col-span-2"><Detail label="Reason" value={viewRow.reason} /></div>
               <div className="col-span-2"><Detail label="Manager Remarks" value={viewRow.managerRemarks} /></div>

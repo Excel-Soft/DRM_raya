@@ -80,18 +80,77 @@ function parseDateRange(req: Request, res: Response): { from: string; to: string
 export function registerHodFollowUpReportRoutes(app: Express) {
   // ─── Section 1: Sale Teams Activity/Follow Up Report ──────────────────
 
+  // Sale follow-ups = follow-ups logged in the new app (followup_subservice_details)
+  // + the old DRM's follow-up service lines (legacy_archive.webxl_follow_up_services,
+  // kept up to date by Old Data Import). Old rows get ids "L:<legacy id>"; their HOD
+  // comments are stored in drm.legacy_followup_service_comments.
+  // $1 / $2 = date range (YYYY-MM-DD).
+  const SALE_FOLLOWUPS_SQL = `
+    SELECT d.id::text AS id, f.id::text AS followup_id,
+           coalesce(u.full_name, u.name, u.username) AS sale_person, c.company_name,
+           d.service_code, d.subservice_code, NULL::text AS subservice_name,
+           nullif(d.grade, '') AS grade, d.purpose, coalesce(d.method, f.method) AS method,
+           f.due_at::timestamp AS next_date, d.comment,
+           coalesce(d.created_at AT TIME ZONE 'Asia/Karachi', f.created_at) AS created_at,
+           coalesce(f.notes, d.note) AS followup_note,
+           f.manager_comment, f.sm_comment, f.hod_comment,
+           NULL::text AS manager_name, NULL::text AS sm_name, NULL::text AS hod_name
+      FROM drm.followup_subservice_details d
+      JOIN drm.follow_ups f ON f.id = d.followup_id
+      LEFT JOIN drm.customers c ON c.id = f.customer_id
+      LEFT JOIN drm.users u ON u.id = f.assigned_to
+     WHERE coalesce(f.is_deleted, false) = false
+       AND coalesce(d.created_at, f.created_at) >= $1::date
+       AND coalesce(d.created_at, f.created_at) < ($2::date + interval '1 day')
+    UNION ALL
+    SELECT 'L:' || s.id::text, 'L:' || s.id::text,
+           su.name, wc.cname,
+           CASE btrim(s.service_id::text)
+             WHEN '316' THEN 'ALIBABA_MEMBERSHIP' WHEN '317' THEN 'ALIBABA_SERVICES'
+             WHEN '318' THEN 'DESIGN_DEVELOPMENT' WHEN '319' THEN 'DOMAIN_HOSTING'
+             WHEN '332' THEN 'AI_SERVICES' END,
+           nullif(btrim(upper(regexp_replace(btrim(coalesce(s.service_type, '')), '[^A-Za-z0-9]+', '_', 'g')), '_'), ''),
+           nullif(btrim(s.service_type), ''),
+           nullif(btrim(s.service_grade), ''), s.purpose, s.method,
+           CASE WHEN s.next_date ~ '^\\d{4}-\\d{2}-\\d{2}' AND s.next_date NOT LIKE '0000%' THEN substr(s.next_date, 1, 19)::timestamp END,
+           nullif(s.service_comment, ''),
+           substr(s.created_at, 1, 19)::timestamp,
+           coalesce(nullif(s.note, ''), nullif(wf.note, '')),
+           nullif(s.manager_comment, ''), nullif(s.sm_comment, ''),
+           coalesce(nullif(o.hod_comment, ''), nullif(s.hod_comment, '')),
+           mu.name, smu.name, hu.name
+      FROM legacy_archive.webxl_follow_up_services s
+      LEFT JOIN legacy_archive.webxl_followup wf ON wf.id::text = s.follow_up_id::text
+      LEFT JOIN legacy_archive.webxl_company wc ON wc.id::text = wf.com_id::text
+      LEFT JOIN legacy_archive.webxl_user su ON su.user_id::text = s.added_by::text
+      LEFT JOIN legacy_archive.webxl_user mu ON mu.user_id::text = s.manager_id::text
+      LEFT JOIN legacy_archive.webxl_user smu ON smu.user_id::text = s.sm_id::text
+      LEFT JOIN legacy_archive.webxl_user hu ON hu.user_id::text = s.hod_id::text
+      LEFT JOIN drm.legacy_followup_service_comments o ON o.legacy_id = s.id::text
+     WHERE s.created_at ~ '^\\d{4}-\\d{2}-\\d{2}'
+       AND substr(s.created_at, 1, 10) BETWEEN $1::date::text AND $2::date::text`;
+
+  let legacyCommentsReady: Promise<void> | null = null;
+  const ensureLegacyComments = () => {
+    if (!legacyCommentsReady) {
+      legacyCommentsReady = pool.query(
+        `create table if not exists drm.legacy_followup_service_comments (
+           legacy_id text primary key, hod_comment text, hod_by uuid, hod_at timestamptz)`,
+      ).then(() => undefined).catch((err) => { legacyCommentsReady = null; throw err; });
+    }
+    return legacyCommentsReady;
+  };
+  const subName = (code: string | null, name: string | null) =>
+    name || (code ? SUBSERVICE_NAME_BY_CODE.get(code) ?? code : "-");
+
   app.get("/api/reports/hod-follow-up/sale/service-counts", async (req: Request, res: Response) => {
     try {
       if (!req.user) return res.status(401).json({ error: "Unauthorized" });
       const range = parseDateRange(req, res);
       if (!range) return;
+      await ensureLegacyComments();
       const result = await pool.query(
-        `select d.service_code, count(*)::int as total
-           from drm.followup_subservice_details d
-           join drm.follow_ups f on f.id = d.followup_id
-          where coalesce(f.is_deleted, false) = false
-            and coalesce(d.created_at, f.created_at) >= $1 and coalesce(d.created_at, f.created_at) < ($2::date + interval '1 day')
-          group by d.service_code`,
+        `select x.service_code, count(*)::int as total from (${SALE_FOLLOWUPS_SQL}) x group by x.service_code`,
         [range.from, range.to],
       );
       const byCode = new Map(result.rows.map((r) => [r.service_code, Number(r.total)]));
@@ -110,24 +169,18 @@ export function registerHodFollowUpReportRoutes(app: Express) {
       if (!range) return;
       const serviceCode = String(req.query.serviceCode ?? "");
       if (!serviceCode) return res.status(400).json({ error: "BadRequest", message: "serviceCode is required" });
-
+      await ensureLegacyComments();
       const result = await pool.query(
-        `select d.subservice_code, count(*)::int as total
-           from drm.followup_subservice_details d
-           join drm.follow_ups f on f.id = d.followup_id
-          where coalesce(f.is_deleted, false) = false
-            and d.service_code = $1
-            and coalesce(d.created_at, f.created_at) >= $2 and coalesce(d.created_at, f.created_at) < ($3::date + interval '1 day')
-          group by d.subservice_code
+        `select x.subservice_code, max(x.subservice_name) as subservice_name, count(*)::int as total
+           from (${SALE_FOLLOWUPS_SQL}) x
+          where x.service_code = $3
+          group by x.subservice_code
           order by total desc`,
-        [serviceCode, range.from, range.to],
+        [range.from, range.to, serviceCode],
       );
-      const items = result.rows.map((r) => ({
-        code: r.subservice_code,
-        name: SUBSERVICE_NAME_BY_CODE.get(r.subservice_code) ?? r.subservice_code,
-        total: Number(r.total),
-      }));
-      res.json({ items });
+      res.json({
+        items: result.rows.map((r) => ({ code: r.subservice_code, name: subName(r.subservice_code, r.subservice_name), total: Number(r.total) })),
+      });
     } catch (error) {
       console.error("Error building service type summary", error);
       res.status(500).json({ error: "InternalError", message: "Failed to load service type summary" });
@@ -144,17 +197,14 @@ export function registerHodFollowUpReportRoutes(app: Express) {
       if (!serviceCode || !subserviceCode) {
         return res.status(400).json({ error: "BadRequest", message: "serviceCode and subserviceCode are required" });
       }
-
+      await ensureLegacyComments();
       const result = await pool.query(
-        `select coalesce(nullif(d.grade, ''), 'N/A') as grade, count(*)::int as total
-           from drm.followup_subservice_details d
-           join drm.follow_ups f on f.id = d.followup_id
-          where coalesce(f.is_deleted, false) = false
-            and d.service_code = $1 and d.subservice_code = $2
-            and coalesce(d.created_at, f.created_at) >= $3 and coalesce(d.created_at, f.created_at) < ($4::date + interval '1 day')
+        `select coalesce(x.grade, 'N/A') as grade, count(*)::int as total
+           from (${SALE_FOLLOWUPS_SQL}) x
+          where x.service_code = $3 and x.subservice_code = $4
           group by 1
           order by total desc`,
-        [serviceCode, subserviceCode, range.from, range.to],
+        [range.from, range.to, serviceCode, subserviceCode],
       );
       res.json({ items: result.rows.map((r) => ({ grade: r.grade, total: Number(r.total) })) });
     } catch (error) {
@@ -167,6 +217,7 @@ export function registerHodFollowUpReportRoutes(app: Express) {
     try {
       if (!req.user) return res.status(401).json({ error: "Unauthorized" });
       await ensureHodCommentColumns();
+      await ensureLegacyComments();
       const range = parseDateRange(req, res);
       if (!range) return;
       const serviceCode = req.query.serviceCode ? String(req.query.serviceCode) : "";
@@ -176,45 +227,26 @@ export function registerHodFollowUpReportRoutes(app: Express) {
       const page = Math.max(1, parseInt(String(req.query.page ?? "1"), 10) || 1);
       const limit = Math.min(200, Math.max(1, parseInt(String(req.query.limit ?? "20"), 10) || 20));
 
-      const conditions = [
-        "coalesce(f.is_deleted, false) = false",
-        `coalesce(d.created_at, f.created_at) >= $1`,
-        `coalesce(d.created_at, f.created_at) < ($2::date + interval '1 day')`,
-      ];
       const params: any[] = [range.from, range.to];
-      if (serviceCode) { params.push(serviceCode); conditions.push(`d.service_code = $${params.length}`); }
-      if (subserviceCode) { params.push(subserviceCode); conditions.push(`d.subservice_code = $${params.length}`); }
-      if (grade) { params.push(grade === "N/A" ? "" : grade); conditions.push(grade === "N/A" ? `coalesce(d.grade, '') = $${params.length}` : `d.grade = $${params.length}`); }
-      if (search) { params.push(`%${search}%`); conditions.push(`(c.company_name ILIKE $${params.length} OR coalesce(u.full_name, u.name, u.username) ILIKE $${params.length})`); }
+      const conditions: string[] = ["true"];
+      if (serviceCode) { params.push(serviceCode); conditions.push(`x.service_code = $${params.length}`); }
+      if (subserviceCode) { params.push(subserviceCode); conditions.push(`x.subservice_code = $${params.length}`); }
+      if (grade) {
+        if (grade === "N/A") conditions.push(`x.grade is null`);
+        else { params.push(grade); conditions.push(`x.grade = $${params.length}`); }
+      }
+      if (search) { params.push(`%${search}%`); conditions.push(`(x.company_name ILIKE $${params.length} OR x.sale_person ILIKE $${params.length})`); }
       const where = conditions.join(" and ");
 
-      const countRes = await pool.query(
-        `select count(*)::int as total
-           from drm.followup_subservice_details d
-           join drm.follow_ups f on f.id = d.followup_id
-           left join drm.customers c on c.id = f.customer_id
-           left join drm.users u on u.id = f.assigned_to
-          where ${where}`,
-        params,
-      );
+      const countRes = await pool.query(`select count(*)::int as total from (${SALE_FOLLOWUPS_SQL}) x where ${where}`, params);
       const total = Number(countRes.rows[0]?.total ?? 0);
-
-      params.push(limit, (page - 1) * limit);
       const dataRes = await pool.query(
-        `select d.id, f.id as followup_id, coalesce(u.full_name, u.name, u.username) as sale_person,
-                c.company_name, d.service_code, d.subservice_code, d.grade, d.purpose,
-                coalesce(d.method, f.method) as method, f.due_at as next_date, d.comment,
-                coalesce(d.created_at, f.created_at) as created_at,
-                coalesce(f.notes, d.note) as followup_note,
-                f.manager_comment, f.sm_comment, f.hod_comment
-           from drm.followup_subservice_details d
-           join drm.follow_ups f on f.id = d.followup_id
-           left join drm.customers c on c.id = f.customer_id
-           left join drm.users u on u.id = f.assigned_to
-          where ${where}
-          order by coalesce(d.created_at, f.created_at) desc
-          limit $${params.length - 1} offset $${params.length}`,
-        params,
+        `select x.*, to_char(x.created_at, 'YYYY-MM-DD HH24:MI') as created_text,
+                to_char(x.next_date, 'YYYY-MM-DD HH24:MI') as next_text
+           from (${SALE_FOLLOWUPS_SQL}) x where ${where}
+          order by x.created_at desc nulls last
+          limit $${params.length + 1} offset $${params.length + 2}`,
+        [...params, limit, (page - 1) * limit],
       );
 
       const rows = dataRes.rows.map((r, idx) => ({
@@ -224,17 +256,20 @@ export function registerHodFollowUpReportRoutes(app: Express) {
         salePerson: r.sale_person ?? "-",
         companyName: r.company_name ?? "-",
         mainService: MAIN_SERVICE_NAME_BY_CODE.get(r.service_code) ?? r.service_code ?? "-",
-        subType: SUBSERVICE_NAME_BY_CODE.get(r.subservice_code) ?? r.subservice_code ?? "-",
+        subType: subName(r.subservice_code, r.subservice_name),
         grade: r.grade || "-",
         purpose: r.purpose ?? "-",
         method: r.method ?? "-",
-        nextDate: r.next_date,
+        nextDate: r.next_text,
         comment: r.comment ?? "-",
-        createdDate: r.created_at,
+        createdDate: r.created_text,
         followupNote: r.followup_note ?? "-",
         managerComment: r.manager_comment,
+        managerName: r.manager_name,
         smComment: r.sm_comment,
+        smName: r.sm_name,
         hodComment: r.hod_comment,
+        hodName: r.hod_name,
       }));
       res.json({ rows, total, page, limit });
     } catch (error) {
@@ -247,11 +282,24 @@ export function registerHodFollowUpReportRoutes(app: Express) {
     try {
       if (!req.user) return res.status(401).json({ error: "Unauthorized" });
       await ensureHodCommentColumns();
+      await ensureLegacyComments();
       const comment = String(req.body?.comment ?? "").trim();
       if (!comment) return res.status(400).json({ error: "BadRequest", message: "comment is required" });
+      const id = String(req.params.followupId ?? "");
+      if (id.startsWith("L:")) {
+        const legacyId = id.slice(2);
+        const exists = await pool.query(`select 1 from legacy_archive.webxl_follow_up_services where id::text = $1`, [legacyId]);
+        if (!exists.rowCount) return res.status(404).json({ error: "NotFound", message: "Follow-up not found" });
+        await pool.query(
+          `insert into drm.legacy_followup_service_comments (legacy_id, hod_comment, hod_by, hod_at) values ($1, $2, $3::uuid, now())
+           on conflict (legacy_id) do update set hod_comment = excluded.hod_comment, hod_by = excluded.hod_by, hod_at = now()`,
+          [legacyId, comment, String((req.user as any).userId)],
+        );
+        return res.json({ success: true, hodComment: comment });
+      }
       const result = await pool.query(
         `update drm.follow_ups set hod_comment = $2, updated_at = now() where id = $1 returning id, hod_comment`,
-        [req.params.followupId, comment],
+        [id, comment],
       );
       if (!result.rows[0]) return res.status(404).json({ error: "NotFound", message: "Follow-up not found" });
       res.json({ success: true, hodComment: result.rows[0].hod_comment });
@@ -295,7 +343,7 @@ export function registerHodFollowUpReportRoutes(app: Express) {
         `select d.id, c.company_name, coalesce(u.full_name, u.name, u.username) as sale_person,
                 d.start_rating, d.up_salling, d.rfq, d.products, d.follow_rate, d.sample,
                 d.order_info, d.revenue, d.happy_alibaba, d.happy_webxl, d.report,
-                d.create_date, d.hod_comment
+                to_char(d.create_date, 'YYYY-MM-DD HH24:MI') as create_text, d.hod_comment
            from drm.diagnose_followups d
            left join drm.customers c on c.id = d.company_id
            left join drm.users u on u.id = d.user_id
@@ -321,7 +369,7 @@ export function registerHodFollowUpReportRoutes(app: Express) {
         revenue: r.revenue ?? "-",
         happyAlibaba: r.happy_alibaba ?? "-",
         happyWebxl: r.happy_webxl ?? "-",
-        createdDate: r.create_date,
+        createdDate: r.create_text,
         hodComment: r.hod_comment,
       }));
       res.json({ rows, total, page, limit });

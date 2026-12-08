@@ -23,6 +23,7 @@ export function markRequestAudited(): void {
 const MUTATING = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const SKIP_PATHS: RegExp[] = [
   /^\/api\/auth\//,
+  /^\/api\/audit\//, // page views are written by their own route
   /^\/api\/ai\//,
   /^\/api\/copilot\/(ask|conversations|actions\/followup\/propose)/,
   /\/(search|preview|download|diagnose|export)(\/|$)/,

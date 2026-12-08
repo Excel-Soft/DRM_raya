@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { BadgeCheck } from "lucide-react";
+import { BadgeCheck, Download, Loader2 } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { apiRequestJson } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
@@ -53,6 +53,8 @@ export function PerformanceEvaluationForm({ employeeId, startDate, endDate }: { 
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const [showAdd, setShowAdd] = useState(false);
+  const printRef = useRef<HTMLDivElement>(null);
+  const [pdfBusy, setPdfBusy] = useState(false);
   const [vals, setVals] = useState({ targetAchievement: "", skills: "", disciplinary: "", feedback: "" });
 
   const key = ["/api/drm/increment/performance-form", employeeId, startDate, endDate];
@@ -72,6 +74,49 @@ export function PerformanceEvaluationForm({ employeeId, startDate, endDate }: { 
     },
     onError: (e: any) => toast({ title: "Could not save", description: e?.message, variant: "destructive" }),
   });
+
+  // Renders the form (heading → signatures) to an A4 PDF, splitting across pages.
+  const downloadPdf = async () => {
+    const node = printRef.current;
+    if (!node || !data) return;
+    setPdfBusy(true);
+    try {
+      const [{ default: html2canvas }, { default: jsPDF }] = await Promise.all([import("html2canvas"), import("jspdf")]);
+      const canvas = await html2canvas(node, {
+        scale: 2,
+        backgroundColor: "#ffffff",
+        useCORS: true,
+        // Always print the light theme, whatever the screen theme is.
+        onclone: (doc) => {
+          doc.documentElement.classList.remove("dark");
+          const el = doc.querySelector("[data-pdf-root]") as HTMLElement | null;
+          if (el) { el.style.color = "#212529"; el.style.background = "#ffffff"; el.style.padding = "16px"; }
+        },
+      });
+      const pdf = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+      const pageW = pdf.internal.pageSize.getWidth();
+      const pageH = pdf.internal.pageSize.getHeight();
+      const margin = 8;
+      const imgW = pageW - margin * 2;
+      const pxPerMm = canvas.width / imgW;
+      const sliceHpx = Math.floor((pageH - margin * 2) * pxPerMm);
+      for (let y = 0, page = 0; y < canvas.height; y += sliceHpx, page++) {
+        const h = Math.min(sliceHpx, canvas.height - y);
+        const slice = document.createElement("canvas");
+        slice.width = canvas.width;
+        slice.height = h;
+        slice.getContext("2d")!.drawImage(canvas, 0, y, canvas.width, h, 0, 0, canvas.width, h);
+        if (page > 0) pdf.addPage();
+        pdf.addImage(slice.toDataURL("image/jpeg", 0.92), "JPEG", margin, margin, imgW, h / pxPerMm);
+      }
+      const safe = (t: string) => String(t || "").replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "");
+      pdf.save(`Performance-Evaluation-${safe(data.employee.name)}-${data.period.startDate}-to-${data.period.endDate}.pdf`);
+    } catch (e: any) {
+      toast({ title: "Could not create the PDF", description: e?.message, variant: "destructive" });
+    } finally {
+      setPdfBusy(false);
+    }
+  };
 
   if (isLoading) {
     return (
@@ -100,6 +145,17 @@ export function PerformanceEvaluationForm({ employeeId, startDate, endDate }: { 
 
   return (
     <div className="space-y-5 text-[13px] text-[#495057] dark:text-zinc-300">
+      <div className="flex justify-end">
+        <button
+          type="button"
+          onClick={downloadPdf}
+          disabled={pdfBusy}
+          className="inline-flex items-center gap-1.5 rounded border border-[#018b4d] px-3 py-1.5 text-[12px] font-semibold text-[#018b4d] hover:bg-[#018b4d] hover:text-white disabled:opacity-50"
+        >
+          {pdfBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+          {pdfBusy ? "Preparing PDF..." : "Download PDF"}
+        </button>
+      </div>
       {data.canEdit && (
         <div>
           <button type="button" className="font-semibold text-[#018b4d] hover:underline" onClick={() => setShowAdd((v) => !v)}>
@@ -146,6 +202,7 @@ export function PerformanceEvaluationForm({ employeeId, startDate, endDate }: { 
         </div>
       )}
 
+      <div ref={printRef} data-pdf-root className="space-y-5">
       <h2 className="text-center text-[18px] font-bold text-foreground">Performance Evalution Form</h2>
       <div className="flex flex-wrap justify-between gap-2">
         <span>Empolyee Name: <b>{emp.name}</b></span>
@@ -255,6 +312,7 @@ export function PerformanceEvaluationForm({ employeeId, startDate, endDate }: { 
             <sub>{role}</sub>
           </div>
         ))}
+      </div>
       </div>
     </div>
   );

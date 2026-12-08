@@ -1,6 +1,6 @@
 import { Request, Response, Router } from "express";
 import { requireRole } from "../middleware/auth.middleware";
-import { ticketsRepository } from "../repositories/tickets.repository";
+import { ensureSupportTicketsSchema, ticketsRepository } from "../repositories/tickets.repository";
 import { supportMessagesRepository } from "../repositories/support-messages.repository";
 import { insertSupportTicketSchema } from "@shared/schema";
 import { z } from "zod";
@@ -8,8 +8,11 @@ import {
   fetchComplaintManagerStats,
   fetchComplaintManagerTickets,
 } from "../services/complaint-manager-dashboard.service";
-
 const router = Router();
+
+void ensureSupportTicketsSchema().catch((err) =>
+  console.error("support_tickets schema ensure (complaint manager):", err),
+);
 
 const COMPLAINT_MANAGER_ROLES = [
   "complaint_manager",

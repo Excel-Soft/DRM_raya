@@ -9,6 +9,7 @@ import { loggerMiddleware } from "./middleware/logger.middleware";
 import { requestIdMiddleware } from "./middleware/request-id";
 import { ensureDbOnce } from "./db/ensure";
 import { startOverdueJob } from "./jobs/overdue-checker";
+import { startScheduledJobs } from "./scheduler/runner";
 import { startOutboxWorker, stopOutboxWorker } from "./services/notification-worker";
 import { reconcileDrmIds } from "./services/drm-reconciliation.service";
 import { errorEnvelope } from "./utils/api-error";
@@ -231,6 +232,7 @@ app.use(loggerMiddleware);
 
   // Start background jobs
   startOverdueJob();
+  startScheduledJobs();
   startOutboxWorker();
   reconcileDrmIds().catch((err) => console.error("[server] DRM ID reconciliation failed:", err));
 

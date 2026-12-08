@@ -13,6 +13,7 @@ import { useToast } from "@/hooks/use-toast";
 import { exportToCSV, exportToPDF } from "@/lib/export-utils";
 import { FollowCustomerServicesPanel, SubserviceDetail, FollowupServiceOption } from "@/components/FollowCustomerServicesPanel";
 import { InvoiceReceipt } from "@/components/invoice/InvoiceReceipt";
+import { savedInvoiceToDocumentData } from "@/components/invoice/invoice-document";
 import { normalizeRole } from "@/lib/role-utils";
 
 const normalizeCode = (value: string) => value?.toString().trim().toUpperCase().replace(/[\s-]+/g, "_");
@@ -1326,42 +1327,12 @@ export function CustomerAttributeView({
                     {selectedInvoice && (
                         <div className="p-0 bg-white rounded-lg dark:bg-zinc-900">
                             <InvoiceReceipt
-                                invoiceData={{
-                                    invoiceNumber: selectedInvoice.invoiceNumber || selectedInvoice.id,
-                                    date: new Date(selectedInvoice.createdAt),
-                                    from: {
-                                        name: "Web Excels",
-                                        whatsapp: "+92-334-8086611",
-                                        phone: "+92-52-4271592",
-                                        email: "Support@Webexcels.com",
-                                        address: "Al-Amin Center, Paris Rd, Opposite The Sialkot Chamber Of Commerce, Sialkot 51310 Pakistan"
-                                    },
-                                    to: {
-                                        name: selectedInvoice.customerName || lead.companyName || "N/A",
-                                        phone: lead.phone || selectedInvoice.customerPhone || "N/A",
-                                        email: selectedInvoice.customerEmail || lead.email || "N/A",
-                                        address: lead.address || selectedInvoice.customerAddress || "N/A"
-                                    },
-                                    items: (() => {
-                                        try {
-                                            const parsed = typeof selectedInvoice.items === 'string' ? JSON.parse(selectedInvoice.items) : selectedInvoice.items;
-                                            return Array.isArray(parsed) ? parsed.map((item: any) => ({
-                                                name: item.detail || "Service",
-                                                detail: item.detail,
-                                                price: item.unitPrice || 0,
-                                                quantity: item.quantity || 1,
-                                                total: item.totalPkr || 0
-                                            })) : [];
-                                        } catch(e) {
-                                            return [];
-                                        }
-                                    })(),
-                                    subTotalUsd: Number(selectedInvoice.subtotal) / Number(selectedInvoice.dollarRate || 280),
-                                    subTotalPkr: Math.round(Number(selectedInvoice.subtotal)),
-                                    taxUsd: Number(selectedInvoice.tax) || 0,
-                                    discountPkr: 0,
-                                    totalPkr: Math.round(Number(selectedInvoice.total))
-                                }}
+                                invoiceData={savedInvoiceToDocumentData(selectedInvoice, {
+                                    name: lead.companyName,
+                                    phone: lead.phone || selectedInvoice.customerPhone,
+                                    email: lead.email,
+                                    address: lead.address || selectedInvoice.customerAddress,
+                                })}
                                 onClose={() => setSelectedInvoiceId(null)}
                             />
                         </div>

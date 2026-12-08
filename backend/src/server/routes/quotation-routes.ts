@@ -628,11 +628,37 @@ async function fetchQuotation(id: string) {
   try {
     const qRes = await client.query<QuotationRow>(`select * from quotations where id = $1`, [id]);
     if (!qRes.rows[0]) return null;
-    const itemsRes = await client.query<QuotationItemRow>(
-      `select * from quotation_items where quotation_id = $1 order by created_at asc`,
+    // product name for the document view: catalog sub-service / service, or — for
+    // quotations migrated from the old DRM — the name stored in product_id itself.
+    const itemsRes = await client.query<QuotationItemRow & { product_name: string | null }>(
+      `select qi.*,
+              coalesce(ss.name, sv.name,
+                       case when qi.product_id !~* '^[0-9a-f]{8}-[0-9a-f]{4}-' then qi.product_id end) as product_name
+         from quotation_items qi
+         left join drm.service_subservices ss on ss.id::text = qi.product_id
+         left join drm.services sv on sv.id::text = qi.product_id
+        where qi.quotation_id = $1
+        order by qi.created_at asc`,
       [id],
     );
-    return { quotation: mapQuotationRow(qRes.rows[0]), items: itemsRes.rows.map(mapItemRow) };
+    const extra = await client.query(
+      `select c.address as customer_address, c.phone as customer_phone,
+              (select m.legacy_id from migration_meta.migration_legacy_ids m
+                where m.modern_table = 'quotations' and m.modern_id = $1::text limit 1) as legacy_number
+         from quotations q left join drm.customers c on c.id::text = q.customer_id::text
+        where q.id::text = $1`,
+      [id],
+    );
+    const e = extra.rows[0] ?? {};
+    return {
+      quotation: {
+        ...mapQuotationRow(qRes.rows[0]),
+        customerAddress: e.customer_address ?? null,
+        customerPhone: e.customer_phone ?? null,
+        legacyNumber: e.legacy_number ?? null,
+      },
+      items: itemsRes.rows.map((r) => ({ ...mapItemRow(r), productName: r.product_name ?? null })),
+    };
   } finally {
     client.release();
   }
@@ -728,7 +754,10 @@ export function registerQuotationRoutes(app: Express) {
         client.release();
       }
       const updated = await pool.query<QuotationRow>(
-        `update quotations set confirmed_at = now(), confirmed_by = $2, updated_at = now() where id = $1 returning *`,
+        // Old-DRM 'Pending' means "no HOD decision yet", which is NULL in this workflow.
+        `update quotations set confirmed_at = now(), confirmed_by = $2, updated_at = now(),
+                hod_status = case when lower(coalesce(hod_status, '')) = 'pending' then null else hod_status end
+          where id = $1 returning *`,
         [req.params.id, req.user.userId],
       );
       res.json({ success: true, data: mapQuotationRow(updated.rows[0]) });
@@ -968,7 +997,8 @@ export function registerQuotationRoutes(app: Express) {
            from quotations q
            left join quotation_items qi on qi.quotation_id = q.id
            left join drm.users u on u.id::text = q.created_by
-          where q.confirmed_at is not null and q.hod_status is null
+          -- old-DRM quotations carry hod_status 'Pending' (= no HOD decision yet)
+          where q.confirmed_at is not null and (q.hod_status is null or lower(q.hod_status) = 'pending')
           group by q.id, u.name
           order by q.confirmed_at desc
           limit 200`,
@@ -1018,7 +1048,7 @@ export function registerQuotationRoutes(app: Express) {
 
       const conditions = ["q.created_at >= $1", "q.created_at < ($2::date + interval '1 day')"];
       const params: any[] = [startDate, endDate];
-      if (status === "Pending") conditions.push("q.hod_status is null");
+      if (status === "Pending") conditions.push("(q.hod_status is null or lower(q.hod_status) = 'pending')");
       else if (status === "Approved") conditions.push("q.hod_status = 'approved'");
       else if (status === "Rejected") conditions.push("q.hod_status = 'rejected'");
       if (search) {

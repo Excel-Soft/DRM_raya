@@ -70,6 +70,33 @@ import {
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
 import { canonicalRoleKey, canonicalRoleKeys } from "@/lib/legacy-role-keys";
+import { SIDEBAR_MENU_ITEMS } from "@/components/app-sidebar";
+
+// ─── Sidebar page catalog ──────────────────────────────────────
+// Every page the sidebar shows under a menu, so this page can list the ones a
+// row does not grant yet. Sidebar permKey → menu row name (rows may carry an
+// " [L21]" style suffix; "User Reports" menu uses the "User Report" row).
+type CatalogPage = { title: string; slug: string };
+const MENU_KEY_ALIAS: Record<string, string> = { "user reports": "user report" };
+const HIDDEN_MENUS = new Set(["lead", "support"]); // not shown in the sidebar
+const baseMenuKey = (name: string) => name.replace(/\s*\[L\d+\]\s*$/, "").trim().toLowerCase();
+const isLevelRow = (name: string) => /\[L\d+\]\s*$/.test(name);
+const subUrlSlug = (item: string) => (item.includes("→") ? item.split("→").pop()! : item).trim().toLowerCase();
+const SIDEBAR_CATALOG: Record<string, CatalogPage[]> = (() => {
+    const map: Record<string, CatalogPage[]> = {};
+    for (const menu of SIDEBAR_MENU_ITEMS) {
+        if (!menu.permKey || !menu.items?.length) continue;
+        const key = MENU_KEY_ALIAS[menu.permKey.toLowerCase()] ?? menu.permKey.toLowerCase();
+        if (HIDDEN_MENUS.has(key)) continue;
+        // pages with their own permKey are controlled by another row, not by sub-URLs
+        const pages = menu.items
+            .filter(i => i.slug && !i.permKey)
+            .map(i => ({ title: i.title, slug: i.slug!.toLowerCase() }));
+        if (pages.length) map[key] = [...(map[key] || []), ...pages];
+    }
+    return map;
+})();
+const catalogFor = (rowName: string): CatalogPage[] => SIDEBAR_CATALOG[baseMenuKey(rowName)] || [];
 
 // ─── Icon Mapping ───────────────────────────────────────────────
 const iconMap: Record<string, any> = {
@@ -352,6 +379,8 @@ export default function PermissionPage() {
             const Icon = iconMap[row.menuIcon] || Home;
             const depts: { name: string; type: string }[] = Array.isArray(row.permissions) ? row.permissions : [];
             const subItems: string[] = (row.subUrls as any)?.items || [];
+            const givenSlugs = new Set(subItems.map(subUrlSlug));
+            const notGiven = isLevelRow(row.name) ? [] : catalogFor(row.name).filter(p => !givenSlugs.has(p.slug));
             const roleIds: string[] = row.allowedRoleIds || [];
 
             return (
@@ -404,6 +433,15 @@ export default function PermissionPage() {
                                     ))}
                                 </>
                             )}
+                            {notGiven.map(p => (
+                                <span
+                                    key={`ng-${p.slug}`}
+                                    title="Sidebar page not given to this row — open Edit to give it"
+                                    className="inline-block rounded-full px-2.5 py-0.5 text-xs font-medium border border-dashed border-gray-300 text-gray-400 dark:border-zinc-700 dark:text-zinc-500"
+                                >
+                                    {p.title} (not given)
+                                </span>
+                            ))}
                         </div>
                     </td>
                     {/* ── Allowed Roles ── */}
@@ -855,6 +893,34 @@ export default function PermissionPage() {
                                 ))}
                             </select>
                         </div>
+
+                        {/* Sidebar pages of this menu */}
+                        {catalogFor(editName).length > 0 && (
+                            <div>
+                                <Label className="text-xs font-bold uppercase text-gray-600 mb-2 block dark:text-zinc-300">
+                                    Pages in this menu
+                                </Label>
+                                <div className="grid grid-cols-2 gap-1.5 p-2 border border-gray-200 rounded dark:border-zinc-800">
+                                    {catalogFor(editName).map(p => {
+                                        const checked = editSubUrls.some(u => subUrlSlug(u) === p.slug);
+                                        return (
+                                            <label key={p.slug} className="flex items-center gap-2 text-sm cursor-pointer">
+                                                <input
+                                                    type="checkbox"
+                                                    className="accent-[#00a65a]"
+                                                    checked={checked}
+                                                    onChange={() => setEditSubUrls(checked
+                                                        ? editSubUrls.filter(u => subUrlSlug(u) !== p.slug)
+                                                        : [...editSubUrls, `${p.title} → ${p.slug}`])}
+                                                />
+                                                {p.title}
+                                            </label>
+                                        );
+                                    })}
+                                </div>
+                                <p className="text-[11px] text-gray-400 mt-1">Ticked pages show in the sidebar for this row's departments/roles.</p>
+                            </div>
+                        )}
 
                         {/* Sub URLs */}
                         <div>

@@ -1,9 +1,11 @@
+import { canonicalRoleKey } from "@/lib/legacy-role-keys";
+
 /**
  * Normalizes role string to a consistent format (lowercase, underscored)
  */
 export function normalizeRole(roleId: string | null | undefined): string {
     if (!roleId) return "";
-    return roleId
+    const normalized = roleId
         .toLowerCase()
         .trim()
         .replace(/d\s*&\s*d/g, 'dd') // 'd & d' / 'd&d' -> 'dd'
@@ -12,6 +14,7 @@ export function normalizeRole(roleId: string | null | undefined): string {
         .replace(/_+/g, '_')
         .replace(/(^|_)d_?n_?d(?=_|$)/g, '$1dd') // 'dnd' / 'd_n_d' -> 'dd'
         .replace(/(^|_)d_d(?=_|$)/g, '$1dd');    // 'd_d' (incl former 'd-d') -> 'dd'
+    return canonicalRoleKey(normalized);
 }
 
 /**

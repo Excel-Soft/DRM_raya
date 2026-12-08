@@ -25,17 +25,47 @@ import React, { useMemo, useState } from "react";
 import { useLocation } from "wouter";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
+import { downloadAuthedFile } from "@/lib/download";
 import { PromotionBannerWidget } from "@/components/promotion-banner-widget";
 import { useToast } from "@/hooks/use-toast";
 import { RoleGroupedUserSelect } from "@/components/role-grouped-user-select";
+import { LeadSourceSelect } from "@/components/lead-source-select";
 
 // Same company type list used by the standalone Add Customer page (client/src/pages/add-customer.tsx),
 // reused here so "Add UAE Customer" doesn't invent a parallel business rule.
 const COMPANY_TYPES = ["Private Limited", "Public Limited", "Partnership", "Sole Proprietorship", "LLC", "Other"];
 
+function isCreatedToday(value: string | Date | null | undefined): boolean {
+  if (!value) return false;
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return false;
+  const now = new Date();
+  return (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  );
+}
+
+function resolveUserDisplayName(users: any[], userId: string | null | undefined): string {
+  if (!userId) return "Unassigned";
+  const u = users.find((x) => x.id === userId);
+  return u?.fullName || u?.name || "Assigned";
+}
+
 export default function LeadManagerDashboard() {
   const [currentView, setCurrentView] = useState<"dashboard" | "duplication" | "add-customer" | "temporary" | "view-uae" | "add-uae" | "followup-report" | "project-report">("dashboard");
   const [followActiveTab, setFollowActiveTab] = useState<"follow" | "distribute">("follow");
+  const [followQueuePage, setFollowQueuePage] = useState(1);
+  const FOLLOW_QUEUE_PAGE_SIZE = 10;
+  const [frUserId, setFrUserId] = useState("");
+  const [frCity, setFrCity] = useState("");
+  const [frSource, setFrSource] = useState("");
+  const [frStart, setFrStart] = useState("");
+  const [frEnd, setFrEnd] = useState("");
+  const [frApplied, setFrApplied] = useState(false);
+  const [frPage, setFrPage] = useState(1);
+  const FR_PAGE_SIZE = 10;
   const [tagSearch, setTagSearch] = useState("");
   const [topSellingFilter, setTopSellingFilter] = useState("TD");
   const [leadSearch, setLeadSearch] = useState("");
@@ -106,7 +136,8 @@ export default function LeadManagerDashboard() {
         title: "Success",
         description: `Imported ${commitResult.inserted} lead(s). Skipped ${commitResult.skippedDuplicates} duplicate(s), ${commitResult.invalid} invalid row(s).`,
       });
-      queryClient.invalidateQueries({ queryKey: ["/api/customers?pageSize=1000"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/customers", "lead-manager-pipeline"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/customers", "marketing-manager-leads-on-lm-dashboard"] });
       setShowUploadModal(false);
       setUploadFile(null);
       setUploadSource("");
@@ -125,7 +156,8 @@ export default function LeadManagerDashboard() {
     },
     onSuccess: () => {
       toast({ title: "Success", description: "Lead distributed successfully." });
-      queryClient.invalidateQueries({ queryKey: ["/api/customers?pageSize=1000"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/customers", "lead-manager-pipeline"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/customers", "marketing-manager-leads-on-lm-dashboard"] });
     },
     onError: (err: any) => {
       toast({ title: "Error", description: err.message, variant: "destructive" });
@@ -150,8 +182,9 @@ export default function LeadManagerDashboard() {
       return res.json();
     },
     onSuccess: () => {
-      toast({ title: "Success", description: "Lead transferred successfully." });
-      queryClient.invalidateQueries({ queryKey: ["/api/customers?pageSize=1000"] });
+      toast({ title: "Success", description: "Lead moved successfully." });
+      queryClient.invalidateQueries({ queryKey: ["/api/customers", "lead-manager-pipeline"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/customers", "marketing-manager-leads-on-lm-dashboard"] });
       setTransferModalLeadId(null);
       setTransferReason("");
     },
@@ -169,26 +202,70 @@ export default function LeadManagerDashboard() {
     assignLeadMutation.mutate({ leadId, userId });
   };
 
+  const openLeadMoveModal = (leadId: string) => {
+    setTransferModalLeadId(leadId);
+    setTransferType("user");
+    setTransferTarget("");
+    setTransferReason("");
+  };
+
   // --- REAL DATA QUERIES ---
-  const { data: customersData, isLoading: isLoadingCustomers } = useQuery<{ customers: any[] }>({
-    queryKey: ["/api/customers?pageSize=1000"],
+  const { data: leadPipelineData, isLoading: isLoadingLeadPipeline } = useQuery<{ customers: any[] }>({
+    queryKey: ["/api/customers", "lead-manager-pipeline"],
+    queryFn: async () => {
+      const res = await apiRequest(
+        "GET",
+        "/api/customers?pageSize=500&createdByRole=lead_manager,lead_executive",
+      );
+      return res.json();
+    },
   });
-  const allLeads = customersData?.customers || [];
+  const { data: marketingLeadsData, isLoading: isLoadingMarketingLeads } = useQuery<{ customers: any[] }>({
+    queryKey: ["/api/customers", "marketing-manager-leads-on-lm-dashboard"],
+    queryFn: async () => {
+      const res = await apiRequest(
+        "GET",
+        "/api/customers?pageSize=500&createdByRole=marketing_manager,marketing_executive",
+      );
+      return res.json();
+    },
+  });
 
-  // Cleared for now (per request) — the "Follow Lead" block (Today Follow /
-  // Distribute tabs) should show no rows until this is revisited.
-  const followLeadItems: any[] = [];
+  const leadPipelineLeads = leadPipelineData?.customers ?? [];
+  const marketingLeads = marketingLeadsData?.customers ?? [];
+  const isLoadingCustomers = isLoadingLeadPipeline || isLoadingMarketingLeads;
 
-  const filteredLeads = allLeads.filter((lead) =>
+  const todayPipelineLeads = useMemo(
+    () => leadPipelineLeads.filter((l) => isCreatedToday(l.createdAt)),
+    [leadPipelineLeads],
+  );
+  const distributePipelineLeads = useMemo(
+    () => leadPipelineLeads.filter((l) => !isCreatedToday(l.createdAt)),
+    [leadPipelineLeads],
+  );
+
+  const activeFollowQueueLeads = followActiveTab === "follow" ? todayPipelineLeads : distributePipelineLeads;
+  const followQueueTotalPages = Math.max(1, Math.ceil(activeFollowQueueLeads.length / FOLLOW_QUEUE_PAGE_SIZE));
+  const currentFollowQueuePage = Math.min(followQueuePage, followQueueTotalPages);
+  const pagedFollowQueueLeads = activeFollowQueueLeads.slice(
+    (currentFollowQueuePage - 1) * FOLLOW_QUEUE_PAGE_SIZE,
+    currentFollowQueuePage * FOLLOW_QUEUE_PAGE_SIZE,
+  );
+
+  const allLeads = useMemo(() => {
+    const byId = new Map<string, any>();
+    for (const lead of [...leadPipelineLeads, ...marketingLeads]) byId.set(lead.id, lead);
+    return [...byId.values()];
+  }, [leadPipelineLeads, marketingLeads]);
+
+  const filteredLeads = marketingLeads.filter((lead) =>
     !leadSearch ||
     lead.companyName?.toLowerCase().includes(leadSearch.toLowerCase()) ||
     lead.country?.toLowerCase().includes(leadSearch.toLowerCase()) ||
     lead.city?.toLowerCase().includes(leadSearch.toLowerCase()) ||
     lead.createdByName?.toLowerCase().includes(leadSearch.toLowerCase()) ||
     lead.ownerUserId?.toLowerCase().includes(leadSearch.toLowerCase())
-  // Trimmed to the first 2 entries for now (per request) — the rest are
-  // hidden here until this is revisited.
-  ).slice(0, 2);
+  );
   const leadsTotalPages = Math.max(1, Math.ceil(filteredLeads.length / LEADS_PAGE_SIZE));
   const currentLeadsPage = Math.min(leadsPage, leadsTotalPages);
   const pagedLeads = filteredLeads.slice(
@@ -220,6 +297,64 @@ export default function LeadManagerDashboard() {
     queryKey: ["/api/users"],
   });
   const systemUsers = usersData?.users || [];
+
+  const { data: followupReportFilters } = useQuery<{ cities: string[] }>({
+    queryKey: ["/api/lead-manager/followup-report/filters"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/lead-manager/followup-report/filters");
+      if (!res.ok) throw new Error("Failed to load city list");
+      return res.json();
+    },
+  });
+  const followupCityOptions = followupReportFilters?.cities ?? [];
+
+  const { data: followupReportData, isFetching: isFollowupReportLoading } = useQuery<{
+    rows: Array<{
+      person: string;
+      city: string;
+      leads: number;
+      follow: number;
+      notFollow: number;
+      startDate: string;
+      endDate: string;
+    }>;
+    total: number;
+  }>({
+    queryKey: ["/api/lead-manager/followup-report", frApplied, frUserId, frCity, frSource, frStart, frEnd],
+    enabled: frApplied && !!frStart && !!frEnd,
+    queryFn: async () => {
+      const params = new URLSearchParams({ startDate: frStart, endDate: frEnd });
+      if (frUserId) params.set("userId", frUserId);
+      if (frCity.trim() && frCity.trim().toLowerCase() !== "all") params.set("city", frCity.trim());
+      if (frSource.trim() && frSource.trim().toLowerCase() !== "all") params.set("source", frSource.trim());
+      const res = await apiRequest("GET", `/api/lead-manager/followup-report?${params}`);
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || "Failed to load report");
+      }
+      return res.json();
+    },
+  });
+  const followupReportRows = followupReportData?.rows ?? [];
+  const frTotalPages = Math.max(1, Math.ceil(followupReportRows.length / FR_PAGE_SIZE));
+  const frCurrentPage = Math.min(frPage, frTotalPages);
+  const pagedFollowupReportRows = followupReportRows.slice(
+    (frCurrentPage - 1) * FR_PAGE_SIZE,
+    frCurrentPage * FR_PAGE_SIZE,
+  );
+
+  const handleDownloadLeadTemplate = async () => {
+    try {
+      await downloadAuthedFile("/api/leads/template", "lead-import-template.xlsx");
+      toast({ title: "Downloaded", description: "Lead import template saved." });
+    } catch (err: any) {
+      toast({
+        title: "Download failed",
+        description: err?.message || "Could not download template. Please sign in and try again.",
+        variant: "destructive",
+      });
+    }
+  };
 
   const { data: duplicateData, refetch: checkDuplicates, isFetching: isCheckingDuplicates } = useQuery({
     queryKey: ["/api/check-duplicate", dupCompany, dupEmail],
@@ -254,7 +389,8 @@ export default function LeadManagerDashboard() {
     },
     onSuccess: () => {
       toast({ title: "Success", description: "Customer created successfully." });
-      queryClient.invalidateQueries({ queryKey: ["/api/customers?pageSize=1000"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/customers", "lead-manager-pipeline"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/customers", "marketing-manager-leads-on-lm-dashboard"] });
       queryClient.invalidateQueries({ queryKey: ["/api/dashboard/followups?pageSize=50"] });
       setCurrentView("dashboard");
     },
@@ -308,7 +444,8 @@ export default function LeadManagerDashboard() {
     },
     onSuccess: () => {
       toast({ title: "Success", description: "UAE customer created successfully." });
-      queryClient.invalidateQueries({ queryKey: ["/api/customers?pageSize=1000"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/customers", "lead-manager-pipeline"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/customers", "marketing-manager-leads-on-lm-dashboard"] });
       setUaeCustomerData({ companyName: "", companyType: "", city: "", landline: "", mobile: "", title: "", personName: "", personalMobile: "", website: "", email: "", address: "", googleMap: "" });
       setCurrentView("dashboard");
     },
@@ -352,10 +489,10 @@ export default function LeadManagerDashboard() {
     return start;
   }, [topSellingFilter]);
 
-  const topSellingLeads = useMemo(
-    () => allLeads.filter((l: any) => l.createdAt && new Date(l.createdAt) >= topSellingPeriodStart),
-    [allLeads, topSellingPeriodStart]
-  );
+  const topSellingLeads = useMemo(() => {
+    if (topSellingFilter === "TD") return todayPipelineLeads;
+    return leadPipelineLeads.filter((l: any) => l.createdAt && new Date(l.createdAt) >= topSellingPeriodStart);
+  }, [leadPipelineLeads, todayPipelineLeads, topSellingPeriodStart, topSellingFilter]);
 
   const totalLeadsCount = topSellingLeads.length;
   const distributedLeadsCount = topSellingLeads.filter((l: any) => l.ownerUserId).length;
@@ -611,68 +748,117 @@ export default function LeadManagerDashboard() {
           <div className="grid grid-cols-1 md:grid-cols-5 gap-4">
             <div className="space-y-1.5">
               <label className="text-[12px] font-bold text-slate-700 dark:text-zinc-400">Select User</label>
-              <div className="relative"><select className="w-full h-10 border border-slate-200 rounded px-3 text-sm appearance-none outline-none bg-white dark:bg-zinc-900 dark:border-zinc-800"><option>Choose...</option></select><ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" /></div>
+              <RoleGroupedUserSelect
+                users={systemUsers}
+                value={frUserId}
+                onChange={(val) => setFrUserId(val)}
+                placeholder="All users"
+                className="h-10 text-sm"
+                extraOptions={[{ value: "", label: "All users" }]}
+              />
             </div>
             <div className="space-y-1.5">
               <label className="text-[12px] font-bold text-slate-700 dark:text-zinc-400">Select City</label>
-              <div className="relative"><select className="w-full h-10 border border-slate-200 rounded px-3 text-sm appearance-none outline-none bg-white dark:bg-zinc-900 dark:border-zinc-800"><option>Choose...</option></select><ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" /></div>
+              <div className="relative">
+                <select
+                  value={frCity}
+                  onChange={(e) => setFrCity(e.target.value)}
+                  className="w-full h-10 border border-slate-200 rounded px-3 text-sm appearance-none outline-none bg-white dark:bg-zinc-900 dark:border-zinc-800 pr-9"
+                >
+                  <option value="">All</option>
+                  {followupCityOptions.map((city) => (
+                    <option key={city} value={city}>
+                      {city}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 pointer-events-none" />
+              </div>
             </div>
             <div className="space-y-1.5">
               <label className="text-[12px] font-bold text-slate-700 dark:text-zinc-400">Source</label>
-              <div className="relative"><select className="w-full h-10 border border-slate-200 rounded px-3 text-sm appearance-none outline-none bg-white dark:bg-zinc-900 dark:border-zinc-800"><option>All</option></select><ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" /></div>
+              <LeadSourceSelect
+                value={frSource}
+                onChange={setFrSource}
+                placeholder="All"
+                includeAll
+                allLabel="All"
+                className="h-10 text-sm"
+              />
             </div>
             <div className="space-y-1.5">
               <label className="text-[12px] font-bold text-slate-700 dark:text-zinc-400">Start Date</label>
-              <Input type="date" className="h-10 border-slate-200 rounded text-sm dark:border-zinc-800" />
+              <Input type="date" value={frStart} onChange={(e) => setFrStart(e.target.value)} className="h-10 border-slate-200 rounded text-sm dark:border-zinc-800" />
             </div>
             <div className="space-y-1.5">
               <label className="text-[12px] font-bold text-slate-700 dark:text-zinc-400">End Date</label>
-              <Input type="date" className="h-10 border-slate-200 rounded text-sm dark:border-zinc-800" />
+              <Input type="date" value={frEnd} onChange={(e) => setFrEnd(e.target.value)} className="h-10 border-slate-200 rounded text-sm dark:border-zinc-800" />
             </div>
           </div>
           <div className="mt-4 flex gap-2">
-            <Button className="bg-[#008d4c] hover:bg-[#00733e] text-white font-bold h-10 px-8 rounded border-none">View</Button>
+            <Button
+              className="bg-[#008d4c] hover:bg-[#00733e] text-white font-bold h-10 px-8 rounded border-none"
+              disabled={!frStart || !frEnd || isFollowupReportLoading}
+              onClick={() => {
+                setFrPage(1);
+                setFrApplied(true);
+              }}
+            >
+              {isFollowupReportLoading ? "Loading..." : "View"}
+            </Button>
             <Button onClick={() => setCurrentView("dashboard")} variant="ghost" className="text-slate-400 font-bold">Back</Button>
           </div>
         </Card>
         <Card className="border-none shadow-sm rounded-lg bg-white overflow-hidden dark:bg-zinc-900">
           <CardHeader className="py-2.5 px-4 border-b"><CardTitle className="text-[13px] font-bold text-slate-700 dark:text-zinc-400">GM View</CardTitle></CardHeader>
           <CardContent className="p-4 pt-6 text-[12px]">
-            <div className="flex justify-between items-center mb-4">
-              <div className="flex items-center gap-2">
-                Show
-                <div className="relative inline-block"><select className="h-7 border border-slate-200 rounded px-2 text-xs font-bold appearance-none outline-none w-14 dark:border-zinc-800"><option>10</option><option>25</option></select><ChevronDown className="absolute right-1.5 top-1/2 -translate-y-1/2 w-3 h-3 text-slate-400" /></div>
-                entries
-              </div>
-              <div className="flex items-center gap-2">Search: <Input className="h-8 w-48 border-slate-200 dark:border-zinc-800" /></div>
-            </div>
             <Table>
               <TableHeader className="bg-[#e2f3ee] dark:bg-zinc-900">
                 <TableRow className="h-10 hover:bg-transparent">
-                  {["#", "Person", "City", "Leads", "Follow", "Not Follow", "Start Date", "End Date"].map(h => (
+                  {["#", "Person", "City", "Leads", "Follow", "Not Follow", "Start Date", "End Date"].map((h) => (
                     <TableHead key={h} className="font-bold text-slate-800 h-10 px-4 whitespace-nowrap dark:text-zinc-100">{h}</TableHead>
                   ))}
                 </TableRow>
               </TableHeader>
               <TableBody>
-                <TableRow className="hover:bg-slate-50 dark:hover:bg-zinc-800">
-                  <TableCell className="px-4 py-3">1</TableCell>
-                  <TableCell className="px-4 py-3">Dumy</TableCell>
-                  <TableCell className="px-4 py-3">Sialkot</TableCell>
-                  <TableCell className="px-4 py-3">100</TableCell>
-                  <TableCell className="px-4 py-3">50</TableCell>
-                  <TableCell className="px-4 py-3">50</TableCell>
-                  <TableCell className="px-4 py-3">01/01/2025</TableCell>
-                  <TableCell className="px-4 py-3 text-[#00a65a] font-bold dark:text-zinc-400">01/01/2025</TableCell>
-                </TableRow>
+                {!frApplied ? (
+                  <TableRow>
+                    <TableCell colSpan={8} className="px-4 py-8 text-center text-slate-500">Select dates and click View.</TableCell>
+                  </TableRow>
+                ) : isFollowupReportLoading ? (
+                  <TableRow>
+                    <TableCell colSpan={8} className="px-4 py-8 text-center text-slate-500">Loading report...</TableCell>
+                  </TableRow>
+                ) : followupReportRows.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={8} className="px-4 py-8 text-center text-slate-500">No records for this filter.</TableCell>
+                  </TableRow>
+                ) : (
+                  pagedFollowupReportRows.map((row, idx) => (
+                    <TableRow key={`${row.person}-${idx}`} className="hover:bg-slate-50 dark:hover:bg-zinc-800">
+                      <TableCell className="px-4 py-3">{(frCurrentPage - 1) * FR_PAGE_SIZE + idx + 1}</TableCell>
+                      <TableCell className="px-4 py-3">{row.person}</TableCell>
+                      <TableCell className="px-4 py-3">{row.city}</TableCell>
+                      <TableCell className="px-4 py-3">{row.leads}</TableCell>
+                      <TableCell className="px-4 py-3">{row.follow}</TableCell>
+                      <TableCell className="px-4 py-3">{row.notFollow}</TableCell>
+                      <TableCell className="px-4 py-3">{row.startDate}</TableCell>
+                      <TableCell className="px-4 py-3 text-[#00a65a] font-bold dark:text-zinc-400">{row.endDate}</TableCell>
+                    </TableRow>
+                  ))
+                )}
               </TableBody>
             </Table>
             <div className="mt-4 flex flex-col md:flex-row md:items-center justify-between gap-4 pt-4 border-t">
-              <p className="text-[12px] text-slate-500 dark:text-zinc-400">Showing 1 to 1 of 1 entries</p>
+              <p className="text-[12px] text-slate-500 dark:text-zinc-400">
+                {followupReportRows.length === 0
+                  ? "Showing 0 entries"
+                  : `Showing ${(frCurrentPage - 1) * FR_PAGE_SIZE + 1} to ${Math.min(frCurrentPage * FR_PAGE_SIZE, followupReportRows.length)} of ${followupReportRows.length} entries`}
+              </p>
               <div className="flex">
-                <Button variant="outline" className="h-9 rounded-l px-4 text-xs font-bold text-slate-400">Previous</Button>
-                <Button className="h-9 bg-[#008d4c] text-white border-none px-4 text-xs font-bold">1</Button>
-                <Button variant="outline" className="h-9 rounded-r px-4 text-xs font-bold text-slate-400 border-l-0">Next</Button>
+                <Button variant="outline" className="h-9 rounded-l px-4 text-xs font-bold text-slate-400" disabled={frCurrentPage <= 1} onClick={() => setFrPage((p) => Math.max(1, p - 1))}>Previous</Button>
+                <Button className="h-9 bg-[#008d4c] text-white border-none px-4 text-xs font-bold">{frCurrentPage}</Button>
+                <Button variant="outline" className="h-9 rounded-r px-4 text-xs font-bold text-slate-400 border-l-0" disabled={frCurrentPage >= frTotalPages} onClick={() => setFrPage((p) => Math.min(frTotalPages, p + 1))}>Next</Button>
               </div>
             </div>
           </CardContent>
@@ -991,17 +1177,23 @@ export default function LeadManagerDashboard() {
               <div className="flex items-center gap-3 rounded-[18px] bg-[#f6faf8] p-2 dark:bg-zinc-900">
                 <button
                   type="button"
-                  onClick={() => setFollowActiveTab("follow")}
+                  onClick={() => {
+                    setFollowActiveTab("follow");
+                    setFollowQueuePage(1);
+                  }}
                   className={followActiveTab === "follow" ? "h-11 rounded-[14px] bg-[#00a65a] px-8 text-[14px] font-bold text-white shadow-[0_12px_24px_rgba(0,166,90,0.22)]" : "h-11 rounded-[14px] px-7 text-[14px] font-semibold text-slate-600 dark:text-slate-300 transition-colors hover:text-slate-800 dark:text-slate-200"}
                 >
-                  Today Follow
+                  Today Leads
                 </button>
                 <button
                   type="button"
-                  onClick={() => setFollowActiveTab("distribute")}
+                  onClick={() => {
+                    setFollowActiveTab("distribute");
+                    setFollowQueuePage(1);
+                  }}
                   className={followActiveTab === "distribute" ? "h-11 rounded-[14px] bg-[#00a65a] px-8 text-[14px] font-bold text-white shadow-[0_12px_24px_rgba(0,166,90,0.22)]" : "h-11 rounded-[14px] px-7 text-[14px] font-semibold text-slate-600 dark:text-slate-300 transition-colors hover:text-slate-800 dark:text-slate-200"}
                 >
-                  Distribute
+                  Distribute Old Leads
                 </button>
               </div>
               </div>
@@ -1010,58 +1202,127 @@ export default function LeadManagerDashboard() {
               <div className="overflow-hidden rounded-[18px] border border-slate-100 dark:border-zinc-800">
               <Table>
                 <TableHeader className="bg-[#f7faf9] dark:bg-zinc-900">
-                  <TableRow className="h-12 hover:bg-transparent">{["No#", "Company", "Follow", "Method", "Time"].map(h => ( <TableHead key={h} className="h-12 text-[13px] font-bold text-slate-700 dark:text-zinc-400">{h}</TableHead> ))}</TableRow>
+                  <TableRow className="h-12 hover:bg-transparent">
+                    {(followActiveTab === "follow"
+                      ? ["No#", "Company", "Follow", "Source / Method", "Time", "Action"]
+                      : ["No#", "Company", "Follow", "Transfer To User", "Assigned / Date", "Action"]
+                    ).map((h) => (
+                      <TableHead key={h} className="h-12 text-[13px] font-bold text-slate-700 dark:text-zinc-400">
+                        {h}
+                      </TableHead>
+                    ))}
+                  </TableRow>
                 </TableHeader>
                 <TableBody>
                   {isLoadingCustomers ? (
                     <TableRow>
-                      <TableCell colSpan={5} className="text-center py-6 text-slate-500 font-bold dark:text-zinc-400">Loading Queue...</TableCell>
+                      <TableCell colSpan={6} className="text-center py-6 text-slate-500 font-bold dark:text-zinc-400">Loading Queue...</TableCell>
                     </TableRow>
-                  ) : (followActiveTab === "follow" ? followLeadItems.filter((l: any) => l.ownerUserId) : followLeadItems.filter((l: any) => !l.ownerUserId)).length === 0 ? (
+                  ) : activeFollowQueueLeads.length === 0 ? (
                     <TableRow>
-                      <TableCell colSpan={5} className="text-center py-6 text-slate-500 font-bold dark:text-zinc-400">No leads in queue.</TableCell>
+                      <TableCell colSpan={6} className="text-center py-6 text-slate-500 font-bold dark:text-zinc-400">
+                        {followActiveTab === "follow" ? "No leads added today." : "No older leads to distribute."}
+                      </TableCell>
                     </TableRow>
                   ) : (
-                    (followActiveTab === "follow" ? followLeadItems.filter((l: any) => l.ownerUserId) : followLeadItems.filter((l: any) => !l.ownerUserId)).slice(0, 10).map((lead: any, i: number) => (
+                    pagedFollowQueueLeads.map((lead: any, i: number) => (
                       <TableRow key={lead.id} className="hover:bg-slate-50 border-b border-slate-100 text-slate-600 dark:hover:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-800">
-                        <TableCell className="px-4 py-3 text-[13px]">{i + 1}</TableCell>
+                        <TableCell className="px-4 py-3 text-[13px]">
+                          {(currentFollowQueuePage - 1) * FOLLOW_QUEUE_PAGE_SIZE + i + 1}
+                        </TableCell>
                         <TableCell className="px-4 py-3 text-[13px] text-[#00a65a] font-bold dark:text-zinc-400">{lead.companyName}</TableCell>
-                        <TableCell className="px-4 py-3 text-[13px]">{followActiveTab === "follow" ? "Follow Up" : "Initial Contact"}</TableCell>
+                        <TableCell className="px-4 py-3 text-[13px]">{followActiveTab === "follow" ? "Today Leads" : "Old Lead"}</TableCell>
                         {followActiveTab === "distribute" ? (
                           <TableCell className="px-4 py-3 text-[13px]">
-                            <div className="flex items-center gap-2">
-                              <select 
-                                  className="h-8 border border-slate-200 rounded text-xs px-2 w-[160px] outline-none dark:border-zinc-800"
-                                  value={assigningUserId[lead.id] || ""}
-                                  onChange={e => setAssigningUserId({ ...assigningUserId, [lead.id]: e.target.value })}
-                                >
-                                  <option value="">Select Exec</option>
-                                  <optgroup label="Sales Executives">
-                                    {systemUsers.filter((u: any) => u.role === "sales_executive" && !u.isDeactive).map((u: any) => <option key={u.id} value={u.id}>{u.fullName}</option>)}
-                                  </optgroup>
-                                  <optgroup label="Service Executives">
-                                    {systemUsers.filter((u: any) => u.role === "service_executive" && !u.isDeactive).map((u: any) => <option key={u.id} value={u.id}>{u.fullName}</option>)}
-                                  </optgroup>
-                                </select>
+                            <div className="flex min-w-[280px] flex-col gap-2 sm:flex-row sm:items-center">
+                              <RoleGroupedUserSelect
+                                users={systemUsers}
+                                value={assigningUserId[lead.id] || lead.ownerUserId || ""}
+                                onChange={(val) => setAssigningUserId({ ...assigningUserId, [lead.id]: val })}
+                                placeholder="Select user..."
+                                className="h-9 w-full min-w-[200px] text-xs"
+                                searchPlaceholder="Search user..."
+                                popoverContentClassName="z-[200]"
+                              />
                               <Button 
                                 size="sm" 
-                                className="h-8 bg-[#00a65a] hover:bg-[#008d4c] text-white text-xs font-bold"
+                                className="h-9 shrink-0 bg-[#00a65a] hover:bg-[#008d4c] text-white text-xs font-bold"
                                 onClick={() => handleAssign(lead.id)}
                                 disabled={assignLeadMutation.isPending}
                               >
-                                Assign
+                                Transfer
                               </Button>
                             </div>
                           </TableCell>
                         ) : (
-                          <TableCell className="px-4 py-3 text-[13px]">{lead.phone ? "Phone Call" : "Email"}</TableCell>
+                          <TableCell className="px-4 py-3 text-[13px]">{lead.source || (lead.phone ? "Phone" : "Email")}</TableCell>
                         )}
-                        <TableCell className="px-4 py-3 text-[13px]">{new Date(lead.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</TableCell>
+                        <TableCell className="px-4 py-3 text-[13px]">
+                          {followActiveTab === "distribute" ? (
+                            <div>
+                              <div className="font-semibold text-slate-600 dark:text-zinc-300">
+                                {resolveUserDisplayName(systemUsers, lead.ownerUserId)}
+                              </div>
+                              <div className="text-[11px] text-slate-400">
+                                {new Date(lead.createdAt).toLocaleDateString()}
+                              </div>
+                            </div>
+                          ) : (
+                            new Date(lead.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+                          )}
+                        </TableCell>
+                        <TableCell className="px-4 py-3 text-[13px]">
+                          <Button
+                            type="button"
+                            variant="outline"
+                            onClick={() => openLeadMoveModal(lead.id)}
+                            className="h-9 rounded-xl border-emerald-500 text-emerald-600 font-bold hover:bg-emerald-50 text-[11px] px-3 gap-1.5 dark:hover:bg-emerald-950"
+                          >
+                            <ArrowRightLeft className="h-3.5 w-3.5" />
+                            Move
+                          </Button>
+                        </TableCell>
                       </TableRow>
                     ))
                   )}
                 </TableBody>
               </Table>
+              </div>
+              <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <p className="text-[13px] text-slate-500 dark:text-zinc-400">
+                  {activeFollowQueueLeads.length === 0
+                    ? "Showing 0 entries"
+                    : `Showing ${(currentFollowQueuePage - 1) * FOLLOW_QUEUE_PAGE_SIZE + 1} to ${Math.min(
+                        currentFollowQueuePage * FOLLOW_QUEUE_PAGE_SIZE,
+                        activeFollowQueueLeads.length,
+                      )} of ${activeFollowQueueLeads.length} entries`}
+                </p>
+                <div className="flex overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-zinc-800 dark:bg-zinc-900">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    className="h-10 rounded-none px-5 text-slate-400 disabled:opacity-40"
+                    disabled={currentFollowQueuePage <= 1}
+                    onClick={() => setFollowQueuePage((p) => Math.max(1, p - 1))}
+                  >
+                    Previous
+                  </Button>
+                  <Button
+                    type="button"
+                    className="h-10 rounded-none border-none bg-[#008d4c] px-4 text-white hover:bg-[#00733e]"
+                  >
+                    {currentFollowQueuePage}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    className="h-10 rounded-none px-5 text-slate-400 disabled:opacity-40"
+                    disabled={currentFollowQueuePage >= followQueueTotalPages}
+                    onClick={() => setFollowQueuePage((p) => Math.min(followQueueTotalPages, p + 1))}
+                  >
+                    Next
+                  </Button>
+                </div>
               </div>
              </CardContent>
            </Card>
@@ -1204,9 +1465,9 @@ export default function LeadManagerDashboard() {
              <CardContent className="p-5 flex items-center gap-4 bg-[linear-gradient(180deg,#fbfcff_0%,#f8fbff_100%)] dark:bg-[linear-gradient(180deg,#27272a_0%,#1c1c1f_100%)]">
                <div className="w-12 h-12 bg-blue-100 text-blue-500 rounded-full flex items-center justify-center font-bold text-lg">X</div>
                <div className="flex-1 min-w-0"><p className="text-[14px] font-bold text-slate-800 dark:text-zinc-100">Template.xlsx</p><p className="text-[12px] text-slate-400">Size : 133 KB</p></div>
-               <a href="/api/leads/template" download="Template.xlsx" title="Download Template">
+               <button type="button" onClick={() => void handleDownloadLeadTemplate()} title="Download Template" className="rounded p-1">
                  <Download className="w-4 h-4 text-slate-400 hover:text-emerald-600 cursor-pointer transition-colors" />
-               </a>
+               </button>
              </CardContent>
            </Card>
 
@@ -1272,10 +1533,10 @@ export default function LeadManagerDashboard() {
                   <TableBody>
                     {isLoadingCustomers ? (
                       <TableRow><TableCell colSpan={5} className="text-center py-4 text-slate-500 dark:text-zinc-400">Loading leads...</TableCell></TableRow>
-                    ) : allLeads.slice(0, 2).length === 0 ? (
+                    ) : todayPipelineLeads.length === 0 ? (
                       <TableRow><TableCell colSpan={5} className="text-center py-4 text-slate-500 dark:text-zinc-400">No leads added today.</TableCell></TableRow>
                     ) : (
-                      allLeads.slice(0, 2).map((lead: any) => (
+                      todayPipelineLeads.slice(0, 20).map((lead: any) => (
                         <TableRow key={lead.id} className="hover:bg-slate-50 border-b border-slate-100 dark:hover:bg-zinc-800 dark:border-zinc-800">
                            <TableCell className="px-4 py-3 text-[13px] text-[#00a65a] font-bold dark:text-zinc-400">{lead.companyName}</TableCell>
                            <TableCell className="px-4 py-3 text-[13px] text-slate-600 dark:text-zinc-300">{lead.source || "-"}</TableCell>
@@ -1353,21 +1614,7 @@ export default function LeadManagerDashboard() {
             <div className="px-6 py-6 space-y-5">
               <div className="space-y-2">
                 <label className="text-[13px] font-bold text-slate-700 dark:text-zinc-400">Source</label>
-                <div className="relative">
-                  <select
-                    value={uploadSource}
-                    onChange={(e) => setUploadSource(e.target.value)}
-                    className="w-full h-11 border border-slate-200 rounded-lg px-3 text-sm appearance-none outline-none bg-white text-slate-500 dark:bg-zinc-900 dark:text-zinc-400 dark:border-zinc-800"
-                  >
-                    <option value="">Choose...</option>
-                    <option>LinkedIn</option>
-                    <option>Facebook</option>
-                    <option>Walk-in</option>
-                    <option>Cold Call</option>
-                    <option>Referral</option>
-                  </select>
-                  <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 pointer-events-none" />
-                </div>
+                <LeadSourceSelect value={uploadSource} onChange={setUploadSource} />
               </div>
               <div className="space-y-2">
                 <label className="text-[13px] font-bold text-slate-700 dark:text-zinc-400">File</label>
@@ -1394,7 +1641,7 @@ export default function LeadManagerDashboard() {
             <Button variant="ghost" className="absolute right-4 top-4 h-8 w-8 p-0 text-slate-400 hover:text-slate-600 rounded-full" onClick={() => setTransferModalLeadId(null)}>
               <X className="h-4 w-4" />
             </Button>
-            <h2 className="text-[20px] font-bold text-[#243b53] mb-6 dark:text-zinc-100">Transfer Lead</h2>
+            <h2 className="text-[20px] font-bold text-[#243b53] mb-6 dark:text-zinc-100">Move Lead</h2>
             
             <div className="space-y-5">
               <div>
@@ -1421,13 +1668,14 @@ export default function LeadManagerDashboard() {
                   {transferType === "user" ? (
                     <>
                       <RoleGroupedUserSelect
-                        grouped={false}
-                        users={systemUsers.filter((u: any) => u.role === "sales_executive")}
+                        users={systemUsers}
                         value={transferTarget}
-                        onChange={setTransferTarget}
-                        getLabel={(u) => `${u.fullName} (${u.email})`}
-                        placeholder="Choose a user..."
-                        className="w-full bg-slate-50 border-slate-200 h-11 text-[13px] font-medium rounded-xl px-4 shadow-sm dark:bg-zinc-900 dark:border-zinc-800"
+                        onChange={(val) => setTransferTarget(val)}
+                        getLabel={(u) => `${u.fullName || u.name || ""}${u.email ? ` (${u.email})` : ""}`}
+                        placeholder="Search user..."
+                        searchPlaceholder="Search user..."
+                        className="h-11 w-full text-[13px]"
+                        popoverContentClassName="z-[200]"
                       />
                     </>
                   ) : transferType === "city" ? (
@@ -1468,7 +1716,7 @@ export default function LeadManagerDashboard() {
                   disabled={!transferTarget || transferLeadMutation.isPending} 
                   className="w-full h-11 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl shadow-sm transition-all active:scale-[0.98]"
                 >
-                  {transferLeadMutation.isPending ? "Transferring..." : "Confirm Transfer"}
+                  {transferLeadMutation.isPending ? "Moving..." : "Confirm Move"}
                 </Button>
               </div>
             </div>

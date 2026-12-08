@@ -1,4 +1,5 @@
 import React from "react";
+import { DocumentTermsList, SupportAppBanner, hasDomainHostingItem } from "@/components/invoice/DocumentTermsBlock";
 import { format } from "date-fns";
 import { cn } from "@/lib/utils";
 
@@ -34,6 +35,8 @@ interface InvoiceReceiptProps {
     };
     onClose?: () => void;
     hideButtons?: boolean;
+    /** Same template for quotations: changes the number label, title and footer. */
+    documentType?: "invoice" | "quotation";
 }
 
 const stripAlibabaSuffix = (text: string | null | undefined): string => {
@@ -59,7 +62,8 @@ const formatInvoiceNo = (invNum: string | null | undefined): string => {
     return String(1000 + (sum % 9000));
 };
 
-export function InvoiceReceipt({ invoiceData, onClose, hideButtons }: InvoiceReceiptProps) {
+export function InvoiceReceipt({ invoiceData, onClose, hideButtons, documentType = "invoice" }: InvoiceReceiptProps) {
+    const docLabel = documentType === "quotation" ? "Quotation" : "Invoice";
     return (
         <div className="invoice-print-container bg-white p-5 max-w-3xl mx-auto shadow-lg border rounded-lg overflow-hidden font-sans dark:bg-zinc-900">
             <div className="flex justify-between items-start mb-6 gap-4">
@@ -74,7 +78,7 @@ export function InvoiceReceipt({ invoiceData, onClose, hideButtons }: InvoiceRec
                     />
                 </div>
                 <div className="text-right text-[12px] text-gray-800 font-medium dark:text-zinc-300 whitespace-nowrap pt-1">
-                    <p><span className="font-bold">Invoice No:</span> {formatInvoiceNo(invoiceData.invoiceNumber)}</p>
+                    <p><span className="font-bold">{docLabel} No:</span> {formatInvoiceNo(invoiceData.invoiceNumber)}</p>
                     <p><span className="font-bold">Date:</span> {format(invoiceData.date, "yyyy-MM-dd HH:mm:ss")}</p>
                 </div>
             </div>
@@ -82,7 +86,7 @@ export function InvoiceReceipt({ invoiceData, onClose, hideButtons }: InvoiceRec
             {/* Invoice Header Section */}
             <div className="flex items-center gap-3 mb-4">
                 <div className="flex-1 h-6 bg-[#00a65a]"></div>
-                <h2 className="text-2xl font-black text-gray-800 tracking-wider uppercase dark:text-zinc-100">Invoice</h2>
+                <h2 className="text-2xl font-black text-gray-800 tracking-wider uppercase dark:text-zinc-100">{docLabel}</h2>
                 <div className="flex-1 h-6 bg-[#00a65a]"></div>
             </div>
 
@@ -136,8 +140,11 @@ export function InvoiceReceipt({ invoiceData, onClose, hideButtons }: InvoiceRec
                 </tbody>
             </table>
 
-            {/* Totals Section */}
-            <div className="flex flex-col items-end mb-10 space-y-1 pr-2">
+            {/* Support-app banner (left) and Totals (right), as in the old invoice; terms below,
+                only when the document has a domain / hosting / SSL item */}
+            <div className="mb-4 flex flex-col-reverse gap-6 sm:flex-row sm:items-start sm:justify-between">
+            <div className="min-w-0 flex-1"><SupportAppBanner /></div>
+            <div className="flex flex-col items-end space-y-1 pr-2">
                 <div className="flex justify-between w-40 text-[11px] font-bold text-gray-700 dark:text-zinc-400">
                     <span>Sub Total:</span>
                     <span>${invoiceData.subTotalUsd}</span>
@@ -159,11 +166,16 @@ export function InvoiceReceipt({ invoiceData, onClose, hideButtons }: InvoiceRec
                     <span className="text-[13px] font-black">{invoiceData.totalPkr} Pkr</span>
                 </div>
             </div>
+            </div>
+
+            {hasDomainHostingItem(invoiceData.items) && (
+                <DocumentTermsList className="mb-6 border-t border-gray-100 pt-3 dark:border-zinc-800" />
+            )}
 
             {/* Footer Section */}
             <div className="border-t-2 border-[#00a65a] pt-4 mt-8 flex flex-col items-center gap-1.5 dark:border-zinc-800">
                 <p className="text-[12px] font-black tracking-tight text-gray-800 dark:text-zinc-100">
-                    This Invoice Only For <span className="text-[#00a65a] dark:text-zinc-400">{stripAlibabaSuffix(invoiceData.to.name)}</span>. Copyright 2026 Reserved By Webexcels.
+                    This {docLabel} Only For <span className="text-[#00a65a] dark:text-zinc-400">{stripAlibabaSuffix(invoiceData.to.name)}</span>. Copyright 2026 Reserved By Webexcels.
                 </p>
                 {!hideButtons && (
                     <div className="flex gap-4 mt-4 no-print">

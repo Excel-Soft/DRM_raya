@@ -31,9 +31,10 @@ export async function setupVite(app: Express, server: Server) {
     configFile: false,
     customLogger: {
       ...viteLogger,
+      // Log only. Exiting here took the whole API down (PM2 restart) whenever an
+      // internet bot requested a strange URL (/.env, /api/v1/..., glob paths).
       error: (msg, options) => {
         viteLogger.error(msg, options);
-        process.exit(1);
       },
     },
     server: serverOptions,

@@ -10,7 +10,9 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
 import { Loader2, UserPlus, Pencil, Trash2, Shield, Settings, Users, Activity, Globe, MapPin, CheckCircle2, XCircle, Plus, Eye, EyeOff, ChevronsUpDown } from "lucide-react";
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, lazy, Suspense } from "react";
+import { StatCardsSkeleton } from "@/components/skeletons";
+const SystemMonitor = lazy(() => import("@/pages/super-admin/system-monitor"));
 import {
     Popover,
     PopoverContent,
@@ -533,7 +535,16 @@ export default function SuperAdminDashboard() {
                     <TabsTrigger value="overview">Overview</TabsTrigger>
                     <TabsTrigger value="users">User Management</TabsTrigger>
                     <TabsTrigger value="settings">System Settings</TabsTrigger>
+                    <TabsTrigger value="monitor">System Monitor</TabsTrigger>
                 </TabsList>
+
+                {activeTab === "monitor" && (
+                <TabsContent value="monitor" className="space-y-4">
+                    <Suspense fallback={<StatCardsSkeleton count={4} />}>
+                        <SystemMonitor />
+                    </Suspense>
+                </TabsContent>
+                )}
 
                 {activeTab === "overview" && (
                 <TabsContent value="overview" className="space-y-4">
