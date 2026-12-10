@@ -220,7 +220,7 @@ export function FollowCustomerServicesPanel({
                     return (
                       <div
                         key={sub.id}
-                        title={lock ? `Locked by ${lock.lockedByName} — already followed up on within the last 60 days` : undefined}
+                        title={lock ? "Locked — another user is working on this service (60 days)" : undefined}
                         className={`relative border rounded-md px-4 py-3 transition-all duration-200 ${
                           lock
                             ? "bg-slate-50 border-slate-200 opacity-60 dark:bg-zinc-900/40"
@@ -240,7 +240,7 @@ export function FollowCustomerServicesPanel({
                               <span className="font-medium whitespace-nowrap subServiceName">{sub.name}</span>
                               {lock && (
                                 <span className="inline-flex items-center gap-1 text-[11px] font-normal text-amber-600 dark:text-amber-500">
-                                  <Lock className="h-3 w-3" /> Locked by {lock.lockedByName}
+                                  <Lock className="h-3 w-3" /> Locked
                                 </span>
                               )}
                             </label>

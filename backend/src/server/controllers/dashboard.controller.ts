@@ -1,6 +1,7 @@
 import type { Express } from "express";
 import { z } from "zod";
 import { isManagerialRole, normalizeRole } from "../utils/role-utils";
+import { DEPARTMENT_TEAM_ROLES, listDepartmentTeamIds } from "../middleware/penalty-permission";
 import { shouldSoftFailDashboard } from "../utils/safe-dashboard-fallback";
 import { ROLES } from "../../shared/roles";
 import { pool, isDbAvailable, isNetworkOrDnsError, markDbUnavailable } from "../db";
@@ -249,6 +250,29 @@ function isManagerRole(roleId?: string | null) {
   return isManagerialRole(roleId);
 }
 
+/** Role keys for matching users.role, users.roles[], or comma-separated role_id (legacy ids). */
+function expandActivityRoleKeys(roleList: string[]): string[] {
+  const keys = new Set(roleList.map((r) => String(r).toLowerCase()));
+  if (
+    keys.has(ROLES.PRODUCT_POSTING_EXECUTIVE) ||
+    keys.has(ROLES.PRODUCT_POSTING_MANAGER) ||
+    keys.has("product_posting_manager")
+  ) {
+    ["product_posting_executive", "posting_executive", "posting_assistant_manager", "35", "36", "37"].forEach(
+      (k) => keys.add(k),
+    );
+  }
+  return Array.from(keys);
+}
+
+function userMatchesActivityRolesSql(paramIndex: number): string {
+  return `(
+    lower(coalesce(role, '')) = ANY($${paramIndex}::text[])
+    OR EXISTS (SELECT 1 FROM unnest(coalesce(roles, '{}'::text[])) AS x(v) WHERE lower(btrim(x.v)) = ANY($${paramIndex}::text[]))
+    OR EXISTS (SELECT 1 FROM unnest(string_to_array(coalesce(role_id, ''), ',')) AS r(v) WHERE lower(btrim(r.v)) = ANY($${paramIndex}::text[]))
+  )`;
+}
+
 export async function getDepartmentFilterUserIds(req: Express.Request | any): Promise<string[] | null> {
     const realRoleId = normalizeRole(req.user?.roleId);
     const activeRoleId = normalizeRole(req.user?.activeRoleId || req.user?.roleId);
@@ -259,6 +283,17 @@ export async function getDepartmentFilterUserIds(req: Express.Request | any): Pr
     // If active role is a global admin, return null (meaning NO FILTER, show all)
     if (isGlobalAdminActive) {
         return null;
+    }
+
+    // PP / D&D / SEO / IT / Software managers: role-based team (same as penalties / increment).
+    const teamRoleKeys = DEPARTMENT_TEAM_ROLES[activeRoleId];
+    if (isManager && teamRoleKeys) {
+        try {
+            const teamIds = await listDepartmentTeamIds(teamRoleKeys);
+            return Array.from(new Set([String(req.user.userId), ...teamIds]));
+        } catch {
+            return [String(req.user.userId)];
+        }
     }
 
     if (isManager) {
@@ -584,7 +619,7 @@ export class DashboardController {
       ).toLowerCase();
       let roleList = [...SALES_SERVICE_ROLES];
       if (activeRole.includes("product_posting") || activeRole.includes("posting_executive")) {
-        roleList = [ROLES.PRODUCT_POSTING_EXECUTIVE, ROLES.PRODUCT_POSTING_MANAGER];
+        roleList = [ROLES.PRODUCT_POSTING_EXECUTIVE, ROLES.PRODUCT_POSTING_MANAGER, "posting_assistant_manager"];
       } else if (activeRole.includes("seo_smm")) {
         roleList = [ROLES.SEO_SMM_EXECUTIVE, ROLES.SEO_SMM_MANAGER];
       }
@@ -669,7 +704,7 @@ export class DashboardController {
       const params: any[] = seesAll ? [from, to] : [from, to, req.user.userId];
       const filter = seesAll ? "" : ` and m.created_by = $3::uuid`;
 
-      const rows = await pool.query(
+      const teamRows = await pool.query(
         `
           select m.id,
                  m.start_time as starts_at,
@@ -693,7 +728,45 @@ export class DashboardController {
         params,
       );
 
-      const items = rows.rows.map((r) => {
+      const receptionParams: unknown[] = [pktDate];
+      let receptionAssigneeFilter = "";
+      if (!seesAll) {
+        receptionParams.push(req.user.userId);
+        receptionAssigneeFilter = " AND m.user_id = $2::uuid";
+      }
+      const receptionRows = await pool.query(
+        `
+          SELECT m.id,
+                 COALESCE(m.start_time, m.meeting_date) AS starts_at,
+                 m.end_time AS ends_at,
+                 m.status::text AS status,
+                 'Reception' AS location,
+                 COALESCE(
+                   NULLIF(TRIM(c.company_name), ''),
+                   NULLIF(TRIM(m.person_name), ''),
+                   TRIM(m.meeting_type),
+                   ''
+                 ) AS notes,
+                 m.user_id,
+                 COALESCE(u.full_name, u.name, u.username) AS user_name,
+                 u.email,
+                 COALESCE(hb.full_name, hb.name, hb.username) AS held_by
+            FROM drm.meetings m
+            LEFT JOIN drm.users u ON u.id = m.user_id
+            LEFT JOIN drm.users hb ON hb.id = m.created_by
+            LEFT JOIN drm.customers c ON c.id = m.company_id
+           WHERE m.person_type = 'user'
+             AND m.meeting_type IS DISTINCT FROM 'Team Meeting'
+             AND (m.meeting_date AT TIME ZONE 'Asia/Karachi')::date = $1::date
+             ${receptionAssigneeFilter}
+           ORDER BY COALESCE(m.start_time, m.meeting_date) DESC
+        `,
+        receptionParams,
+      );
+
+      const mergedRows = [...teamRows.rows, ...receptionRows.rows];
+
+      const items = mergedRows.map((r) => {
         const start = r.starts_at ? new Date(r.starts_at) : null;
         const end = r.ends_at ? new Date(r.ends_at) : null;
         const minutes =
@@ -1572,6 +1645,10 @@ export async function computeActivityRows(req: Request, roleList: string[]) {
   const userId = req.user.userId;
   const allowedUserIds = await getDepartmentFilterUserIds(req);
 
+  const ppOnlyContext =
+    roleList.length > 0 &&
+    roleList.every((r) => String(r).toLowerCase().includes("posting"));
+
   const activityParams: any[] = [from, to];
   let activityFilter = "";
   if (!isManager) {
@@ -1581,7 +1658,13 @@ export async function computeActivityRows(req: Request, roleList: string[]) {
     activityFilter = ` and f.assigned_to = ANY($${activityParams.length + 1}::uuid[])`;
     activityParams.push(allowedUserIds);
   }
-  const activityRows = await pool.query(
+
+  let activityRows: { rows: any[] } = { rows: [] };
+  let apptRows: { rows: any[] } = { rows: [] };
+  let gradeRows: { rows: any[] } = { rows: [] };
+
+  if (!ppOnlyContext) {
+  activityRows = await pool.query(
     `
       select f.assigned_to as user_id,
              coalesce(u.full_name, u.name, u.username) as name,
@@ -1645,7 +1728,7 @@ export async function computeActivityRows(req: Request, roleList: string[]) {
     customerFilter = ` and coalesce(c.owner_user_id::text, c.created_by::text) = $${customerParams.length + 1}::text`;
     customerParams.push(userId);
   }
-  const gradeRows = await pool.query(
+  gradeRows = await pool.query(
     `
       select coalesce(c.owner_user_id, c.created_by)::text as user_id, c.grade, count(*)::int as count
         from drm.customers c
@@ -1655,6 +1738,7 @@ export async function computeActivityRows(req: Request, roleList: string[]) {
     `,
     customerParams,
   );
+  }
 
   const apptMap = apptRows.rows.reduce<Record<string, { appointments: number; totalMinutes: number }>>((acc, row) => {
     const key = row.user_id ?? "unknown";
@@ -1710,7 +1794,14 @@ export async function computeActivityRows(req: Request, roleList: string[]) {
   // Fetch dynamic targets from DB to override default targets based on role
   let allDailyTargets: any[] = [];
   try {
-    const targetRes = await pool.query(`SELECT * FROM drm.target_system_daily_targets`);
+    const targetRes = ppOnlyContext
+      ? await pool.query(
+          `SELECT * FROM drm.target_system_daily_targets
+            WHERE lower(coalesce(role, '')) LIKE '%posting%'
+               OR lower(coalesce(method, '')) LIKE '%copy%'
+               OR lower(coalesce(method, '')) LIKE '%new%'`,
+        )
+      : await pool.query(`SELECT * FROM drm.target_system_daily_targets`);
     allDailyTargets = targetRes.rows;
   } catch (err) {
     console.error("Failed to fetch daily targets for dashboard", err);
@@ -1720,6 +1811,9 @@ export async function computeActivityRows(req: Request, roleList: string[]) {
   // every other role is filtered out at the source query, not hidden in the UI.
 
   // We need a way to look up roles for each user
+  const activityRoleKeys = expandActivityRoleKeys(roleList);
+  const isPpActivityContext = activityRoleKeys.some((k) => k.includes("posting"));
+
   let displayUsers: any[] = [];
   if (isManager && allowedUserIds) {
       // The manager's own id is always folded into allowedUserIds (for scoping the
@@ -1727,9 +1821,14 @@ export async function computeActivityRows(req: Request, roleList: string[]) {
       // own follow-ups here — this team matrix should only list direct reports, not
       // the manager's own (always-empty) row.
       const teamOnlyIds = allowedUserIds.filter((id) => id !== userId);
+      const roleMatch = userMatchesActivityRolesSql(2);
       const uRes = await pool.query(
-        `SELECT id::text as user_id, coalesce(full_name, name, username) as name, role, under_works FROM drm.users WHERE id = ANY($1::uuid[]) AND role = ANY($2::text[])`,
-        [teamOnlyIds.length ? teamOnlyIds : ["00000000-0000-0000-0000-000000000000"], roleList],
+        `SELECT id::text as user_id, coalesce(full_name, name, username) as name, coalesce(role, role_id) as role, under_works
+           FROM drm.users
+          WHERE id = ANY($1::uuid[])
+            AND coalesce(is_active, true) = true
+            AND ${roleMatch}`,
+        [teamOnlyIds.length ? teamOnlyIds : ["00000000-0000-0000-0000-000000000000"], activityRoleKeys],
       );
       displayUsers = uRes.rows;
   } else if (isManager && !allowedUserIds) {
@@ -1740,9 +1839,14 @@ export async function computeActivityRows(req: Request, roleList: string[]) {
       // must match or their rows get computed and then thrown away.
       // That's every manager's whole team, so list all real users —
       // narrowed to roleList.
+      const roleMatch = userMatchesActivityRolesSql(2);
       const uRes = await pool.query(
-        `SELECT id::text as user_id, coalesce(full_name, name, username) as name, role, under_works FROM drm.users WHERE id != $1::uuid AND role = ANY($2::text[])`,
-        [userId, roleList],
+        `SELECT id::text as user_id, coalesce(full_name, name, username) as name, coalesce(role, role_id) as role, under_works
+           FROM drm.users
+          WHERE id != $1::uuid
+            AND coalesce(is_active, true) = true
+            AND ${roleMatch}`,
+        [userId, activityRoleKeys],
       );
       displayUsers = uRes.rows;
   } else {
@@ -1752,6 +1856,14 @@ export async function computeActivityRows(req: Request, roleList: string[]) {
         [userId],
       );
       displayUsers = uRes.rows;
+  }
+
+  if (isPpActivityContext) {
+    displayUsers = displayUsers.filter((u) => {
+      const r = String(u.role || "").toLowerCase();
+      if (r === "37" || r === "36") return true;
+      return r.includes("executive") || (r.includes("assistant") && r.includes("posting"));
+    });
   }
 
   // under_works holds either the manager's user id or a non-uuid sentinel
@@ -1913,8 +2025,18 @@ export async function computeActivityRows(req: Request, roleList: string[]) {
     // Override with role-specific dynamic targets if available
     if (allDailyTargets.length > 0) {
         const roleTargets = allDailyTargets.filter((t) => {
-          const tr = String(t.role || "").toLowerCase();
-          return tr === userRole || tr === roleSlug || tr === rolePretty || tr.replace(/\s+/g, "_") === roleSlug;
+          const tr = String(t.role || "").toLowerCase().trim().replace(/\s+/g, "_");
+          const trSpaced = tr.replace(/_/g, " ");
+          const postingFamily =
+            roleSlug.includes("posting") && (tr.includes("posting") || tr === "posting_executive");
+          return (
+            tr === userRole ||
+            tr === roleSlug ||
+            tr === rolePretty.replace(/\s+/g, "_") ||
+            trSpaced === userRole ||
+            trSpaced === rolePretty ||
+            postingFamily
+          );
         });
         roleTargets.forEach(t => {
             const normMethod = (t.method || "").toLowerCase().replace(/[^a-z0-9]/g, '_');
@@ -1936,7 +2058,12 @@ export async function computeActivityRows(req: Request, roleList: string[]) {
         });
     }
 
-    const isProductPosting = userRole.includes("posting") || userRole.includes("product posting");
+    const isProductPosting =
+      userRole.includes("posting") ||
+      userRole.includes("product posting") ||
+      roleSlug === "37" ||
+      roleSlug === "36" ||
+      roleSlug === "35";
     const talkMinutes = Number(row.talk_minutes ?? 0);
     const userTimeMinutes = isProductPosting ? taskTimeMinutes : (appt.totalMinutes + talkMinutes);
 

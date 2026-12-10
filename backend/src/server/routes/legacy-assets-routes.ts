@@ -11,6 +11,8 @@
  *       <- http://webexcels.pk/drm/assets/images/user/
  *   GET /api/legacy-assets/expense-bill?f=<file>  Office Expense receipts (images + PDF)
  *       <- http://webexcels.pk/drm/assets/images/expense_bill/
+ *   GET /api/legacy-assets/martini-installment?f=<file>  Buyer-dollar martini installment proofs
+ *       <- http://webexcels.pk/drm/layouts/uploads/payment_screenshots/
  *
  * Public on purpose (registered BEFORE the /api auth middleware): <img>/<a> tags cannot
  * send the bearer token, and these are the same files the legacy site already serves
@@ -73,6 +75,17 @@ const FOLDERS: Record<string, LegacyFolder> = {
     ext: /\.(png|jpe?g|gif|webp|bmp|pdf)$/i,
     maxBytes: 30 * 1024 * 1024,
     okType: (t) => t.startsWith("image/") || t.startsWith("application/pdf") || t.startsWith("application/octet-stream"),
+  },
+  // Martini Status buyer-dollar installment screenshots (webxl_dollars_received_history_installment.image)
+  "martini-installment": {
+    baseUrl: (
+      process.env.LEGACY_MARTINI_INSTALLMENT_URL ||
+      "http://webexcels.pk/drm/layouts/uploads/payment_screenshots/"
+    ).replace(/\/?$/, "/"),
+    cacheDir: path.join(process.cwd(), "uploads", "legacy-martini-installment"),
+    ext: /\.(png|jpe?g|gif|webp|bmp|jfif)$/i,
+    maxBytes: 15 * 1024 * 1024,
+    okType: (t) => t.startsWith("image/") || t.startsWith("application/octet-stream"),
   },
 };
 

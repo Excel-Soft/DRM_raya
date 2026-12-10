@@ -97,6 +97,30 @@ async function resolveOldDrmTeam(req: Request): Promise<TeamMember[] | null> {
   return rows.map((r: any) => ({ id: String(r.id), name: String(r.name ?? "Unknown") }));
 }
 
+/**
+ * "Department" view of Team Performance (as shown on the old DRM screen): the
+ * team of the caller's own manager — everyone whose under_works equals the
+ * caller's under_works, in the caller's branch (the caller is included).
+ * Falls back to the caller's own team when the caller has no manager. Admin → null.
+ */
+async function resolveDeptTeam(req: Request): Promise<TeamMember[] | null> {
+  const activeRoleId = normalizeRole((req.user as any)?.activeRoleId || (req.user as any)?.roleId);
+  if (activeRoleId === ROLES.ADMIN) return null;
+  const callerId = String((req.user as any)?.userId ?? "");
+  const { rows } = await pool.query(
+    `SELECT u.id::text AS id, coalesce(nullif(u.full_name,''), nullif(u.name,''), u.username) AS name
+       FROM drm.users me
+       JOIN drm.users u ON u.under_works::text = me.under_works::text
+      WHERE me.id = $1::uuid AND coalesce(me.under_works::text, '') <> ''
+        AND coalesce(u.is_active, true) = true
+        AND (coalesce(me.branch,'') = '' OR coalesce(u.branch,'') = me.branch)
+      ORDER BY 2`,
+    [callerId],
+  );
+  if (rows.length === 0) return resolveOldDrmTeam(req);
+  return rows.map((r: any) => ({ id: String(r.id), name: String(r.name ?? "Unknown") }));
+}
+
 /** Team member list for per-person widgets (admin: every service_* user). */
 async function resolveTeamForList(req: Request): Promise<TeamMember[]> {
   const team = await resolveOldDrmTeam(req);
@@ -125,6 +149,7 @@ function pkToday(): string {
 }
 function oldDrmPeriodStart(periodRaw: string, opts: { todayOnlyForTD?: boolean } = {}): { start: string; days: number } {
   const period = String(periodRaw || "WC").toUpperCase();
+  if (period === "OVERALL" || period === "ALL") return { start: "2000-01-01", days: 99999 };
   const [y, m, d] = pkToday().split("-").map(Number);
   const base = new Date(Date.UTC(y, m - 1, d));
   let days = 7;
@@ -140,9 +165,10 @@ function oldDrmPeriodStart(periodRaw: string, opts: { todayOnlyForTD?: boolean }
 
 const GM_WITH_LEGACY_SQL = `
   SELECT g.id, g.created_by::text AS user_id, g.created_at,
-         coalesce(nullif(trim(v.renwal),''),
-                  CASE WHEN g.entry_type ~ '^[0-9]+$' THEN g.entry_type
-                       WHEN lower(coalesce(g.entry_type,'')) = 'new' THEN '1' END) AS renwal,
+         -- old DRM (MySQL) matched renwal = 0 for a blank renwal too
+         CASE WHEN v._legacy_pk IS NOT NULL THEN coalesce(nullif(trim(v.renwal),''), '0')
+              WHEN g.entry_type ~ '^[0-9]+$' THEN g.entry_type
+              WHEN lower(coalesce(g.entry_type,'')) = 'new' THEN '1' END AS renwal,
          coalesce(CASE WHEN v.price ~ '^-?[0-9.]+$' THEN v.price::numeric END,
                   g.final_order_usd, g.package_price_usd, g.amount_usd, 0)::float AS price,
          coalesce(nullif(v.package,''), g.package_type) AS package
@@ -172,7 +198,8 @@ export function registerServiceManagerRoutes(app: Express) {
       // Date-level window like old DRM (open-ended up to now).
       const { start: from } = oldDrmPeriodStart(String(req.query.period ?? "WC"));
       const to = "9999-12-31";
-      const team = await resolveOldDrmTeam(req);
+      const scope = String(req.query.scope ?? "team").toLowerCase() === "dept" ? "dept" : "team";
+      const team = scope === "dept" ? await resolveDeptTeam(req) : await resolveOldDrmTeam(req);
       const ids = team ? team.map((t) => t.id) : null;
       const names = team ? team.map((t) => t.name) : null;
       if (ids && ids.length === 0) {
@@ -181,11 +208,35 @@ export function registerServiceManagerRoutes(app: Express) {
           cards: { totalRevenue: zero, new: zero, renew: zero, expire: zero, vm: zero, kwa: zero, psa: zero, sponsorBrand: zero } });
       }
 
+      // Old DRM (func.php team cards): verify_gm.user_id = the owner (sales
+      // person), not who typed the entry, and DATE(verify_gm.create_date) —
+      // which the old DRM moves forward on renewal — so migrated rows use the
+      // legacy create_date; rows made in the new app use created_at.
       const gmParams: any[] = [from, to];
       let gmScope = "";
-      if (ids) { gmParams.push(ids); gmScope = ` AND g.created_by::text = ANY($3::text[])`; }
+      if (ids) { gmParams.push(ids); gmScope = ` AND coalesce(g.sales_person_id, g.created_by)::text = ANY($3::text[])`; }
       const gm = await pool.query(
-        `WITH gm AS (${GM_WITH_LEGACY_SQL} AND g.created_at >= $1::date AND g.created_at < ($2::date + 1) ${gmScope})
+        `WITH base AS (
+           SELECT g.id, g.created_at, g.entry_type, g.package_type, g.final_order_usd, g.package_price_usd, g.amount_usd,
+                  -- text 'YYYY-MM-DD' (legacy has values like '0000-00-00' that ::date rejects)
+                  CASE WHEN v.create_date ~ '^(19|20)[0-9]{2}-[01][0-9]-[0-3][0-9]' THEN left(v.create_date, 10)
+                       ELSE to_char(g.created_at, 'YYYY-MM-DD') END AS eff_date,
+                  v._legacy_pk, v.renwal AS v_renwal, v.price AS v_price, v.package AS v_package
+             FROM drm.gm_entries g
+             LEFT JOIN migration_meta.migration_legacy_ids m
+                    ON m.modern_table = 'gm_entries' AND m.legacy_table = 'webxl_verify_gm' AND m.modern_id = g.id::text
+             LEFT JOIN legacy_archive.webxl_verify_gm v
+                    ON v._source_table = 'webxl_verify_gm' AND v._legacy_pk = m.legacy_id
+            WHERE coalesce(g.is_deleted,false) = false ${gmScope}
+         ), gm AS (
+           SELECT CASE WHEN _legacy_pk IS NOT NULL THEN coalesce(nullif(trim(v_renwal),''), '0')
+                       WHEN entry_type ~ '^[0-9]+$' THEN entry_type
+                       WHEN lower(coalesce(entry_type,'')) = 'new' THEN '1' END AS renwal,
+                  coalesce(CASE WHEN v_price ~ '^-?[0-9.]+$' THEN v_price::numeric END,
+                           final_order_usd, package_price_usd, amount_usd, 0)::float AS price,
+                  coalesce(nullif(v_package,''), package_type) AS package
+             FROM base WHERE eff_date >= $1::text AND eff_date <= $2::text
+         )
          SELECT count(*)::int AS total_n, coalesce(sum(price),0)::float AS total_a,
                 count(*) FILTER (WHERE renwal = '1')::int AS new_n, coalesce(sum(price) FILTER (WHERE renwal = '1'),0)::float AS new_a,
                 count(*) FILTER (WHERE renwal = '0')::int AS renew_n, coalesce(sum(price) FILTER (WHERE renwal = '0'),0)::float AS renew_a,
@@ -486,7 +537,13 @@ export function registerServiceManagerRoutes(app: Express) {
       res.json({ rows, total, page, limit, counts, users, from, to });
     } catch (err) {
       console.error(err);
-      res.status(500).json({ error: "Failed to fetch follow up details" });
+      res.status(500).json({
+        error: "Failed to fetch follow up details",
+        rows: [],
+        total: 0,
+        counts: { membership: 0, services: 0 },
+        users: [],
+      });
     }
   });
 

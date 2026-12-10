@@ -100,22 +100,30 @@ export function resolveAllowedRoles(
         ...config.partialGmAllowedInitiatorRoles,
         ...config.loanGmAllowedInitiatorRoles,
       );
-      if (config.serviceExecutiveCanCreateGM) base.push(ROLES.SERVICE_EXECUTIVE);
+      if (config.serviceExecutiveCanCreateGM) {
+        base.push(ROLES.SERVICE_EXECUTIVE, ROLES.SERVICE_MANAGER);
+      }
       base.push(...config.gmCreateOverrideRoles);
       break;
     case GM_SALES_ACTION_KEYS.GM_CREATE_FULL:
       base.push(...config.fullGmAllowedInitiatorRoles);
-      if (config.serviceExecutiveCanCreateGM) base.push(ROLES.SERVICE_EXECUTIVE);
+      if (config.serviceExecutiveCanCreateGM) {
+        base.push(ROLES.SERVICE_EXECUTIVE, ROLES.SERVICE_MANAGER);
+      }
       base.push(...config.gmCreateOverrideRoles);
       break;
     case GM_SALES_ACTION_KEYS.GM_CREATE_PARTIAL:
       base.push(...config.partialGmAllowedInitiatorRoles);
-      if (config.serviceExecutiveCanCreateGM) base.push(ROLES.SERVICE_EXECUTIVE);
+      if (config.serviceExecutiveCanCreateGM) {
+        base.push(ROLES.SERVICE_EXECUTIVE, ROLES.SERVICE_MANAGER);
+      }
       base.push(...config.gmCreateOverrideRoles);
       break;
     case GM_SALES_ACTION_KEYS.GM_CREATE_LOAN:
       base.push(...config.loanGmAllowedInitiatorRoles);
-      if (config.serviceExecutiveCanCreateGM) base.push(ROLES.SERVICE_EXECUTIVE);
+      if (config.serviceExecutiveCanCreateGM) {
+        base.push(ROLES.SERVICE_EXECUTIVE, ROLES.SERVICE_MANAGER);
+      }
       base.push(...config.gmCreateOverrideRoles);
       break;
     case GM_SALES_ACTION_KEYS.GM_CREATE_ACCOUNT:

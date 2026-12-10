@@ -352,6 +352,7 @@ function WithdrawalRequestsCard() {
     const approveMutation = useMutation({
         mutationFn: async (id: string) => {
             const res = await apiRequest("POST", `/api/gm-pool/${id}/withdraw-approve`, {});
+            if (!res.ok) { const body: any = await res.json().catch(() => ({})); throw new Error(body?.error || body?.message || "Request failed"); }
             return res.json();
         },
         onSuccess: () => {
@@ -359,19 +360,20 @@ function WithdrawalRequestsCard() {
             refetch();
             queryClient.invalidateQueries({ queryKey: ["/api/gm-pool"] });
         },
-        onError: () => toast({ title: "Error", description: "Failed to approve withdrawal", variant: "destructive" }),
+        onError: (err: any) => toast({ title: "Error", description: err?.message || "Failed to approve withdrawal", variant: "destructive" }),
     });
 
     const rejectMutation = useMutation({
         mutationFn: async (id: string) => {
             const res = await apiRequest("POST", `/api/gm-pool/${id}/withdraw-reject`, {});
+            if (!res.ok) { const body: any = await res.json().catch(() => ({})); throw new Error(body?.error || body?.message || "Request failed"); }
             return res.json();
         },
         onSuccess: () => {
             toast({ title: "Rejected", description: "Withdrawal request has been rejected." });
             refetch();
         },
-        onError: () => toast({ title: "Error", description: "Failed to reject withdrawal", variant: "destructive" }),
+        onError: (err: any) => toast({ title: "Error", description: err?.message || "Failed to reject withdrawal", variant: "destructive" }),
     });
 
     const entries = data?.entries || [];
@@ -409,6 +411,7 @@ function WithdrawalRequestsCard() {
                                             {entry.company_name || "Unknown Company"}
                                         </p>
                                         <p className="text-xs text-slate-500 mt-0.5 dark:text-zinc-400">
+                                            Sale Person: <span className="font-semibold">{entry.sales_person_name || "—"}</span>{" · "}
                                             DRM: <span className="font-mono">{entry.drm_id || "—"}</span>
                                             {" · "}
                                             Member: <span className="font-medium">{entry.member_id || "—"}</span>
@@ -571,7 +574,7 @@ export default function SuperHODDashboard() {
         mutationFn: async (data: any) => {
             const endpoint = selectedRequest?.isGmApproval
                 ? `/api/hod/verification/gms/${selectedRequest.id}/status`
-                : `/api/hod/gm-pool/${selectedRequest.id}/super-hod-update`;
+                : `/api/gm-pool/${selectedRequest.id}/super-hod-update`;
 
             const method = selectedRequest?.isGmApproval ? "POST" : "PATCH";
 
@@ -596,7 +599,10 @@ export default function SuperHODDashboard() {
 
     const approveMutation = useMutation({
         mutationFn: async () => {
-            const res = await apiRequest("POST", `/api/hod/gm-pool/${selectedRequest.id}/super-hod-approve`, {});
+            const url = selectedRequest?.isGmApproval
+                ? `/api/gm-pool/${selectedRequest.id}/super-hod-approve`
+                : `/api/hod/verification/update-requests/${selectedRequest.id}/approve`;
+            const res = await apiRequest("POST", url, {});
             return res.json();
         },
         onSuccess: () => {
@@ -613,7 +619,10 @@ export default function SuperHODDashboard() {
 
     const rejectMutation = useMutation({
         mutationFn: async () => {
-            const res = await apiRequest("POST", `/api/hod/gm-pool/${selectedRequest.id}/super-hod-reject`, {});
+            const url = selectedRequest?.isGmApproval
+                ? `/api/gm-pool/${selectedRequest.id}/super-hod-reject`
+                : `/api/hod/verification/update-requests/${selectedRequest.id}/reject`;
+            const res = await apiRequest("POST", url, {});
             return res.json();
         },
         onSuccess: () => {
@@ -825,6 +834,7 @@ export default function SuperHODDashboard() {
     const approveWithdrawMutation = useMutation({
         mutationFn: async (id: string) => {
             const res = await apiRequest("POST", `/api/gm-pool/${id}/withdraw-approve`, {});
+            if (!res.ok) { const body: any = await res.json().catch(() => ({})); throw new Error(body?.error || body?.message || "Request failed"); }
             return res.json();
         },
         onSuccess: () => {
@@ -832,19 +842,20 @@ export default function SuperHODDashboard() {
             refetchWithdrawals();
             queryClient.invalidateQueries({ queryKey: ["/api/gm-pool"] });
         },
-        onError: () => toast({ title: "Error", description: "Failed to approve withdrawal", variant: "destructive" }),
+        onError: (err: any) => toast({ title: "Error", description: err?.message || "Failed to approve withdrawal", variant: "destructive" }),
     });
 
     const rejectWithdrawMutation = useMutation({
         mutationFn: async (id: string) => {
             const res = await apiRequest("POST", `/api/gm-pool/${id}/withdraw-reject`, {});
+            if (!res.ok) { const body: any = await res.json().catch(() => ({})); throw new Error(body?.error || body?.message || "Request failed"); }
             return res.json();
         },
         onSuccess: () => {
             toast({ title: "Rejected", description: "Withdrawal request has been rejected." });
             refetchWithdrawals();
         },
-        onError: () => toast({ title: "Error", description: "Failed to reject withdrawal", variant: "destructive" }),
+        onError: (err: any) => toast({ title: "Error", description: err?.message || "Failed to reject withdrawal", variant: "destructive" }),
     });
 
     const withdrawalRequests = withdrawalData?.entries || [];
@@ -1229,7 +1240,9 @@ export default function SuperHODDashboard() {
                                                                     <TableCell className="text-xs font-medium text-slate-600 whitespace-nowrap dark:text-zinc-300">{row.extraDiscount != null ? Math.round(Number(row.extraDiscount)) : "-"}</TableCell>
                                                                     <TableCell className="text-xs font-medium text-slate-600 whitespace-nowrap dark:text-zinc-300">{row.totalDiscount}</TableCell>
                                                                     <TableCell>
-                                                                        <Badge variant="outline" className="text-[10px] bg-amber-50 text-amber-600 border-amber-100 uppercase whitespace-nowrap">{row.status}</Badge>
+                                                                        <Badge variant="outline" className="text-[10px] bg-amber-50 text-amber-600 border-amber-100 uppercase whitespace-nowrap">
+                                                                            {row.status || row.paymentStatus || row.updateRequestStatus?.replace(/_/g, " ") || "Pending"}
+                                                                        </Badge>
                                                                     </TableCell>
                                                                     <TableCell className="text-[10px] font-medium text-slate-500 whitespace-nowrap dark:text-zinc-400">
                                                                         {new Date(row.createdAt).toLocaleString('en-GB', {
@@ -1239,7 +1252,9 @@ export default function SuperHODDashboard() {
                                                                         }).replace(',', '')}
                                                                     </TableCell>
                                                                     <TableCell>
-                                                                        <Badge variant="outline" className="text-[10px] bg-emerald-50 text-emerald-600 border-emerald-100 uppercase">{row.accountantStatus}</Badge>
+                                                                        <Badge variant="outline" className="text-[10px] bg-emerald-50 text-emerald-600 border-emerald-100 uppercase whitespace-nowrap">
+                                                                            {row.accountantStatus || row.accountManagerStatus || "Pending"}
+                                                                        </Badge>
                                                                     </TableCell>
                                                                     <TableCell>
                                                                         <Button
@@ -1270,14 +1285,14 @@ export default function SuperHODDashboard() {
                                                     <Table>
                                                         <TableHeader>
                                                             <TableRow className="border-none hover:bg-transparent">
-                                                                {['No#', 'Drm Id', 'Company', 'Member ID', 'Order ID', 'Reason', 'Date', 'Action'].map((head) => (
+                                                                {['No#', 'Drm Id', 'Company', 'Sale Person', 'Member ID', 'Order ID', 'Reason', 'Date', 'Action'].map((head) => (
                                                                     <TableHead key={head} className="text-[11px] font-bold text-slate-600 uppercase tracking-tight py-4 whitespace-nowrap dark:text-zinc-300">{head}</TableHead>
                                                                 ))}
                                                             </TableRow>
                                                         </TableHeader>
                                                         <TableBody>
                                                             {withdrawalRequests.length === 0 ? (
-                                                                <TableRow><TableCell colSpan={8} className="text-center py-12 text-slate-400 font-medium">No withdrawal requests</TableCell></TableRow>
+                                                                <TableRow><TableCell colSpan={9} className="text-center py-12 text-slate-400 font-medium">No withdrawal requests</TableCell></TableRow>
                                                             ) : (() => {
                                                                 const data = withdrawalRequests || [];
                                                                 const totalPages = Math.max(1, Math.ceil(data.length / ITEMS_PER_PAGE));
@@ -1291,6 +1306,7 @@ export default function SuperHODDashboard() {
                                                                     <TableCell className="text-xs font-semibold text-slate-800 dark:text-zinc-100">{(currentPage - 1) * ITEMS_PER_PAGE + idx + 1}</TableCell>
                                                                     <TableCell className="text-xs font-medium text-slate-600 dark:text-zinc-300">{row.drm_id}</TableCell>
                                                                     <TableCell className="text-xs font-bold text-slate-800 dark:text-zinc-100">{row.company_name}</TableCell>
+                                                                    <TableCell className="text-xs font-semibold text-slate-700 dark:text-zinc-300">{row.sales_person_name || '—'}</TableCell>
                                                                     <TableCell className="text-xs font-medium text-slate-600 dark:text-zinc-300">{row.member_id}</TableCell>
                                                                     <TableCell className="text-xs font-medium text-slate-600 dark:text-zinc-300">{row.order_id}</TableCell>
                                                                     <TableCell className="text-xs font-medium text-slate-600 dark:text-zinc-300">{row.withdrawal_reason || '—'}</TableCell>
@@ -1795,8 +1811,8 @@ export default function SuperHODDashboard() {
                                     <div className="space-y-2">
                                         <Label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider dark:text-zinc-400">Member Id</Label>
                                         <Input
-                                            value={formData?.drmId || ""}
-                                            onChange={(e) => handleFieldChange('drmId', e.target.value)}
+                                            value={formData?.memberId || ""}
+                                            onChange={(e) => handleFieldChange('memberId', e.target.value)}
                                             className="bg-white border-slate-200 h-10 text-xs font-semibold text-slate-700 dark:bg-zinc-900 dark:border-zinc-800 dark:text-zinc-400"
                                         />
                                     </div>
@@ -1813,17 +1829,17 @@ export default function SuperHODDashboard() {
                                     <div className="space-y-2">
                                         <Label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider dark:text-zinc-400">Customer Dollar</Label>
                                         <Input
-                                            value={formData?.customerDollar || ""}
-                                            readOnly
-                                            className="bg-slate-50 border-slate-200 h-10 text-xs font-semibold text-slate-700 dark:bg-zinc-900 dark:border-zinc-800 dark:text-zinc-400"
+                                            value={formData?.customerDollar ?? ""}
+                                            onChange={(e) => handleFieldChange("customerDollar", e.target.value)}
+                                            className="bg-white border-slate-200 h-10 text-xs font-semibold text-slate-700 dark:bg-zinc-900 dark:border-zinc-800 dark:text-zinc-400"
                                         />
                                     </div>
                                     <div className="space-y-2">
                                         <Label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider dark:text-zinc-400">Customer PKR</Label>
                                         <Input
-                                            value={formData?.pkr || ""}
-                                            readOnly
-                                            className="bg-slate-50 border-slate-200 h-10 text-xs font-semibold text-slate-700 dark:bg-zinc-900 dark:border-zinc-800 dark:text-zinc-400"
+                                            value={formData?.pkr ?? ""}
+                                            onChange={(e) => handleFieldChange("pkr", e.target.value)}
+                                            className="bg-white border-slate-200 h-10 text-xs font-semibold text-slate-700 dark:bg-zinc-900 dark:border-zinc-800 dark:text-zinc-400"
                                         />
                                     </div>
                                     <div className="space-y-2">
@@ -1846,17 +1862,12 @@ export default function SuperHODDashboard() {
                                     </div>
                                     <div className="space-y-2">
                                         <Label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider dark:text-zinc-400">Package</Label>
-                                        <Select value={formData?.package || ""} onValueChange={(val) => handleFieldChange('package', val)}>
-                                            <SelectTrigger className="h-10 text-xs font-semibold border-slate-200 text-slate-700 dark:border-zinc-800 dark:text-zinc-400">
-                                                <SelectValue />
-                                            </SelectTrigger>
-                                            <SelectContent>
-                                                <SelectItem value="Basic">Basic</SelectItem>
-                                                <SelectItem value="Premium">Premium</SelectItem>
-                                                <SelectItem value="Gold">Gold</SelectItem>
-                                                <SelectItem value="Standard">Standard</SelectItem>
-                                            </SelectContent>
-                                        </Select>
+                                        <Input
+                                            value={formData?.package || ""}
+                                            onChange={(e) => handleFieldChange("package", e.target.value)}
+                                            className="bg-white border-slate-200 h-10 text-xs font-semibold text-slate-700 dark:bg-zinc-900 dark:border-zinc-800 dark:text-zinc-400"
+                                            placeholder="Package name"
+                                        />
                                     </div>
                                     <div className="space-y-2">
                                         <Label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider dark:text-zinc-400">Entry Type</Label>
@@ -1903,8 +1914,28 @@ export default function SuperHODDashboard() {
                                         />
                                     </div>
                                     <div className="space-y-2">
+                                        <Label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider dark:text-zinc-400">Payment Status</Label>
+                                        <Input
+                                            value={formData?.status || formData?.paymentStatus || ""}
+                                            onChange={(e) => handleFieldChange("paymentStatus", e.target.value)}
+                                            className="bg-white border-slate-200 h-10 text-xs font-semibold text-slate-700 dark:bg-zinc-900 dark:border-zinc-800 dark:text-zinc-400"
+                                        />
+                                    </div>
+                                    <div className="space-y-2">
                                         <Label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider dark:text-zinc-400">Request Status</Label>
-                                        <Input value={formData?.updateRequestStatus || "Pending"} readOnly className="bg-slate-50 border-slate-200 h-10 text-xs font-semibold text-slate-700 dark:bg-zinc-900 dark:border-zinc-800 dark:text-zinc-400" />
+                                        <Input
+                                            value={(formData?.updateRequestStatus || "pending_super_hod").replace(/_/g, " ")}
+                                            readOnly
+                                            className="bg-slate-50 border-slate-200 h-10 text-xs font-semibold text-slate-700 dark:bg-zinc-900 dark:border-zinc-800 dark:text-zinc-400 capitalize"
+                                        />
+                                    </div>
+                                    <div className="space-y-2">
+                                        <Label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider dark:text-zinc-400">Accountant</Label>
+                                        <Input
+                                            value={formData?.accountantStatus || "Pending"}
+                                            readOnly
+                                            className="bg-slate-50 border-slate-200 h-10 text-xs font-semibold text-slate-700 dark:bg-zinc-900 dark:border-zinc-800 dark:text-zinc-400"
+                                        />
                                     </div>
                                     <div className="space-y-2">
                                         <Label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider dark:text-zinc-400">Account Type</Label>

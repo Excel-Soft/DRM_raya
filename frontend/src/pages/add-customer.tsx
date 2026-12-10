@@ -442,8 +442,8 @@ export default function AddCustomer() {
     const next = [...emailsList];
     next[index] = value;
     setEmailsList(next);
-    form.setValue("email", next[0] || "");
-    form.setValue("emails", next);
+    form.setValue("email", next[0] || "", { shouldValidate: true, shouldDirty: true });
+    form.setValue("emails", next, { shouldDirty: true });
   }, [emailsList, form]);
 
   const addMobileField = useCallback(() => {
@@ -470,8 +470,8 @@ export default function AddCustomer() {
     const next = [...mobilesList];
     next[index] = cleanVal;
     setMobilesList(next);
-    form.setValue("mobile", next[0] || "");
-    form.setValue("mobiles", next);
+    form.setValue("mobile", next[0] || "", { shouldValidate: true, shouldDirty: true });
+    form.setValue("mobiles", next, { shouldDirty: true });
   }, [mobilesList, form]);
 
   const { data: products } = useQuery<{ id: string, name: string }[]>({

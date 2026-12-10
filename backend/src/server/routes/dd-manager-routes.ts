@@ -7,6 +7,14 @@ import { normalizeRole } from "../utils/role-utils";
 import { getStatsPeriodRange } from "./pms-routes";
 import { sqlDepartmentFamilyIn } from "@shared/project-department-variants";
 import { DEPARTMENT_TEAM_ROLES, listDepartmentTeamIds } from "../middleware/penalty-permission";
+import {
+    countLegacyDdOpenProjects,
+    fetchDdLegacyStatusCounts,
+    fetchLegacyDdApprovedQueue,
+    fetchLegacyDdDelayQueue,
+    fetchLegacyDdPendingQueue,
+} from "./services/dd-manager-legacy-queue.service";
+import { DEFAULT_TTL_MS, withPpLegacyCache } from "./services/pp-legacy-cache";
 
 const DND_DEPARTMENT_SQL = sqlDepartmentFamilyIn("p.department_type", "dnd");
 
@@ -14,83 +22,9 @@ const LEGACY_DD_DEP_FILTER = `
   trim(coalesce(qs.dep_id, '')) = '10'
 `;
 
-async function fetchDdLegacyStatusCounts(): Promise<{
-  upcoming: number;
-  inProgress: number;
-  completed: number;
-  delayProjects: number;
-  qaVerification: number;
-  depVerification: number;
-}> {
+async function safeDdLegacyStatusCounts() {
   try {
-    const { rows } = await pool.query(`
-      WITH dd_pro AS (
-        SELECT DISTINCT trim(cp.pro_id) AS pro_id
-        FROM legacy_archive.webxl_create_project cp
-        LEFT JOIN legacy_archive.webxl_quotation_services qs ON trim(qs.name) = trim(cp.project)
-        WHERE cp.pro_id IS NOT NULL AND trim(cp.pro_id) <> ''
-          AND ${LEGACY_DD_DEP_FILTER}
-      ),
-      latest_assign AS (
-        SELECT DISTINCT ON (trim(a.pro_id))
-          trim(a.pro_id) AS pro_id,
-          lower(trim(coalesce(a.stauts, ''))) AS status,
-          trim(coalesce(a.qa_date, '')) AS qa_date,
-          trim(coalesce(a.fy_date, '')) AS fy_date,
-          trim(coalesce(a.assign_date, '')) AS assign_date,
-          trim(coalesce(a.fy_status, '')) AS fy_status
-        FROM legacy_archive.webxl_task_assign a
-        WHERE trim(a.pro_id) IN (SELECT pro_id FROM dd_pro)
-        ORDER BY trim(a.pro_id),
-          coalesce(
-            NULLIF(trim(a.last_update), '')::timestamptz,
-            NULLIF(trim(a.assign_date), '')::timestamptz,
-            now()
-          ) DESC
-      )
-      SELECT
-        count(*) FILTER (
-          WHERE status IN (
-            '', 'todo', 'blocked', 'wait', 'waiting', 'assign', 'pending', 'panding', 'new', 'stop'
-          )
-        )::int AS upcoming,
-        count(*) FILTER (
-          WHERE status LIKE '%run%'
-             OR status LIKE '%progress%'
-             OR status IN ('inprogress', 'in progress', 'start', 'started', 'working')
-        )::int AS in_progress,
-        count(*) FILTER (
-          WHERE status IN ('end', 'completed', 'done', 'finish', 'finished', 'closed')
-        )::int AS completed,
-        count(*) FILTER (
-          WHERE status = 'task overdue'
-             OR (
-               coalesce(fy_status, '') <> '1'
-               AND assign_date <> ''
-               AND status NOT IN ('end', 'completed', 'done', 'finish', 'finished', 'closed')
-             )
-        )::int AS delay_projects,
-        count(*) FILTER (
-          WHERE assign_date <> ''
-            AND qa_date = ''
-            AND coalesce(fy_status, '') <> '1'
-        )::int AS qa_verification,
-        count(*) FILTER (
-          WHERE qa_date <> ''
-            AND fy_date = ''
-            AND coalesce(fy_status, '') <> '1'
-        )::int AS dep_verification
-      FROM latest_assign
-    `);
-    const row = rows[0] || {};
-    return {
-      upcoming: Number(row.upcoming || 0),
-      inProgress: Number(row.in_progress || 0),
-      completed: Number(row.completed || 0),
-      delayProjects: Number(row.delay_projects || 0),
-      qaVerification: Number(row.qa_verification || 0),
-      depVerification: Number(row.dep_verification || 0),
-    };
+    return await fetchDdLegacyStatusCounts();
   } catch (err) {
     console.error("D&D legacy status counts failed (non-fatal):", err);
     return {
@@ -148,15 +82,17 @@ async function fetchDdLegacyActivityPeriodCounts(
   from?: Date,
   to?: Date,
 ): Promise<{ upcoming: number; inProgress: number; completed: number }> {
-  if (!from || !to) return fetchDdLegacyStatusCounts();
+  if (!from || !to) return safeDdLegacyStatusCounts();
+  const periodKey = `${from.toISOString()}:${to.toISOString()}`;
+  return withPpLegacyCache(`dd-legacy-activity:${periodKey}`, DEFAULT_TTL_MS, async () => {
   try {
     const { rows } = await pool.query(
       `
-        WITH dd_pro AS (
-          SELECT DISTINCT trim(cp.pro_id) AS pro_id
+        WITH dd_pro AS MATERIALIZED (
+          SELECT DISTINCT btrim(cp.pro_id) AS pro_id
           FROM legacy_archive.webxl_create_project cp
-          LEFT JOIN legacy_archive.webxl_quotation_services qs ON trim(qs.name) = trim(cp.project)
-          WHERE cp.pro_id IS NOT NULL AND trim(cp.pro_id) <> ''
+          INNER JOIN legacy_archive.webxl_quotation_services qs ON btrim(qs.name) = btrim(cp.project)
+          WHERE btrim(coalesce(cp.pro_id, '')) <> ''
             AND ${LEGACY_DD_DEP_FILTER}
         )
         SELECT
@@ -174,8 +110,8 @@ async function fetchDdLegacyActivityPeriodCounts(
                OR lower(trim(coalesce(a.stauts, ''))) IN ('inprogress', 'in progress', 'start', 'started', 'working')
           )::int AS in_progress
         FROM legacy_archive.webxl_task_assign a
-        WHERE trim(a.pro_id) IN (SELECT pro_id FROM dd_pro)
-          AND coalesce(
+        INNER JOIN dd_pro d ON d.pro_id = btrim(a.pro_id)
+        WHERE coalesce(
             NULLIF(trim(a.last_update), '')::timestamptz,
             NULLIF(trim(a.assign_date), '')::timestamptz
           ) BETWEEN $1 AND $2
@@ -192,6 +128,7 @@ async function fetchDdLegacyActivityPeriodCounts(
     console.error("D&D legacy activity period counts failed (non-fatal):", err);
     return { upcoming: 0, inProgress: 0, completed: 0 };
   }
+  });
 }
 
 export function registerDdManagerRoutes(app: Express) {
@@ -219,8 +156,15 @@ export function registerDdManagerRoutes(app: Express) {
               dateFilterSql += ` AND p.created_at <= $${params.length}`;
             }
 
-            const statsResult = await pool.query(
-              `
+            const [
+              statsResult,
+              legacy,
+              phaseCountsResult,
+              leaveRowsResult,
+              legacyDdTotal,
+            ] = await Promise.all([
+              pool.query(
+                `
                 SELECT
                     COUNT(DISTINCT p.id)::int AS "totalProjects",
                     COUNT(DISTINCT t.id) FILTER (
@@ -239,18 +183,10 @@ export function registerDdManagerRoutes(app: Express) {
                   AND ${DND_DEPARTMENT_SQL}
                   ${dateFilterSql}
             `,
-              params,
-            );
-
-            const legacy = await fetchDdLegacyStatusCounts();
-            const stats = statsResult.rows[0];
-
-            // Department-queue phase counts (Delay / QA Verification / Dep Verification).
-            // Mirrors the same product-posting name filter used by the Project Queue tabs
-            // below (waiting/delay/approved) rather than a per-owner scope, since these are
-            // shared review queues a D&D Manager needs visibility into regardless of who
-            // created the underlying project.
-            const phaseCountsResult = await pool.query(`
+                params,
+              ),
+              safeDdLegacyStatusCounts(),
+              pool.query(`
                 SELECT
                     COUNT(DISTINCT wf.project_id) FILTER (WHERE wf.current_phase = 'RETURNED_FOR_CHANGE')::int as "delayProjects",
                     COUNT(DISTINCT wf.project_id) FILTER (WHERE wf.current_phase = 'QA_REVIEW')::int as "qaVerification",
@@ -259,25 +195,30 @@ export function registerDdManagerRoutes(app: Express) {
                 INNER JOIN drm.projects p ON p.id = wf.project_id
                 LEFT JOIN drm.product_posting_invoices inv ON inv.id = p.invoice_id
                 WHERE ${DND_DEPARTMENT_SQL}
-            `);
-            const phaseCounts = phaseCountsResult.rows[0];
-
-            // Pending leave requests for the D&D team (same role set used for task
-            // assignment / executives elsewhere in this dashboard). Uses normalizeRole
-            // the same way /api/users does, since role/role_id storage isn't normalized.
-            const leaveRowsResult = await pool.query(`
+            `),
+              pool.query(`
                 SELECT u.role_id, u.role
                 FROM drm.leave_requests lr
                 INNER JOIN drm.users u ON u.id::text = lr.user_id::text
                 WHERE lr.status = 'Pending'
-            `);
+            `),
+              countLegacyDdOpenProjects(),
+            ]);
+
+            const stats = statsResult.rows[0];
+            const phaseCounts = phaseCountsResult.rows[0];
+
             const ddTeamRoles = new Set(["dd_executive", "dd_manager", "designer", "developer"]);
             const pendingLeaves = leaveRowsResult.rows.filter((r: any) => {
               const role = normalizeRole(r.role_id || r.role);
               return ddTeamRoles.has(role) || role.includes("dd_");
             }).length;
-
-            const totalProjects = Number(stats?.totalProjects || 0);
+            const modernTotal = Number(stats?.totalProjects || 0);
+            const totalProjects = Math.max(
+              modernTotal,
+              legacyDdTotal,
+              legacy.upcoming + legacy.inProgress + legacy.completed,
+            );
             const assignProject =
               Number(stats?.assignProjects || 0) + legacy.inProgress;
             const completedProjects =
@@ -388,7 +329,7 @@ export function registerDdManagerRoutes(app: Express) {
               `,
               );
               const counts = countsResult.rows[0];
-              const legacy = await fetchDdLegacyStatusCounts();
+              const legacy = await safeDdLegacyStatusCounts();
               complete = Number(counts?.complete || 0) + legacy.completed;
               pending =
                 Number(counts?.pending || 0) + legacy.upcoming + legacy.inProgress;
@@ -543,6 +484,15 @@ export function registerDdManagerRoutes(app: Express) {
             if (!userId) return res.status(401).json({ error: "User context not found" });
 
             const { statusType } = req.params;
+            const actingRole = normalizeRole(
+              (user as any)?.activeRoleId || (user as any)?.roleId || (user as any)?.role || "",
+            );
+            const deptWideQueue =
+              actingRole === "dd_manager" ||
+              actingRole === "admin" ||
+              actingRole === "super_hod" ||
+              actingRole === "hod";
+
             // "waiting" = projects nobody has been given a task for yet; once a task is assigned the
             // project (and its open ToDo / InProgress tasks) moves to the "assigned" tab.
             let statusSql = "(t.status = 'ToDo' OR t.status = 'InProgress')";
@@ -550,7 +500,28 @@ export function registerDdManagerRoutes(app: Express) {
             if (statusType === "delay") statusSql = "t.status = 'Blocked'";
             if (statusType === "approved") statusSql = "t.status = 'Completed'";
 
-            const listResult = await pool.query(`
+            const taskScopeSql = deptWideQueue
+              ? "true"
+              : "(t.owner_user_id::text = $1::text OR t.assigned_to_user_id::text = $2::text)";
+
+            const wfTabs =
+              statusType === "waiting" ||
+              statusType === "assigned" ||
+              statusType === "approved" ||
+              statusType === "delay";
+            const isQueue = statusType === "waiting" || statusType === "assigned";
+
+            const legacyPromise =
+              statusType === "waiting"
+                ? fetchLegacyDdPendingQueue(120)
+                : statusType === "delay"
+                  ? fetchLegacyDdDelayQueue(150)
+                  : statusType === "approved"
+                    ? fetchLegacyDdApprovedQueue(120)
+                    : Promise.resolve([] as Awaited<ReturnType<typeof fetchLegacyDdPendingQueue>>);
+
+            const tasksQuery = pool.query(
+                `
                 SELECT 
                     t.id,
                     t.title,
@@ -568,45 +539,27 @@ export function registerDdManagerRoutes(app: Express) {
                 LEFT JOIN drm.product_posting_invoices inv ON inv.id = p.invoice_id
                 LEFT JOIN drm.invoices rinv ON rinv.id::text = p.legacy_source_id
                 WHERE ${statusSql}
-                  AND (t.owner_user_id::text = $1::text OR t.assigned_to_user_id::text = $2::text)
+                  AND ${taskScopeSql}
                   AND ${DND_DEPARTMENT_SQL}
-                LIMIT 50
-            `, [userId, userId]);
+                LIMIT 100
+            `,
+              deptWideQueue ? [] : [userId, userId],
+            );
 
-            let combinedList = listResult.rows.map(t => ({
-                id: t.id,
-                projectId: t.projectId,
-                projectNumber: t.projectNumber,
-                company: t.projectName || "Unknown Project",
-                project: t.title,
-                invoiceNumber: t.invoiceNumber || null,
-                qty: t.qty != null && Number(t.qty) > 0 ? Number(t.qty) : null,
-                status: t.status,
-                time: t.updatedAt ? new Date(t.updatedAt).toLocaleDateString() : "-",
-                itemType: 'TASK'
-            }));
-
-            // D&D workflow queue (minisite / listing / design-dev): only projects
-            // whose department_type is in the D&D family — not Alibaba Product Posting.
-            if (statusType === "waiting" || statusType === "assigned" || statusType === "approved" || statusType === "delay") {
-                // waiting: DATA_VERIFY (not yet started) OR RUNNING_PROJECT (executive
-                // has submitted and it's awaiting manager review) OR PENDING_PROJECT
-                // with a fresh re-uploaded doc.
-                // Document approval (project-doc-routes.ts) writes
-                // current_phase = 'VERIFICATION_COMPLETE', never
-                // 'PROJECT_OVERVIEW' — so the "approved" tab needs both to
-                // actually show anything (product-posting-dashboard.tsx
-                // already treats these two phases as equivalent elsewhere).
-                const isQueue = statusType === "waiting" || statusType === "assigned";
+            let ppPromise: Promise<{ rows: any[] }> = Promise.resolve({ rows: [] });
+            let phaseFilter: string[] = [];
+            let taskSplitSql = "";
+            if (wfTabs) {
                 const hasTaskSql = `EXISTS (SELECT 1 FROM drm.tasks tx WHERE tx.project_id = p.id AND coalesce(tx.is_deleted, false) = false)`;
-                const taskSplitSql = statusType === "waiting" ? `AND NOT ${hasTaskSql}` : statusType === "assigned" ? `AND ${hasTaskSql}` : "";
-                const phaseFilter = isQueue
-                    ? ["DATA_VERIFY", "RUNNING_PROJECT"]
-                    : statusType === "delay"
+                taskSplitSql =
+                  statusType === "waiting" ? `AND NOT ${hasTaskSql}` : statusType === "assigned" ? `AND ${hasTaskSql}` : "";
+                phaseFilter = isQueue
+                  ? ["DATA_VERIFY", "RUNNING_PROJECT"]
+                  : statusType === "delay"
                     ? ["RETURNED_FOR_CHANGE"]
                     : ["PROJECT_OVERVIEW", "VERIFICATION_COMPLETE"];
-                
-                const ppResult = await pool.query(`
+                ppPromise = pool.query(
+                  `
                     SELECT
                         p.id as id,
                         (SELECT mli.legacy_id FROM migration_meta.migration_legacy_ids mli WHERE mli.modern_table = 'projects' AND mli.modern_id = p.id::text LIMIT 1) as "projectNumber",
@@ -621,12 +574,6 @@ export function registerDdManagerRoutes(app: Express) {
                         (SELECT id FROM drm.project_documents WHERE project_id = p.id AND status IN ('PENDING', 'APPROVED') ORDER BY created_at DESC LIMIT 1) as "docId",
                         (SELECT created_at FROM drm.project_documents WHERE project_id = p.id AND status IN ('PENDING', 'APPROVED') ORDER BY created_at DESC LIMIT 1) as "docCreatedAt"
                     FROM drm.projects p
-                    -- LEFT JOIN, not INNER: a document upload that raced/failed partway
-                    -- through creating this workflow row (the exact bug that made
-                    -- #1043/#1044/#1047 invisible here despite being correctly routed
-                    -- to D&D) must not make the project disappear from this queue.
-                    -- The "waiting" OR-branch below treats a missing row the same as
-                    -- PENDING_PROJECT so a real pending document always surfaces.
                     LEFT JOIN drm.product_posting_workflows wf ON wf.project_id = p.id
                     LEFT JOIN drm.product_posting_invoices inv ON inv.id = p.invoice_id
                     LEFT JOIN drm.invoices rinv ON rinv.id::text = p.legacy_source_id
@@ -644,20 +591,35 @@ export function registerDdManagerRoutes(app: Express) {
                             )
                         )
                     )
-                      -- The name-substring match below was written only for the
-                      -- Product-Posting "Listing Page"/"Alibaba Minisite" flow and
-                      -- silently excluded every other project actually routed to
-                      -- D&D (p.department_type is the real, authoritative signal —
-                      -- set by project-doc-routes.ts when documents are sent).
-                      -- Kept as an OR fallback rather than removed, in case some
-                      -- legacy row has department_type unset but matches by name.
                       AND ${DND_DEPARTMENT_SQL}
                       ${taskSplitSql}
                     ORDER BY COALESCE(wf.updated_at, p.updated_at, p.created_at) DESC
                     LIMIT 50
-                `, [phaseFilter, statusType]);
+                `,
+                  [phaseFilter, statusType],
+                );
+            }
 
+            const [listResult, ppResult, legacyRows] = await Promise.all([
+              tasksQuery,
+              ppPromise,
+              legacyPromise,
+            ]);
 
+            let combinedList = listResult.rows.map(t => ({
+                id: t.id,
+                projectId: t.projectId,
+                projectNumber: t.projectNumber,
+                company: t.projectName || "Unknown Project",
+                project: t.title,
+                invoiceNumber: t.invoiceNumber || null,
+                qty: t.qty != null && Number(t.qty) > 0 ? Number(t.qty) : null,
+                status: t.status,
+                time: t.updatedAt ? new Date(t.updatedAt).toLocaleDateString() : "-",
+                itemType: 'TASK'
+            }));
+
+            if (wfTabs) {
                 const ppList = ppResult.rows.map(p => ({
                     id: p.id,
                     projectId: String(p.id),
@@ -677,9 +639,28 @@ export function registerDdManagerRoutes(app: Express) {
                 combinedList = isQueue ? [...ppList, ...combinedList] : [...combinedList, ...ppList];
             }
 
+            const legacyKey = (row: { projectNumber?: string | null; projectId?: string | null }) =>
+              String(row.projectNumber || row.projectId || "");
 
-            await fillLegacyInvoices(combinedList);
-            res.json(combinedList);
+            const seen = new Set(combinedList.map(legacyKey).filter(Boolean));
+            for (const row of legacyRows) {
+              const key = legacyKey(row);
+              if (key && seen.has(key)) continue;
+              if (key) seen.add(key);
+              combinedList.push({
+                ...row,
+                isVerifiable: statusType === "waiting" && !row.legacyReadOnly,
+              });
+            }
+
+            combinedList.sort((a, b) => {
+              const ta = new Date(a.updatedAt || (a.time === "-" ? 0 : a.time)).getTime();
+              const tb = new Date(b.updatedAt || (b.time === "-" ? 0 : b.time)).getTime();
+              return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+            });
+
+            await fillLegacyInvoices(combinedList.filter((r) => r.itemType !== "LEGACY_DD"));
+            res.json(combinedList.slice(0, 200));
         } catch (error) {
             console.error("Error fetching tasks by status:", error);
             res.status(500).json({ error: "Failed to fetch tasks" });

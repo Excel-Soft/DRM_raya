@@ -309,7 +309,46 @@ router.get("/:id/details", async (req: any, res: any) => {
                 WHERE p.id = $1
             `, [id]);
             if (projectRes.rows.length > 0) {
-                return res.json({ data: { project: projectRes.rows[0], createdAt: projectRes.rows[0].createdAt } });
+                // Old-DRM projects keep the sales form (package, web url, phone, ...) as JSON in
+                // legacy_archive.webxl_project_data (read only). Use the latest one when present.
+                let legacy: any = null;
+                try {
+                    const lr = await pool.query(`
+                        SELECT d.data, d.create_at
+                          FROM migration_meta.migration_legacy_ids m
+                          JOIN legacy_archive.webxl_project_data d
+                            ON btrim(d.pro_id) = btrim(m.legacy_id) AND d._source_table = 'webxl_project_data'
+                         WHERE m.modern_table = 'projects' AND m.modern_id = $1::text
+                           AND d.data ~ '^\\s*[{]'
+                         ORDER BY d._legacy_pk::bigint DESC
+                         LIMIT 1
+                    `, [String(id)]);
+                    if (lr.rows[0]?.data) {
+                        legacy = JSON.parse(lr.rows[0].data);
+                        legacy.__at = lr.rows[0].create_at;
+                    }
+                } catch (legacyErr) {
+                    legacy = null;
+                }
+                const pick = (k: string) => {
+                    const v = legacy?.[k];
+                    return v == null || String(v).trim() === "" ? null : String(v).trim();
+                };
+                return res.json({ data: {
+                    project: projectRes.rows[0],
+                    createdAt: projectRes.rows[0].createdAt,
+                    ...(legacy ? {
+                        packageName: pick("package"),
+                        minisiteUrl: pick("web_url"),
+                        phone: pick("phone"),
+                        mobile: pick("mobile"),
+                        address: pick("address"),
+                        reference: pick("referance_web"),
+                        categories: pick("categories"),
+                        detailNotes: pick("detail"),
+                        legacySubmittedAt: legacy.__at || null,
+                    } : {}),
+                } });
             }
             return res.status(404).json({ error: "Project not found" });
         }

@@ -6,9 +6,28 @@ let ensuredBv = false;
 
 export async function ensureBvReportsSchema() {
   if (ensuredBv) return;
+  // Fast path (read-only): schema already in its final shape -> skip the ALTERs. They take
+  // table locks on bv_reports/users/customers and, queued behind a long read, used to stall
+  // every other query on live (and re-ran on each request after failing).
+  try {
+    const { rows: [chk] } = await pool.query(`
+      select
+        (select count(*) from information_schema.columns c
+          where c.table_schema = n.nspname and c.table_name = 'bv_reports'
+            and ((c.column_name in ('id','user_id','customer_id','assigned_to') and c.data_type = 'uuid')
+              or c.column_name in ('company_name','approved_by','approved_at','rejected_by','rejected_at','rejection_reason')))::int as cols,
+        exists (select 1 from pg_constraint k where k.conrelid = t.oid and k.conname = 'bv_reports_status_check'
+                 and pg_get_constraintdef(k.oid) like '%Withdrawn%') as status_ok,
+        exists (select 1 from pg_constraint k where k.conrelid = t.oid and k.conname = 'bv_reports_user_id_fkey') as fk_ok
+      from pg_class t join pg_namespace n on n.oid = t.relnamespace
+      where t.oid = to_regclass('bv_reports')`);
+    if (chk && chk.cols === 10 && chk.status_ok && chk.fk_ok) { ensuredBv = true; return; }
+  } catch { /* fall through to the full ensure */ }
   const client = await pool.connect();
   try {
     await client.query("begin");
+    // Never queue behind long-running reads and block the whole app; retry on a later call.
+    await client.query("set local lock_timeout = '3s'");
     await client.query(`create extension if not exists "pgcrypto";`);
     await client.query(`
       create table if not exists bv_reports (

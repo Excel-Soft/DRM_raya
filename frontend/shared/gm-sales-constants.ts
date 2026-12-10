@@ -357,7 +357,7 @@ export type GmSalesConfigKey = keyof GmSalesConfig;
 /** SAFE DEFAULTS — chosen to preserve current behaviour and to NOT pre-decide
  *  any management-confirmed rule. */
 export const GM_SALES_CONFIG_DEFAULTS: GmSalesConfig = {
-  serviceExecutiveCanCreateGM: false,
+  serviceExecutiveCanCreateGM: true,
   serviceExecutiveCanCreateManualInvoice: false,
   gmInvoiceGenerationTiming: GM_INVOICE_GENERATION_TIMING.ON_GM_CREATION,
   projectGenerationMode: PROJECT_GENERATION_MODE.MANUAL,

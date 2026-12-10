@@ -58,7 +58,9 @@ export default function ServiceManagerDashboard() {
     const [appliedTeamWorkStartDate, setAppliedTeamWorkStartDate] = useState("");
     const [appliedTeamWorkEndDate, setAppliedTeamWorkEndDate] = useState("");
     const [activeView, setActiveView] = useState("dashboard");
-    const [kpiPeriod, setKpiPeriod] = useState("WC");
+    const [kpiPeriod, setKpiPeriod] = useState("OverAll"); // old DRM default = all-time
+    // "team" = people under me; "dept" = my manager's team (the old DRM screen's view).
+    const [kpiScope, setKpiScope] = useState<"team" | "dept">("team");
     const [activityPeriod, setActivityPeriod] = useState("TD");
 
     const queryClient = useQueryClient();
@@ -67,7 +69,7 @@ export default function ServiceManagerDashboard() {
     const [nowMs, setNowMs] = useState(() => Date.now());
 
     const { data: summaryRes, isLoading: loadingSummary } = useQuery<any>({
-        queryKey: [`/api/service/manager/stats?period=${kpiPeriod}`],
+        queryKey: [`/api/service/manager/stats?period=${kpiPeriod}&scope=${kpiScope}`],
     });
 
     const { data: activitiesRes, isLoading: loadingActivities } = useQuery<any>({
@@ -369,6 +371,19 @@ export default function ServiceManagerDashboard() {
                     <div className="bg-white backdrop-blur-xl rounded-2xl border border-white/60 shadow-[0_4px_24px_rgba(0,0,0,0.03)] relative overflow-hidden p-6 dark:bg-zinc-900">
                         <div className="flex justify-between items-center mb-6">
                             <h3 className="text-[15px] font-bold text-[#475569] dark:text-zinc-400">Team Performance</h3>
+                            <div className="flex items-center gap-2">
+                            <div className="flex rounded-md border border-slate-200 p-0.5 dark:border-zinc-800" data-testid="kpi-scope">
+                                {([["team", "My Team"], ["dept", "Department"]] as const).map(([value, label]) => (
+                                    <button
+                                        key={value}
+                                        type="button"
+                                        onClick={() => setKpiScope(value)}
+                                        className={`h-7 px-3 rounded text-[12px] font-semibold transition-colors ${kpiScope === value ? "bg-[#059669] text-white" : "text-slate-500 hover:text-slate-800 dark:text-zinc-400 dark:hover:text-zinc-200"}`}
+                                    >
+                                        {label}
+                                    </button>
+                                ))}
+                            </div>
                             <Select value={kpiPeriod} onValueChange={setKpiPeriod}>
                                 <SelectTrigger className="w-24 h-8 text-[13px] border-slate-200 dark:border-zinc-800">
                                     <SelectValue />
@@ -379,8 +394,10 @@ export default function ServiceManagerDashboard() {
                                     <SelectItem value="MC">MC</SelectItem>
                                     <SelectItem value="QC">QC</SelectItem>
                                     <SelectItem value="YC">YC</SelectItem>
+                                    <SelectItem value="OverAll">OverAll</SelectItem>
                                 </SelectContent>
                             </Select>
+                            </div>
                         </div>
                         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
                             {teamPerformance.map((stat, i) => (

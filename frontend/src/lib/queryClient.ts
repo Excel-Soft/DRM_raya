@@ -115,6 +115,24 @@ export function extractApiError(body: any, status: number): string {
   return `Request failed (${status})`;
 }
 
+/** Avoids opaque "Unexpected token '<'" when nginx/auth returns HTML instead of JSON. */
+export async function parseJsonResponse<T = unknown>(res: Response): Promise<T> {
+  const contentType = res.headers.get("content-type") || "";
+  if (!contentType.includes("application/json")) {
+    const text = (await res.text()).trim();
+    if (text.startsWith("<")) {
+      if (res.status === 401) throw new Error("Please sign in again to import leads.");
+      throw new Error(
+        res.status === 413
+          ? "File is too large for the server. Try a smaller sheet or split the import."
+          : `Import request failed (${res.status}). The server returned an error page instead of data.`,
+      );
+    }
+    throw new Error(text.slice(0, 240) || `Request failed (${res.status})`);
+  }
+  return res.json() as Promise<T>;
+}
+
 // Performs an apiRequest, parses the JSON body, and THROWS (with the backend's
 // error message) on any non-2xx response so React Query's onError fires correctly.
 // Use this for mutations that must surface backend validation/authz failures.

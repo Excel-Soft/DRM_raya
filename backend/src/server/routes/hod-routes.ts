@@ -13,6 +13,7 @@ import { GM_INVOICE_GENERATION_TIMING } from "../../shared/gm-sales-constants";
 import { NotificationService } from "./services/notification-service";
 import { fetchTopSellingMetrics } from "../services/top-selling-metrics.service";
 import { fetchHodLegacyDailyReport } from "../services/hod-dashboard-legacy.service";
+import { fetchPpExecutiveLegacyDailyReport } from "./services/pp-executive-legacy.service";
 
 
 const router = Router();
@@ -119,7 +120,11 @@ router.get("/daily-report", async (req, res) => {
         spent: `${Number(row.spent || 0)} mins`,
       }));
 
-      const legacyRows = isManager ? await fetchHodLegacyDailyReport(period) : [];
+      let legacyRows = isManager ? await fetchHodLegacyDailyReport(period) : [];
+      const roleId = String(req.user!.roleId || "");
+      if (!isManager && roleId === "product_posting_executive") {
+        legacyRows = await fetchPpExecutiveLegacyDailyReport(req.user!.userId, period);
+      }
 
       const merged = [...modernRows, ...legacyRows]
         .sort(
@@ -1139,7 +1144,8 @@ router.get("/verification/withdrawals", async (req, res) => {
           ge.drm_id as "drmId",
           ge.member_id as "memberId",
           ge.order_id as "orderId",
-          ge.sales_person_name as "salePerson",
+          COALESCE(NULLIF(btrim(ge.sales_person_name), ''), sp.name, cu.name) as "salePerson",
+          ge.account_manager_status as "accountStatus",
           ge.amount_usd as "amount",
           'USD' as amount_type,
           ge.amount_pkr as pkr,
@@ -1149,6 +1155,8 @@ router.get("/verification/withdrawals", async (req, res) => {
           u.username as "requestedByName"
         FROM drm.gm_entries ge
         LEFT JOIN drm.users u ON ge.withdrawal_requested_by = u.id
+        LEFT JOIN drm.users sp ON sp.id = ge.sales_person_id
+        LEFT JOIN drm.users cu ON cu.id = ge.created_by
         WHERE ge.withdrawal_status = 'pending_hod'
           AND COALESCE(ge.is_deleted, false) = false
         ORDER BY ge.withdrawal_requested_at ASC
@@ -1183,11 +1191,13 @@ router.post("/verification/withdrawals/:id/approve", async (req, res) => {
     const result = await client.query(
       `UPDATE drm.gm_entries
        SET withdrawal_status = 'approved',
-           status = 'Withdrawn',
+           -- gm_entry_status has no 'Withdrawn' value (writing it made every approve 500);
+           -- withdrawal_status = 'approved' marks the withdrawal. account_manager_status is
+           -- kept so the sales person may delete only while the GM account has not approved it.
+           status = 'Rejected',
            approval_status = 'rejected_by_hod',
            hod_status = 'Rejected',
            final_status = 'rejected',
-           account_manager_status = 'pending',
            super_hod_status = NULL,
            hod_approved_at = NULL,
            hod_approved_by = NULL,
@@ -1261,22 +1271,30 @@ router.get("/verification/super-hod-update-requests", async (req, res) => {
         ge.member_id as "memberId",
         ge.order_id as "orderId",
         ge.company_name as "companyName",
+        ge.sales_person_name as "salePerson",
         ge.sales_person_name as "salesPersonName",
         ge.package_type as "package",
+        ge.entry_type as "type",
         ge.entry_type as "entryType",
         ge.amount_usd as "orderDollar",
         ge.customer_dollar as "customerDollar",
         ge.dollar_rate as "dollarRate",
         ge.amount_pkr as "pkr",
+        ge.alibaba_discount_usd as "discount",
         ge.alibaba_discount_usd as "abDiscount",
         ge.extra_discount_usd as "extraDiscount",
         ge.extra_discount_pkr as "extraPkrDiscount",
         ge.extra_discount_hod as "extraDiscountHod",
+        COALESCE(ge.alibaba_discount_usd, 0) + COALESCE(ge.extra_discount_usd, 0) as "totalDiscount",
+        ge.payment_status as "status",
+        ge.payment_status as "paymentStatus",
+        ge.accountant_status as "accountantStatus",
+        ge.status as "gmStatus",
         ge.notes as "notes",
         ge.installments as "installments",
         ge.update_request_status as "updateRequestStatus",
         ge.update_requested_at as "createdAt",
-        u.username as "requestedBy"
+        COALESCE(u.full_name, u.username, u.email) as "requestedBy"
       FROM drm.gm_entries ge
       LEFT JOIN drm.users u ON ge.update_requested_by = u.id
       WHERE ge.update_request_status = 'pending_super_hod'

@@ -22,10 +22,137 @@ import { eq, and, sql, gte, lte, desc, inArray } from "drizzle-orm";
 import { startOfDay, endOfDay, startOfMonth, endOfMonth } from "date-fns";
 import { computeExpiryState } from "../utils/service-expiry";
 import { opportunitiesRepository } from "../repositories/opportunities.repository";
+import { countSalesStagesLikeOldDrm } from "../services/sales-stage-counts.service";
 import { appointmentsRepository } from "../repositories/appointments.repository";
 import { servicesRepository } from "../repositories/services.repository";
-import { bucketServiceKpis } from "../utils/service-kpi";
-import { getPeriodRange } from "./dashboard-routes";
+const SERVICE_EXEC_GM_WITH_LEGACY_SQL = `
+  SELECT g.id, coalesce(g.sales_person_id, g.created_by)::text AS user_id, g.created_at,
+         -- Old DRM (MySQL) matched renwal = 0 for a blank renwal too, so a migrated
+         -- row with an empty renwal counts as Renew, like the old dashboard did.
+         CASE WHEN v._legacy_pk IS NOT NULL THEN coalesce(nullif(trim(v.renwal),''), '0')
+              WHEN g.entry_type ~ '^[0-9]+$' THEN g.entry_type
+              WHEN lower(coalesce(g.entry_type,'')) = 'new' THEN '1' END AS renwal,
+         coalesce(CASE WHEN v.price ~ '^-?[0-9.]+$' THEN v.price::numeric END,
+                  g.final_order_usd, g.package_price_usd, g.amount_usd, 0)::float AS price,
+         coalesce(nullif(v.package,''), g.package_type) AS package
+    FROM drm.gm_entries g
+    LEFT JOIN migration_meta.migration_legacy_ids m
+           ON m.modern_table = 'gm_entries' AND m.legacy_table = 'webxl_verify_gm' AND m.modern_id = g.id::text
+    LEFT JOIN legacy_archive.webxl_verify_gm v
+           ON v._source_table = 'webxl_verify_gm' AND v._legacy_pk = m.legacy_id
+   WHERE coalesce(g.is_deleted,false) = false`;
+
+function pkToday(): string {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Karachi" }).format(new Date());
+}
+
+/** Old service-executive dashboard periods (Pakistan calendar), same as service manager. */
+function oldDrmPeriodStart(periodRaw: string): { start: string; days: number } {
+  const period = String(periodRaw || "WC").toUpperCase();
+  if (period === "OVERALL") return { start: "2000-01-01", days: 99999 };
+  const [y, m, d] = pkToday().split("-").map(Number);
+  const base = new Date(Date.UTC(y, m - 1, d));
+  let days = 7;
+  switch (period) {
+    case "TD":
+      base.setUTCDate(base.getUTCDate() - 1);
+      days = 1;
+      break;
+    case "MC":
+      base.setUTCMonth(base.getUTCMonth() - 1);
+      days = 30;
+      break;
+    case "QC":
+      base.setUTCMonth(base.getUTCMonth() - 3);
+      days = 90;
+      break;
+    case "YC":
+      base.setUTCFullYear(base.getUTCFullYear() - 1);
+      days = 365;
+      break;
+    default:
+      base.setUTCDate(base.getUTCDate() - 7);
+      days = 7;
+  }
+  return { start: base.toISOString().slice(0, 10), days };
+}
+
+function executiveActivityPeriodRange(periodRaw: string): { from: Date; to: Date } {
+  const { start } = oldDrmPeriodStart(periodRaw);
+  const from = new Date(`${start}T00:00:00+05:00`);
+  const to = new Date();
+  to.setHours(23, 59, 59, 999);
+  return { from, to };
+}
+
+const normActivityMethod = (m: string) => String(m || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+
+const EXEC_ACTIVITY_METHODS = [
+  "Mobile",
+  "OnSite Visit",
+  "Whatsapp",
+  "VAS Call",
+  "E-mail",
+  "Webinar",
+  "Seminar",
+  "Copy Product",
+  "New Product",
+  "ShowCase",
+] as const;
+
+/** Methods shown on the old DRM service home "Activities" card, in its order. */
+const OLD_SERVICE_HOME_METHODS = [
+  "Mobile",
+  "Whatsapp",
+  "WH-Call",
+  "In-meeting",
+  "Out-meeting",
+  "E-mail",
+  "Appointment",
+  "Seminar",
+  "OL-Meeting",
+  "Diagnose",
+  "Others",
+] as const;
+
+/** Map a day-book / follow-up method onto the old service home list ("" = none). */
+function matchOldServiceMethod(raw: string): string {
+  const n = normActivityMethod(raw);
+  if (!n) return "";
+  for (const label of OLD_SERVICE_HOME_METHODS) {
+    if (n === normActivityMethod(label)) return label;
+  }
+  if (n.includes("whatsapp")) return "Whatsapp";
+  if (n.includes("email") || n === "mail") return "E-mail";
+  if (n === "call" || n.includes("mobile") || n.includes("phone")) return "Mobile";
+  if (n.includes("appointment")) return "Appointment";
+  if (n.includes("seminar")) return "Seminar";
+  if (n.includes("diagnose")) return "Diagnose";
+  if (n.includes("online") && n.includes("meeting")) return "OL-Meeting";
+  if (n.includes("visit")) return "Out-meeting";
+  if (n.includes("meeting")) return "In-meeting";
+  return "Others";
+}
+
+function matchExecActivityMethod(raw: string): string {
+  const n = normActivityMethod(raw);
+  if (!n) return "";
+  for (const label of EXEC_ACTIVITY_METHODS) {
+    const ln = normActivityMethod(label);
+    if (n === ln || n.includes(ln) || ln.includes(n)) return label;
+  }
+  if (n.includes("onsite") || n.includes("onsitevisit")) return "OnSite Visit";
+  if (n.includes("whatsapp")) return "Whatsapp";
+  if (n.includes("email") || n.includes("mail")) return "E-mail";
+  if (n.includes("mobile") || n.includes("phone")) return "Mobile";
+  if (n.includes("vas")) return "VAS Call";
+  if (n.includes("webinar")) return "Webinar";
+  if (n.includes("seminar")) return "Seminar";
+  if (n.includes("copy")) return "Copy Product";
+  if (n.includes("newproduct")) return "New Product";
+  if (n.includes("showcase")) return "ShowCase";
+  return "";
+}
 
 export function registerServiceExecutiveRoutes(app: Express) {
   // Mirrors the Service Manager module's own gate (Phase 16 / SRV-002):
@@ -36,87 +163,117 @@ export function registerServiceExecutiveRoutes(app: Express) {
   app.get("/api/service/executive/stats", serviceExecutiveGate, async (req: Request, res: Response) => {
     try {
       const execId = req.user!.userId || (req.user as any)!.id;
-      // The dashboard's TD/WC/MC/QC/YC/OverAll dropdown was previously never
-      // read here — every period returned the exact same all-time totals.
-      const { from, to } = getPeriodRange(String(req.query.period ?? "WC"));
+      const period = String(req.query.period ?? "WC");
+      const { start: from } = oldDrmPeriodStart(period);
+      const to = "9999-12-31";
 
-      // Joined with the parent `customers` row so we can read both `grade`
-      // (unused here) and `service_types` — the same column dashboard-routes.ts
-      // uses for the Sales-side VM/KWA/PSA/Sponsor KPIs. service_customers has
-      // no such column of its own.
-      const rows = await db
-        .select({
-          serviceCustomer: serviceCustomers,
-          customerServiceTypes: customers.serviceTypes,
-        })
-        .from(serviceCustomers)
-        .leftJoin(customers, eq(serviceCustomers.customerId, customers.id))
-        .where(and(
-          eq(serviceCustomers.assignedTo, execId),
-          gte(serviceCustomers.createdAt, from),
-          lte(serviceCustomers.createdAt, to),
-        ));
-
-      const customerIds = Array.from(
-        new Set(rows.map((r) => r.serviceCustomer.customerId).filter((id): id is string => Boolean(id))),
+      const gm = await pool.query(
+        `WITH gm AS (${SERVICE_EXEC_GM_WITH_LEGACY_SQL}
+           AND g.created_at >= $1::date AND g.created_at < ($2::date + 1)
+           -- owner (old verify_gm.user_id), not whoever typed the entry (add_by)
+           AND coalesce(g.sales_person_id, g.created_by)::text = $3)
+         SELECT count(*)::int AS total_n, coalesce(sum(price),0)::float AS total_a,
+                count(*) FILTER (WHERE renwal = '1')::int AS new_n, coalesce(sum(price) FILTER (WHERE renwal = '1'),0)::float AS new_a,
+                count(*) FILTER (WHERE renwal = '0')::int AS renew_n, coalesce(sum(price) FILTER (WHERE renwal = '0'),0)::float AS renew_a,
+                count(*) FILTER (WHERE renwal = '2')::int AS exp_n, coalesce(sum(price) FILTER (WHERE renwal = '2'),0)::float AS exp_a,
+                count(*) FILTER (WHERE package = 'Verified Supplier')::int AS vm_n,
+                coalesce(sum(price) FILTER (WHERE package = 'Verified Supplier'),0)::float AS vm_a
+           FROM gm`,
+        [from, to, execId],
       );
 
-      // Revenue attribution: the amount tied to the underlying customer's
-      // sales opportunities (the same "value" figure dashboard-routes.ts sums
-      // for its own VM/KWA/PSA/Sponsor amounts) — service_customers/renewals
-      // don't carry a per-record revenue figure of their own.
-      const amountByCustomer: Record<string, number> = {};
-      if (customerIds.length > 0) {
-        const oppRows = await db
-          .select({ customerId: opportunities.customerId, amount: opportunities.amount })
-          .from(opportunities)
-          .where(and(inArray(opportunities.customerId, customerIds), eq(opportunities.isDeleted, false)));
-        for (const o of oppRows) {
-          const amt = Number(o.amount) || 0;
-          amountByCustomer[o.customerId] = (amountByCustomer[o.customerId] ?? 0) + amt;
+      const [userRow] = await db
+        .select({ name: users.name, fullName: users.fullName })
+        .from(users)
+        .where(eq(users.id, execId))
+        .limit(1);
+      const execName = userRow?.fullName || userRow?.name || "";
+
+      const kwaParams: unknown[] = [from, to];
+      let kwaScope = "";
+      if (execName) {
+        kwaParams.push(execName);
+        kwaScope = ` AND k.employee = $3`;
+      } else {
+        kwaScope = ` AND false`;
+      }
+      const kwa = await pool.query(
+        `SELECT lower(k.type) AS type, count(*)::int AS n, coalesce(sum(k.kwa),0)::float AS a
+           FROM drm.target_system_kwa_records k
+          WHERE k.created_at >= $1::date AND k.created_at < ($2::date + 1) ${kwaScope}
+          GROUP BY 1`,
+        kwaParams,
+      );
+      const kwaBy = (types: string[]) =>
+        kwa.rows
+          .filter((r: { type: string }) => types.includes(String(r.type)))
+          .reduce(
+            (acc: { count: number; amount: number }, r: { n: number; a: number }) => ({
+              count: acc.count + Number(r.n),
+              amount: acc.amount + Number(r.a),
+            }),
+            { count: 0, amount: 0 },
+          );
+
+      // Total Contact (old DRM): companies assigned to the executive
+      // (webxl_company.assignId), plus companies owned in the new app that
+      // never existed in the old DRM. Period = company create date.
+      let contactCount = 0;
+      let contactAmount: number | null = null;
+      try {
+        const legacyUser = await pool.query<{ legacy_id: string }>(
+          `SELECT m.legacy_id FROM migration_meta.migration_legacy_ids m
+            WHERE m.modern_table = 'users' AND m.legacy_table = 'webxl_user' AND m.modern_id = $1
+            LIMIT 1`,
+          [execId],
+        );
+        const legacyUserId = legacyUser.rows[0]?.legacy_id;
+        if (legacyUserId) {
+          const lc = await pool.query<{ n: number }>(
+            `SELECT count(*)::int AS n FROM legacy_archive.webxl_company
+              WHERE btrim("assignId") = $1 AND coalesce(create_date, '') >= $2`,
+            [String(legacyUserId).trim(), from],
+          );
+          contactCount += Number(lc.rows[0]?.n ?? 0);
+          // Old func.php userTotalAmount: payments of the assigned companies.
+          const lp = await pool.query<{ a: number }>(
+            `SELECT coalesce(sum(CASE WHEN p.amount ~ '^-?[0-9.]+$' THEN p.amount::numeric END), 0)::float AS a
+               FROM legacy_archive.webxl_payments p
+              WHERE btrim(p.com_id) IN (SELECT btrim(id) FROM legacy_archive.webxl_company WHERE btrim("assignId") = $1)
+                AND coalesce(p.create_date, '') >= $2`,
+            [String(legacyUserId).trim(), from],
+          );
+          contactAmount = Number(lp.rows[0]?.a ?? 0);
         }
+        const mc = await pool.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM drm.customers c
+            WHERE c.owner_user_id = $1::uuid AND coalesce(c.is_deleted, false) = false
+              AND c.created_at >= $2::date
+              AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids m
+                               WHERE m.modern_table = 'customers' AND m.legacy_table = 'webxl_company'
+                                 AND m.modern_id = c.id::text)`,
+          [execId, from],
+        );
+        contactCount += Number(mc.rows[0]?.n ?? 0);
+      } catch (e) {
+        console.error("[service/executive/stats] contact count failed", e);
       }
 
-      let newCount = 0, newAmount = 0;
-      let renewCount = 0, renewAmount = 0;
-      let expireCount = 0, expireAmount = 0;
-      let activeCount = 0;
-      let totalAmount = 0;
-
-      for (const row of rows) {
-        const cust = row.serviceCustomer;
-        const amt = amountByCustomer[cust.customerId] ?? 0;
-        totalAmount += amt;
-
-        const state = computeExpiryState(cust.expiryDate);
-        if (state === "active") activeCount++;
-        if (state === "expiring") { expireCount++; expireAmount += amt; }
-
-        // `status` records the last life-cycle transition recorded against the
-        // service record — 'renewed'/'upgraded' means a renewal action already
-        // happened, anything else still on its original ('active') cycle counts
-        // as "new".
-        if (cust.status === "renewed" || cust.status === "upgraded") { renewCount++; renewAmount += amt; }
-        else if (cust.status === "active") { newCount++; newAmount += amt; }
-      }
-
-      const kpi = bucketServiceKpis(
-        rows.map((r) => ({
-          serviceTypes: r.customerServiceTypes,
-          amount: amountByCustomer[r.serviceCustomer.customerId] ?? 0,
-        })),
-      );
+      const r = gm.rows[0] ?? {};
+      const card = (n: unknown, a: unknown) => ({
+        count: Number(n ?? 0),
+        amount: Math.round(Number(a ?? 0)),
+      });
 
       res.json({
-        totalContact: { count: rows.length, amount: Math.round(totalAmount) },
-        new: { count: newCount, amount: Math.round(newAmount) },
-        renew: { count: renewCount, amount: Math.round(renewAmount) },
-        expire: { count: expireCount, amount: Math.round(expireAmount) },
-        inService: activeCount,
-        vm: { count: kpi.vm.count, amount: Math.round(kpi.vm.amount) },
-        kwa: { count: kpi.kwa.count, amount: Math.round(kpi.kwa.amount) },
-        psa: { count: kpi.psa.count, amount: Math.round(kpi.psa.amount) },
-        sponsor: { count: kpi.sponsor.count, amount: Math.round(kpi.sponsor.amount) },
+        totalContact: card(contactCount, contactAmount ?? r.total_a),
+        new: card(r.new_n, r.new_a),
+        renew: card(r.renew_n, r.renew_a),
+        expire: card(r.exp_n, r.exp_a),
+        vm: card(r.vm_n, r.vm_a),
+        kwa: card(kwaBy(["kwa"]).count, kwaBy(["kwa"]).amount),
+        psa: card(kwaBy(["psa"]).count, kwaBy(["psa"]).amount),
+        sponsor: card(kwaBy(["sponsor add"]).count, kwaBy(["sponsor add"]).amount),
       });
     } catch (err) {
       console.error(err);
@@ -128,55 +285,110 @@ export function registerServiceExecutiveRoutes(app: Express) {
   app.get("/api/service/executive/activities", serviceExecutiveGate, async (req: Request, res: Response) => {
     try {
       const execId = req.user!.userId || (req.user as any)!.id;
-      // Dropdown was previously fixed to "today" regardless of what the
-      // client sent, and the real activity rows fetched below were never
-      // actually used in the response (always 0 time / 0%).
-      const { from: s, to: e } = getPeriodRange(String(req.query.period ?? "TD"));
+      const period = String(req.query.period ?? "TD");
+      const { from, to } = executiveActivityPeriodRange(period);
 
-      const activities = await db.select()
+      const methodStats: Record<string, { count: number; minutes: number }> = {};
+      const bump = (label: string, count: number, minutes = 0) => {
+        if (!label) return;
+        if (!methodStats[label]) methodStats[label] = { count: 0, minutes: 0 };
+        methodStats[label].count += count;
+        methodStats[label].minutes += minutes;
+      };
+
+      const activities = await db
+        .select()
         .from(serviceActivities)
         .where(
           and(
             eq(serviceActivities.userId, execId),
-            gte(serviceActivities.activityDate, s),
-            lte(serviceActivities.activityDate, e)
-          )
+            gte(serviceActivities.activityDate, from),
+            lte(serviceActivities.activityDate, to),
+          ),
         );
-
-      const methodStats: Record<string, { count: number; minutes: number }> = {};
       for (const a of activities) {
-        const key = a.method;
-        if (!methodStats[key]) methodStats[key] = { count: 0, minutes: 0 };
-        methodStats[key].count += 1;
-        methodStats[key].minutes += a.durationMinutes || 0;
+        const label = matchOldServiceMethod(a.method);
+        bump(label, 1, a.durationMinutes || 0);
       }
 
-      let defaultActivities = [
-        { method: "Mobile", target: "15 () 0%", time: 0 },
-        { method: "OnSite Visit", target: "1 () 0%", time: 0 },
-        { method: "Whatsapp", target: "20 () 0%", time: 0 },
-        { method: "VAS Call", target: "5 () 0%", time: 0 },
-        { method: "E-mail", target: "5 () 0%", time: 0 },
-        { method: "Webinar", target: "1 () 0%", time: 0 },
-        { method: "Seminar", target: "1 () 0%", time: 0 },
-        { method: "Copy Product", target: "10 () 0%", time: 0 },
-        { method: "New Product", target: "5 () 0%", time: 0 },
-        { method: "ShowCase", target: "5 () 0%", time: 0 },
-      ];
+      const legacyUser = await pool.query<{ legacy_id: string | null }>(
+        `SELECT m.legacy_id
+           FROM migration_meta.migration_legacy_ids m
+          WHERE m.modern_table = 'users' AND m.legacy_table = 'webxl_user' AND m.modern_id = $1
+          LIMIT 1`,
+        [execId],
+      );
+      const legacyUserId = legacyUser.rows[0]?.legacy_id;
 
-      // This endpoint is specifically for the Service Executive dashboard.
-      // If an Admin views this dashboard, we still want to show Service Executive targets.
-      const targetRoleName = "service executive";
+      const fuRows = await pool.query<{ method: string; n: string }>(
+        `SELECT coalesce(d.method, f.method) AS method, count(*)::int AS n
+           FROM drm.follow_ups f
+           LEFT JOIN drm.followup_subservice_details d ON d.followup_id = f.id
+          WHERE coalesce(f.is_deleted, false) = false
+            AND f.assigned_to = $1::uuid
+            AND f.created_at >= $2 AND f.created_at <= $3
+          GROUP BY 1`,
+        [execId, from, to],
+      );
+      for (const row of fuRows.rows) {
+        const label = matchOldServiceMethod(row.method);
+        bump(label, Number(row.n) || 0);
+      }
 
-      const allTargets = await db.select().from(targetSystemDailyTargets);
-      const roleTargets = allTargets.filter(t => t.role.replace(/_/g, ' ').toLowerCase() === targetRoleName);
+      if (legacyUserId) {
+        const dayBook = await pool.query<{ method: string; n: string }>(
+          `SELECT btrim(b.method) AS method,
+                  sum(coalesce(nullif(regexp_replace(coalesce(b.followup, ''), '[^0-9]', '', 'g'), '')::int, 0))::int AS n
+             FROM legacy_archive.webxl_day_book b
+            WHERE btrim(b.user_id) = $1
+              AND b.date >= $2::text AND b.date <= $3::text -- day_book.date is text 'YYYY-MM-DD'
+            GROUP BY 1`,
+          [legacyUserId, oldDrmPeriodStart(period).start, pkToday()],
+        );
+        for (const row of dayBook.rows) {
+          const label = matchOldServiceMethod(row.method);
+          bump(label, Number(row.n) || 0);
+        }
+      }
 
-      defaultActivities = defaultActivities.map(act => {
-        const match = roleTargets.find(t => t.method.toLowerCase().includes(act.method.toLowerCase()) || act.method.toLowerCase().includes(t.method.toLowerCase()));
-        const targetNum = match ? Number(match.target) : Number(act.target.split(" ")[0]) || 0;
-        const stat = methodStats[act.method] || { count: 0, minutes: 0 };
+      const minutesPer = new Map(
+        (
+          await pool.query<{ name: string; time: string }>(
+            `SELECT name, time FROM legacy_archive.webxl_attribute WHERE "refId" = '8'`,
+          )
+        ).rows.map((r) => [normActivityMethod(r.name), Number(r.time) || 0] as [string, number]),
+      );
+
+      // Old DRM took the day targets of the user's login role — the first id in
+      // webxl_user.roleId (e.g. "25,27,29" -> 25). Service executive (29) when unknown.
+      let targetRole = "29";
+      if (legacyUserId) {
+        const lr = await pool.query<{ role_id: string | null }>(
+          `SELECT "roleId" AS role_id FROM legacy_archive.webxl_user WHERE btrim(user_id) = $1 LIMIT 1`,
+          [String(legacyUserId).trim()],
+        );
+        const first = String(lr.rows[0]?.role_id ?? "").split(",").map((x) => x.trim()).find(Boolean);
+        if (first) targetRole = first;
+      }
+      const roleTargets = (
+        await pool.query<{ method: string; target: string }>(
+          `SELECT btrim(method) AS method, target FROM legacy_archive.webxl_day_target
+            WHERE btrim(role) = $1 ORDER BY _archive_row_id`,
+          [targetRole],
+        )
+      ).rows;
+
+      const defaultActivities = OLD_SERVICE_HOME_METHODS.map((act) => {
+        const targetRow = roleTargets.find((t) => normActivityMethod(t.method) === normActivityMethod(act));
+        const targetNum = Number(String(targetRow?.target ?? "").replace(/[^0-9.]/g, "")) || 0;
+        const stat = methodStats[act] || { count: 0, minutes: 0 };
+        let minutes = stat.minutes;
+        if (minutes <= 0 && stat.count > 0) {
+          const per = minutesPer.get(normActivityMethod(act)) || 0;
+          minutes = Math.round(stat.count * per);
+        }
         const percent = targetNum > 0 ? Math.round((stat.count / targetNum) * 100) : 0;
-        return { method: act.method, target: `${targetNum} (${stat.count}) ${percent}%`, time: stat.minutes };
+        return { method: act, target: `${targetNum} (${stat.count}) ${percent}%`, time: minutes };
       });
 
       res.json(defaultActivities);
@@ -193,14 +405,17 @@ export function registerServiceExecutiveRoutes(app: Express) {
       
       const targetRoleName = "service_executive";
       
-      // Get a valid service executive ID if the current user isn't one (for admin views)
       let targetUserId = execId;
-      const currentUser = await db.select().from(users).where(eq(users.id, execId)).limit(1);
-      if (currentUser[0]?.role !== targetRoleName) {
+      const roleIds = [
+        (req.user as any)?.activeRoleId,
+        req.user?.roleId,
+        ...(((req.user as any)?.roles as string[]) || []),
+      ]
+        .filter(Boolean)
+        .map((r) => String(r).toLowerCase().replace(/\s+/g, "_"));
+      if (!roleIds.includes(targetRoleName) && !roleIds.includes("admin") && !roleIds.includes("super_admin")) {
         const serviceExec = await db.select().from(users).where(eq(users.role, targetRoleName)).limit(1);
-        if (serviceExec.length > 0) {
-          targetUserId = serviceExec[0].id;
-        }
+        if (serviceExec.length > 0) targetUserId = serviceExec[0].id;
       }
 
       // Fetch targets from the master table (both user and role)
@@ -226,7 +441,21 @@ export function registerServiceExecutiveRoutes(app: Express) {
         reward: t.reward
       }));
 
-      const stageCounts = await opportunitiesRepository.countByStage(targetUserId);
+      const opportunityCounts = await opportunitiesRepository.countByStage(targetUserId);
+      // Old DRM chart: real customer / follow-up / invoice / GM records of this
+      // month (same counting as the sales Target chart); AY/PM stay on opportunities.
+      let realCounts: Record<string, number> = {};
+      try {
+        const [py, pm] = pkToday().split("-").map(Number);
+        realCounts = await countSalesStagesLikeOldDrm({
+          userIds: [String(targetUserId)],
+          dateFrom: new Date(Date.UTC(py, pm - 1, 1, -5, 0, 0, 0)), // 1st of month 00:00 PKT
+          dateTo: new Date(),
+        });
+      } catch (e) {
+        console.error("[service/executive/targets] stage counts failed", e);
+      }
+      const stageCounts: Record<string, number> = { ...opportunityCounts, ...realCounts };
       const overall = [
           { name: "LD", value: stageCounts["LD"] || 0 },
           { name: "QF", value: stageCounts["QF"] || 0 },
@@ -280,10 +509,43 @@ export function registerServiceExecutiveRoutes(app: Express) {
         };
       });
 
+      let combined = formatted;
+      if (!isAll) {
+        const startOfDay = new Date();
+        startOfDay.setHours(0, 0, 0, 0);
+        const endOfDay = new Date(startOfDay);
+        endOfDay.setDate(endOfDay.getDate() + 1);
+        const followupRows = await pool.query(
+          `select f.id,
+                  c.company_name,
+                  coalesce(f.date_time, f.due_at, f.created_at) as dt,
+                  coalesce(f.notes, detail.purpose, 'Follow-up') as purpose
+             from drm.follow_ups f
+             left join drm.customers c on c.id = f.customer_id
+             left join lateral (
+               select d.purpose from drm.followup_subservice_details d where d.followup_id = f.id limit 1
+             ) detail on true
+            where coalesce(f.is_deleted,false)=false
+              and coalesce(f.date_time, f.due_at, f.created_at) >= $1
+              and coalesce(f.date_time, f.due_at, f.created_at) < $2
+              and coalesce(f.assigned_to, f.created_by) = $3`,
+          [startOfDay, endOfDay, execId],
+        );
+        const fromFollowups = followupRows.rows.map((row: any) => ({
+          id: `fu-${row.id}`,
+          company: row.company_name ?? "Follow-up",
+          purpose: row.purpose ?? "Follow-up",
+          time: row.dt
+            ? new Date(row.dt).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true })
+            : "",
+        }));
+        combined = [...formatted, ...fromFollowups];
+      }
+
       if (isAll) {
-        res.json({ data: formatted, meta: { total: formatted.length } });
+        res.json({ data: combined, meta: { total: combined.length } });
       } else {
-        res.json(formatted);
+        res.json(combined);
       }
     } catch (err) {
       console.error(err);
@@ -487,7 +749,7 @@ export function registerServiceExecutiveRoutes(app: Express) {
             );
             const lockRow = lockRes.rows[0] as { created_by: string; name: string | null } | undefined;
             if (lockRow && lockRow.created_by !== execId) {
-              lockedDetails.push({ subServiceId: meta.id, name: meta.name, reason: `locked by ${lockRow.name || "another user"}` });
+              lockedDetails.push({ subServiceId: meta.id, name: meta.name, reason: "locked — another user is working on this service (60 days)" });
               continue;
             }
 

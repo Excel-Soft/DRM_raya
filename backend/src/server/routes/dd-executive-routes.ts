@@ -45,6 +45,50 @@ function resolveTaskFilter(user: any, userId: string, alias?: string) {
     return { filterSql: `${col}assigned_to_user_id::text = $1::text`, queryParams: [userId] as any[] };
 }
 
+/**
+ * Old DRM task assignments (webxl_task_assign, migrated to
+ * drm.legacy_task_assignments) are shown to the plain D&D executive scope only —
+ * not to admins (org-wide) and not to Software / Product Posting executives,
+ * whose own department filter cannot be applied to old rows.
+ */
+function includeLegacyTasks(user: any): boolean {
+    const roles = user?.roles || [];
+    const isTrueAdmin = roles.includes("admin") || roles.includes("super_admin") || user?.roleId === "admin";
+    const isSoftware = roles.includes("software_executive") || user?.roleId === "software_executive";
+    const isPostingExec =
+        roles.includes("product_posting_executive") ||
+        roles.includes("posting_executive") ||
+        user?.roleId === "product_posting_executive" ||
+        user?.roleId === "posting_executive";
+    return !isTrueAdmin && !isSoftware && !isPostingExec;
+}
+
+/** Old DRM stauts -> new task status (End = done; Working/Start/Stop = started; rest = pending). */
+const LEGACY_TASK_STATUS_SQL = `CASE
+    WHEN lower(btrim(coalesce(a.status, ''))) = 'end' THEN 'Completed'
+    WHEN lower(btrim(coalesce(a.status, ''))) IN ('working', 'start', 'stop') THEN 'InProgress'
+    ELSE 'ToDo' END`;
+
+/** Old tasks the executive already started in the new system (POST /api/pms/legacy-tasks/:id/activate)
+ *  now live in drm.tasks — skip them here so they are not counted twice. */
+const LEGACY_TASK_NOT_MOVED_SQL = `NOT EXISTS (
+    SELECT 1 FROM drm.legacy_task_reviews rv
+      JOIN drm.tasks t2 ON t2.id = rv.task_id
+      JOIN legacy_archive.webxl_task_assign a2
+        ON a2._source_table = 'webxl_task_assign' AND a2._legacy_pk = rv.legacy_assign_id
+     WHERE t2.assigned_to_user_id::text = a.user_id::text
+       AND btrim(a2.pro_id) = btrim(a.legacy_pro_id::text)
+       AND btrim(a2.task_id) = btrim(a.legacy_task_id::text))`;
+
+/** Period start for the summary cards ("" = OverAll / no limit). */
+function summaryPeriodStartSql(period: string): string {
+    if (period === "TD" || period === "LD") return "CURRENT_DATE";
+    if (period === "WK") return "date_trunc('week', CURRENT_DATE)";
+    if (period === "MH") return "date_trunc('month', CURRENT_DATE)";
+    if (period === "QU") return "date_trunc('quarter', CURRENT_DATE)";
+    return "";
+}
+
 export function registerDdExecutiveRoutes(app: Express) {
     app.use("/api/dd-executive", authMiddleware);
 
@@ -119,8 +163,34 @@ export function registerDdExecutiveRoutes(app: Express) {
                 WHERE user_id::text = $1::text AND read_status = 'unread'
             `, [userId]);
 
-            const taskStats = tasksResult.rows[0];
-            const runningProjects = projectsResult.rows[0]?.runningProjects || 0;
+            const taskStats = { ...(tasksResult.rows[0] || {}) };
+            let runningProjects = projectsResult.rows[0]?.runningProjects || 0;
+
+            // Old DRM tasks assigned to this user (period on the old assign date).
+            if (includeLegacyTasks(user)) {
+                const startSql = summaryPeriodStartSql(period);
+                const legacy = await pool.query(`
+                    SELECT
+                        COUNT(*)::int AS total,
+                        COUNT(*) FILTER (WHERE st = 'ToDo')::int AS pending,
+                        COUNT(*) FILTER (WHERE st = 'InProgress')::int AS running,
+                        COUNT(*) FILTER (WHERE st = 'Completed')::int AS complete,
+                        COUNT(DISTINCT legacy_pro_id) FILTER (WHERE st = 'InProgress')::int AS running_projects
+                    FROM (
+                        SELECT ${LEGACY_TASK_STATUS_SQL} AS st, a.legacy_pro_id
+                          FROM drm.legacy_task_assignments a
+                         WHERE a.user_id::text = $1::text
+                           AND ${LEGACY_TASK_NOT_MOVED_SQL}
+                           ${startSql ? `AND a.assign_date >= ${startSql}` : ""}
+                    ) x
+                `, [userId]);
+                const l = legacy.rows[0] || {};
+                taskStats.totalTasks = (taskStats.totalTasks || 0) + (l.total || 0);
+                taskStats.pendingTasks = (taskStats.pendingTasks || 0) + (l.pending || 0);
+                taskStats.runningTasks = (taskStats.runningTasks || 0) + (l.running || 0);
+                taskStats.completeTasks = (taskStats.completeTasks || 0) + (l.complete || 0);
+                runningProjects += l.running_projects || 0;
+            }
             const pendingLeaves = leavesResult.rows[0]?.pendingLeaves || 0;
             const attendance = attendanceResult.rows[0];
             const portfolio = portfolioResult.rows[0];
@@ -185,10 +255,10 @@ export function registerDdExecutiveRoutes(app: Express) {
                 WHERE ${statusSql}
                   AND (inv.id IS NULL OR inv.status = 'APPROVED')
                 ORDER BY t.updated_at DESC
-                LIMIT 50
+                LIMIT 500
             `, queryParams);
             
-            res.json(listResult.rows.map((row) => ({
+            const rows: any[] = listResult.rows.map((row) => ({
                 id: row.id,
                 projectId: row.projectId,
                 company: row.companyName || "No Company",
@@ -199,8 +269,82 @@ export function registerDdExecutiveRoutes(app: Express) {
                 status: row.status,
                 priority: row.priority || "Medium",
                 assignedDate: row.createdAt ? new Date(row.createdAt).toLocaleDateString() : "-",
-                time: row.updatedAt ? new Date(row.updatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : "-"
-            })));
+                time: row.updatedAt ? new Date(row.updatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : "-",
+                sortAt: row.updatedAt ? new Date(row.updatedAt).getTime() : 0,
+                isLegacy: false,
+            }));
+
+            // Old DRM tasks assigned to this user. Names are looked up in a second
+            // step by id (legacy tables have no planner stats, so no big joins).
+            if (includeLegacyTasks(user)) {
+                let legacyWhere = "";
+                if (statusType === "today") legacyWhere = "AND a.assign_date >= CURRENT_DATE";
+                else if (statusType === "waiting") legacyWhere = `AND ${LEGACY_TASK_STATUS_SQL} = 'ToDo'`;
+                const legacy = await pool.query(`
+                    SELECT a.id::text AS id, a.legacy_task_id, a.legacy_pro_id, a.assign_date, a.hours, a.min,
+                           ${LEGACY_TASK_STATUS_SQL} AS status
+                      FROM drm.legacy_task_assignments a
+                     WHERE a.user_id::text = $1::text AND ${LEGACY_TASK_NOT_MOVED_SQL} ${legacyWhere}
+                     ORDER BY a.assign_date DESC NULLS LAST
+                     LIMIT 2000
+                `, [userId]);
+                if (legacy.rows.length > 0) {
+                    const proIds = Array.from(new Set(legacy.rows.map((r: any) => String(r.legacy_pro_id || "").trim()).filter(Boolean)));
+                    const taskIds = Array.from(new Set(legacy.rows.map((r: any) => String(r.legacy_task_id || "").trim()).filter(Boolean)));
+                    const projects = proIds.length
+                        ? (await pool.query(
+                            `SELECT btrim(cp.pro_id::text) AS pro_id, cp.project, btrim(cp.com_id::text) AS com_id
+                               FROM legacy_archive.webxl_create_project cp
+                              WHERE btrim(cp.pro_id::text) = ANY($1::text[])`, [proIds])).rows
+                        : [];
+                    const comIds = Array.from(new Set(projects.map((r: any) => String(r.com_id || "")).filter(Boolean)));
+                    const companies = comIds.length
+                        ? (await pool.query(
+                            `SELECT btrim(w.id::text) AS id, w.cname FROM legacy_archive.webxl_company w
+                              WHERE btrim(w.id::text) = ANY($1::text[])`, [comIds])).rows
+                        : [];
+                    const taskNames = taskIds.length
+                        ? (await pool.query(
+                            `SELECT btrim(tl.id::text) AS id, tl.name FROM legacy_archive.webxl_tasks_list tl
+                              WHERE btrim(tl.id::text) = ANY($1::text[])`, [taskIds])).rows
+                        : [];
+                    const modernIds = proIds.length
+                        ? (await pool.query(
+                            `SELECT btrim(m.legacy_id) AS pro_id, m.modern_id
+                               FROM migration_meta.migration_legacy_ids m
+                              WHERE m.modern_table = 'projects' AND btrim(m.legacy_id) = ANY($1::text[])`, [proIds])).rows
+                        : [];
+                    const modernBy = new Map(modernIds.map((r: any) => [String(r.pro_id), String(r.modern_id)]));
+                    const projBy = new Map(projects.map((r: any) => [String(r.pro_id), r]));
+                    const comBy = new Map(companies.map((r: any) => [String(r.id), String(r.cname || "").trim()]));
+                    const taskBy = new Map(taskNames.map((r: any) => [String(r.id), String(r.name || "").trim()]));
+                    for (const r of legacy.rows) {
+                        const proj: any = projBy.get(String(r.legacy_pro_id || "").trim());
+                        const projectName = String(proj?.project || "").trim();
+                        const hrs = Number(r.hours) || 0;
+                        const mins = Number(r.min) || 0;
+                        const at = r.assign_date ? new Date(r.assign_date) : null;
+                        rows.push({
+                            id: `legacy-${r.id}`,
+                            projectId: modernBy.get(String(r.legacy_pro_id || "").trim()) || null,
+                            company: (proj && comBy.get(String(proj.com_id))) || "No Company",
+                            project: projectName || "No Project",
+                            task: taskBy.get(String(r.legacy_task_id || "").trim()) || projectName || "-",
+                            description: `Old DRM task (project #${r.legacy_pro_id || "-"}), ${hrs}h ${mins}m`,
+                            dueDate: "-",
+                            status: r.status,
+                            priority: "Medium",
+                            assignedDate: at ? at.toLocaleDateString() : "-",
+                            time: at ? at.toLocaleDateString() : "-",
+                            sortAt: at ? at.getTime() : 0,
+                            isLegacy: true,
+                        });
+                    }
+                }
+            }
+
+            rows.sort((x, y) => (y.sortAt || 0) - (x.sortAt || 0));
+            res.json(rows.slice(0, 50).map(({ sortAt, ...rest }) => rest));
         } catch (error) {
             console.error("Error fetching tasks for Executive:", error);
             res.status(500).json({ error: "Failed to fetch tasks" });

@@ -99,9 +99,36 @@ export function ServiceFollowupDetails() {
     if (search) params.set("search", search);
     const url = `/api/service/manager/followup-details?${params.toString()}`;
 
+    const emptyResponse: FollowupResponse = {
+        rows: [],
+        total: 0,
+        page: 1,
+        limit: 20,
+        counts: { membership: 0, services: 0 },
+        users: [],
+        from: "",
+        to: "",
+    };
+
     const { data, isLoading, isFetching, isError } = useQuery<FollowupResponse>({
         queryKey: [url],
-        queryFn: async () => (await apiRequest("GET", url)).json(),
+        queryFn: async () => {
+            const res = await apiRequest("GET", url);
+            const body = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                throw new Error(body?.error || body?.message || "Failed to load follow ups");
+            }
+            return {
+                ...emptyResponse,
+                ...body,
+                rows: Array.isArray(body?.rows) ? body.rows : [],
+                users: Array.isArray(body?.users) ? body.users : [],
+                counts: {
+                    membership: Number(body?.counts?.membership ?? 0),
+                    services: Number(body?.counts?.services ?? 0),
+                },
+            };
+        },
         placeholderData: keepPreviousData,
     });
 
@@ -154,14 +181,14 @@ export function ServiceFollowupDetails() {
                     onClick={() => toggleService("316")}
                     className={`py-1.5 bg-emerald-500 hover:bg-emerald-600 transition-colors ${serviceId === "316" ? "ring-2 ring-inset ring-white/80" : serviceId ? "opacity-60" : ""}`}
                 >
-                    Alibaba Membership {data?.counts.membership ?? 0}
+                    Alibaba Membership {data?.counts?.membership ?? 0}
                 </button>
                 <button
                     type="button"
                     onClick={() => toggleService("317")}
                     className={`py-1.5 bg-red-500 hover:bg-red-600 transition-colors ${serviceId === "317" ? "ring-2 ring-inset ring-white/80" : serviceId ? "opacity-60" : ""}`}
                 >
-                    Alibaba Services {data?.counts.services ?? 0}
+                    Alibaba Services {data?.counts?.services ?? 0}
                 </button>
             </div>
 

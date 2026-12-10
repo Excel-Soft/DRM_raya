@@ -126,7 +126,15 @@ export async function fetchExpectedClients(page: number, limit: number): Promise
           'UNKNOWN'
         ) AS company,
         COALESCE(NULLIF(btrim(m.person_name), ''), '-') AS meeting,
-        COALESCE(m.scheduled_time, m.meeting_date) AS time,
+        COALESCE(
+          m.start_time,
+          CASE
+            WHEN btrim(coalesce(m.scheduled_time, '')) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'
+            THEN btrim(m.scheduled_time)::timestamptz
+            ELSE NULL
+          END,
+          m.meeting_date
+        ) AS time,
         m.meeting_date AS last_contact,
         'modern'::text AS source,
         m.company_id::text AS company_id,
@@ -144,7 +152,10 @@ export async function fetchExpectedClients(page: number, limit: number): Promise
       SELECT * FROM modern_rows
     )
     SELECT * FROM combined
-    ORDER BY COALESCE(time, last_contact) DESC NULLS LAST, id DESC
+    ORDER BY
+      CASE WHEN source = 'modern' THEN 0 ELSE 1 END,
+      COALESCE(time, last_contact) DESC NULLS LAST,
+      id DESC
     LIMIT $1 OFFSET $2
     `,
     [limit, offset],

@@ -26,7 +26,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { getAuthHeader, queryClient } from "@/lib/queryClient";
+import { apiRequest, extractApiError, parseJsonResponse, queryClient } from "@/lib/queryClient";
 import { downloadAuthedFile } from "@/lib/download";
 import { useToast } from "@/hooks/use-toast";
 import { Loader2, Upload, Download, AlertTriangle, CheckCircle2 } from "lucide-react";
@@ -122,14 +122,10 @@ export function LeadImportDialog({
     try {
       const fd = new FormData();
       fd.append("file", selected);
-      const res = await fetch("/api/leads/import/preview", {
-        method: "POST",
-        headers: getAuthHeader(),
-        body: fd,
-      });
-      const json = await res.json();
+      const res = await apiRequest("POST", "/api/leads/import/preview", fd);
+      const json = await parseJsonResponse<any>(res);
       if (!res.ok || !json.headers) {
-        throw new Error(json.error || "Preview failed");
+        throw new Error(extractApiError(json, res.status) || "Preview failed");
       }
       setPreview(json);
       setMapping(json.appliedMapping || {});
@@ -186,14 +182,10 @@ export function LeadImportDialog({
         body.override = true;
         body.overrideReason = overrideReason.trim();
       }
-      const res = await fetch("/api/leads/import/commit", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...getAuthHeader() },
-        body: JSON.stringify(body),
-      });
-      const json = await res.json();
+      const res = await apiRequest("POST", "/api/leads/import/commit", body);
+      const json = await parseJsonResponse<any>(res);
       if (!res.ok || !json.success) {
-        throw new Error(json.error || "Commit failed");
+        throw new Error(extractApiError(json, res.status) || "Commit failed");
       }
       setResult(json);
       setStep("result");
@@ -213,19 +205,10 @@ export function LeadImportDialog({
   async function downloadErrors() {
     if (!result?.importId) return;
     try {
-      const res = await fetch(`/api/leads/imports/${result.importId}/errors`, {
-        headers: getAuthHeader(),
-      });
-      if (!res.ok) throw new Error("Failed to download error report");
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `lead-import-${result.importId}-errors.csv`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      await downloadAuthedFile(
+        `/api/leads/imports/${result.importId}/errors`,
+        `lead-import-${result.importId}-errors.csv`,
+      );
     } catch (e: any) {
       toast({ title: "Download failed", description: e.message, variant: "destructive" });
     }

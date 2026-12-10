@@ -264,6 +264,7 @@ export default function AccountHistory() {
             dollarRate: rate,
             currency: selectedInvoice.currency,
             pkrTotal: (selectedInvoice as { pkrTotal?: number | string | null }).pkrTotal,
+            invoiceNumber: selectedInvoice.invoiceNumber ?? selectedInvoice.invoice_number,
         });
         const paidPkr = invoicePaidNativeToPkr(fin.pay, selectedInvoice.currency, rate);
         const enteredPkr = Number(watchedPaymentAmount) || 0;

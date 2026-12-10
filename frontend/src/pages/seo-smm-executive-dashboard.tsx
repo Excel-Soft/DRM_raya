@@ -4,6 +4,8 @@ import { useLocation } from "wouter";
 import { apiRequest, apiRequestJson } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { cn } from "@/lib/utils";
+import { ProjectDocsButton } from "@/components/project-docs-button";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import {
@@ -64,6 +66,61 @@ function TaskCountdown({ dueDate }: { dueDate?: string | null }) {
     );
 }
 
+const LIST_PAGE_SIZE = 10;
+
+// Same client-side pager as product-posting-dashboard.tsx's TableListPagination.
+function TableListPagination({
+    page,
+    pageSize,
+    total,
+    onPageChange,
+}: {
+    page: number;
+    pageSize: number;
+    total: number;
+    onPageChange: (p: number) => void;
+}) {
+    if (total <= pageSize) return null;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = Math.min(page, totalPages);
+    return (
+        <div className="flex flex-col sm:flex-row items-center justify-between gap-3 px-4 py-3 border-t border-slate-100 dark:border-zinc-800">
+            <span className="text-[11px] font-medium text-muted-foreground">
+                Showing {(safePage - 1) * pageSize + 1} to {Math.min(safePage * pageSize, total)} of {total}
+            </span>
+            <div className="flex items-center gap-2">
+                <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-[11px] px-3"
+                    disabled={safePage <= 1}
+                    onClick={() => onPageChange(Math.max(1, safePage - 1))}
+                >
+                    Previous
+                </Button>
+                <span className="text-[11px] font-medium px-1">
+                    Page {safePage} of {totalPages}
+                </span>
+                <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-[11px] px-3"
+                    disabled={safePage >= totalPages}
+                    onClick={() => onPageChange(Math.min(totalPages, safePage + 1))}
+                >
+                    Next
+                </Button>
+            </div>
+        </div>
+    );
+}
+
+function pageSlice<T>(list: T[], page: number): T[] {
+    const totalPages = Math.max(1, Math.ceil(list.length / LIST_PAGE_SIZE));
+    const safePage = Math.min(Math.max(1, page), totalPages);
+    return list.slice((safePage - 1) * LIST_PAGE_SIZE, safePage * LIST_PAGE_SIZE);
+}
+
 export default function SeoSmmExecutiveDashboard() {
     const [, setLocation] = useLocation();
     const { toast } = useToast();
@@ -73,6 +130,9 @@ export default function SeoSmmExecutiveDashboard() {
     const [dailyReportFilter, setDailyReportFilter] = useState("daily");
     const [monthlyCompleteFilter, setMonthlyCompleteFilter] = useState("MO");
     const [bannerIndex, setBannerIndex] = useState(0);
+    const [tasksPage, setTasksPage] = useState(1);
+    const [dailyReportPage, setDailyReportPage] = useState(1);
+    const [monthlyCompletePage, setMonthlyCompletePage] = useState(1);
 
     const { data: summaryStats } = useQuery({
         queryKey: ["/api/dd-executive/summary", topSellingFilter],
@@ -98,9 +158,19 @@ export default function SeoSmmExecutiveDashboard() {
         submitted: "READY_FOR_QA",
         complete: "Completed",
     };
-    const { data: myTasks = [], isLoading: tasksLoading } = useQuery<any[]>({
+    const { data: myNewTasks = [], isLoading: tasksLoading } = useQuery<any[]>({
         queryKey: [`/api/pms/tasks?status=${PROJECT_TAB_STATUS[projectTab]}`],
     });
+    // The executive's own old-DRM assignments (read only), shown with the new tasks.
+    const { data: myLegacyTasks = [] } = useQuery<any[]>({
+        queryKey: [`/api/pms/my-legacy-tasks?status=${PROJECT_TAB_STATUS[projectTab]}`],
+        enabled: projectTab !== "submitted",
+        staleTime: 120_000,
+    });
+    const myTasks = [...(myNewTasks as any[]), ...(projectTab === "submitted" ? [] : (myLegacyTasks as any[]))];
+    useEffect(() => { setTasksPage(1); }, [projectTab]);
+    useEffect(() => { setDailyReportPage(1); }, [dailyReportFilter]);
+    useEffect(() => { setMonthlyCompletePage(1); }, [monthlyCompleteFilter]);
     const updateTaskStatusMutation = useMutation({
         mutationFn: async ({ id, status }: { id: string; status: string }) => {
             return apiRequestJson("PATCH", `/api/seo-smm/tasks/${id}/status`, { status });
@@ -125,6 +195,8 @@ export default function SeoSmmExecutiveDashboard() {
         queryKey: ["/api/dd-executive/monthly-complete", monthlyCompleteFilter],
         queryFn: async () => apiRequestJson("GET", `/api/dd-executive/monthly-complete?period=${monthlyCompleteFilter}`),
     });
+    const dailyReportRows: any[] = Array.isArray(dailyReportData) ? dailyReportData : [];
+    const monthlyCompleteRows: any[] = Array.isArray(monthlyCompleteData) ? monthlyCompleteData : [];
 
     const { data: promotionsRes } = useQuery<{ data: Promotion[] }>({
         queryKey: ["/api/drm/promotions", "banner"],
@@ -282,19 +354,27 @@ export default function SeoSmmExecutiveDashboard() {
                         </CardHeader>
                         <div className="divide-y divide-slate-100 dark:divide-zinc-800">
                             {tasksLoading ? (
-                                <div className="p-6 text-center text-[13px] text-slate-400">Loading...</div>
+                                Array.from({ length: 3 }).map((_, idx) => (
+                                    <div key={`task-skel-${idx}`} className="flex items-center justify-between p-4">
+                                        <div className="space-y-1.5"><Skeleton className="h-4 w-48" /><Skeleton className="h-3 w-32" /></div>
+                                        <Skeleton className="h-8 w-28" />
+                                    </div>
+                                ))
                             ) : myTasks.length === 0 ? (
                                 <div className="p-6 text-center text-[13px] text-slate-400">
                                     {projectTab === "assign" ? "No new tasks assigned yet." : projectTab === "working" ? "Nothing in progress." : projectTab === "submitted" ? "Nothing waiting on the manager's review." : "Nothing completed yet."}
                                 </div>
-                            ) : myTasks.map((task: any) => (
-                                <div key={task.id} className="flex items-center justify-between p-4">
-                                    <div>
-                                        <p className="text-[13px] font-bold text-slate-800 dark:text-zinc-100">{task.title}</p>
+                            ) : pageSlice(myTasks, tasksPage).map((task: any) => (
+                                <div key={task.id} className="flex items-center justify-between gap-3 p-4">
+                                    <div className="min-w-0">
+                                        <p className="text-[13px] font-bold text-slate-800 dark:text-zinc-100">{task.title} {task.isLegacy && <span className="ml-1 inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-slate-100 text-slate-500 dark:bg-zinc-800 dark:text-zinc-400" title="Assigned in the old DRM">Old DRM</span>}</p>
+                                        {task.project?.name && <p className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">{task.project.name}</p>}
                                         {task.description && <p className="text-[11px] text-slate-400">{task.description}</p>}
                                         {projectTab === "working" && <div className="mt-1"><TaskCountdown dueDate={task.dueDate} /></div>}
                                     </div>
-                                    {projectTab === "assign" && (
+                                    <div className="flex items-center gap-2 shrink-0">
+                                    {task.projectId && <ProjectDocsButton projectId={task.projectId} title={task.project?.name || task.title} />}
+                                    {projectTab === "assign" && !task.isLegacy && (
                                         <Button
                                             size="sm"
                                             className="h-8 px-3 text-[12px] bg-emerald-600 hover:bg-emerald-700"
@@ -304,7 +384,7 @@ export default function SeoSmmExecutiveDashboard() {
                                             <Play className="w-3.5 h-3.5 mr-1" /> Start Working
                                         </Button>
                                     )}
-                                    {projectTab === "working" && (
+                                    {projectTab === "working" && !task.isLegacy && (
                                         <Button
                                             size="sm"
                                             className="h-8 px-3 text-[12px] bg-emerald-600 hover:bg-emerald-700"
@@ -314,14 +394,18 @@ export default function SeoSmmExecutiveDashboard() {
                                             <CheckSquare className="w-3.5 h-3.5 mr-1" /> Submit for Review
                                         </Button>
                                     )}
-                                    {projectTab === "submitted" && (
+                                    {projectTab === "submitted" && !task.isLegacy && (
                                         <span className="text-[11px] font-semibold text-amber-600 bg-amber-50 border border-amber-200 rounded-full px-2.5 py-1">
                                             Awaiting manager review
                                         </span>
                                     )}
+                                    </div>
                                 </div>
                             ))}
                         </div>
+                        {!tasksLoading && (
+                            <TableListPagination page={tasksPage} pageSize={LIST_PAGE_SIZE} total={myTasks.length} onPageChange={setTasksPage} />
+                        )}
                     </Card>
 
                     {/* Daily Report */}
@@ -355,8 +439,8 @@ export default function SeoSmmExecutiveDashboard() {
                                         </TableRow>
                                     </TableHeader>
                                     <TableBody>
-                                        {(dailyReportData as any[])?.length > 0 ? (
-                                            (dailyReportData as any[]).map((row, idx) => (
+                                        {dailyReportRows.length > 0 ? (
+                                            pageSlice(dailyReportRows, dailyReportPage).map((row, idx) => (
                                                 <ReportTableRow key={idx} name={row.name} company={row.company} project={row.project} status={row.status} spent={row.spent} dotColor="bg-yellow-400" />
                                             ))
                                         ) : (
@@ -366,6 +450,7 @@ export default function SeoSmmExecutiveDashboard() {
                                         )}
                                     </TableBody>
                                 </Table>
+                                <TableListPagination page={dailyReportPage} pageSize={LIST_PAGE_SIZE} total={dailyReportRows.length} onPageChange={setDailyReportPage} />
                             </div>
                         </CardContent>
                     </Card>
@@ -400,8 +485,8 @@ export default function SeoSmmExecutiveDashboard() {
                                     </TableRow>
                                 </TableHeader>
                                 <TableBody>
-                                    {(monthlyCompleteData as any[])?.length > 0 ? (
-                                        (monthlyCompleteData as any[]).map((row, idx) => (
+                                    {monthlyCompleteRows.length > 0 ? (
+                                        pageSlice(monthlyCompleteRows, monthlyCompletePage).map((row, idx) => (
                                             <ReportTableRow key={idx} name={row.name} company={row.company} project={row.project} status={row.status} spent={row.spent} dotColor="bg-emerald-400" />
                                         ))
                                     ) : (
@@ -412,6 +497,7 @@ export default function SeoSmmExecutiveDashboard() {
                                 </TableBody>
                             </Table>
                         </div>
+                        <TableListPagination page={monthlyCompletePage} pageSize={LIST_PAGE_SIZE} total={monthlyCompleteRows.length} onPageChange={setMonthlyCompletePage} />
                     </Card>
                 </div>
 

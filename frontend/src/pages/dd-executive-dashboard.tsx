@@ -1,4 +1,4 @@
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect } from "react";
 import { isSupportModuleEnabled } from "@/lib/feature-flags";
 import { apiRequestJson, apiRequest, queryClient, throwIfResNotOk } from "@/lib/queryClient";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -80,6 +80,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { Button } from "@/components/ui/button";
 import { motion } from "framer-motion";
 import { cn } from "@/lib/utils";
+import { SimplePager, pageSlice } from "@/components/simple-pager";
+import { ProjectDocsButton } from "@/components/project-docs-button";
 import { DashboardPromotionAside } from "@/components/dashboard-promotion-aside";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "wouter";
@@ -97,15 +99,22 @@ export default function DDExecutiveDashboard() {
     const { toast } = useToast();
     const storedName = sessionStorage.getItem("userName") || "User";
     const storedEmail = sessionStorage.getItem("userEmail") || "user@example.com";
-    const [activeTab, setActiveTab] = useState("today");
+    const [activeTab, setActiveTab] = useState("all"); // "all" shows old DRM tasks too
     const [selectedTask, setSelectedTask] = useState<any>(null);
     const [isDetailModalOpen, setIsDetailModalOpen] = useState(false);
     const [isCreateTaskModalOpen, setIsCreateTaskModalOpen] = useState(false);
     const [confirmSaveModalOpen, setConfirmSaveModalOpen] = useState(false);
 
-    const [topSellingFilter, setTopSellingFilter] = useState("TD");
+    const [topSellingFilter, setTopSellingFilter] = useState("OverAll"); // default = all-time
     const [dailyReportFilter, setDailyReportFilter] = useState("daily");
     const [monthlyCompleteFilter, setMonthlyCompleteFilter] = useState("MO");
+    const PAGE_SIZE = 10;
+    const [taskPage, setTaskPage] = useState(1);
+    const [dailyPage, setDailyPage] = useState(1);
+    const [monthlyPage, setMonthlyPage] = useState(1);
+    useEffect(() => { setTaskPage(1); }, [activeTab]);
+    useEffect(() => { setDailyPage(1); }, [dailyReportFilter]);
+    useEffect(() => { setMonthlyPage(1); }, [monthlyCompleteFilter]);
     const [confirmAction, setConfirmAction] = useState<"task" | null>(null);
     const [showConfirm, setShowConfirm] = useState(false);
     const [taskDetails, setTaskDetails] = useState({
@@ -317,7 +326,7 @@ export default function DDExecutiveDashboard() {
                 <div className="flex items-center justify-between mb-4">
                     <h2 className="text-[16px] font-bold text-slate-700 dark:text-zinc-400">Top Selling</h2>
                     <Select value={topSellingFilter} onValueChange={setTopSellingFilter}>
-                        <SelectTrigger className="w-20 h-8 text-[12px] border-slate-200 bg-white dark:bg-zinc-900 dark:border-zinc-800">
+                        <SelectTrigger className="w-24 h-8 text-[12px] border-slate-200 bg-white dark:bg-zinc-900 dark:border-zinc-800">
                             <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
@@ -325,6 +334,7 @@ export default function DDExecutiveDashboard() {
                             <SelectItem value="WK">WK</SelectItem>
                             <SelectItem value="MH">MH</SelectItem>
                             <SelectItem value="QU">QU</SelectItem>
+                            <SelectItem value="OverAll">OverAll</SelectItem>
                         </SelectContent>
                     </Select>
                 </div>
@@ -384,6 +394,15 @@ export default function DDExecutiveDashboard() {
                                     <button
                                         className={cn(
                                             "px-10 py-2 rounded-md text-[13px] font-bold transition-all",
+                                            activeTab === 'all' ? "bg-[#059669] text-white shadow-sm" : "text-slate-500 dark:text-slate-400 hover:text-slate-700"
+                                        )}
+                                        onClick={() => setActiveTab('all')}
+                                    >
+                                        All
+                                    </button>
+                                    <button
+                                        className={cn(
+                                            "px-10 py-2 rounded-md text-[13px] font-bold transition-all",
                                             activeTab === 'today' ? "bg-[#059669] text-white shadow-sm" : "text-slate-500 dark:text-slate-400 hover:text-slate-700"
                                         )}
                                         onClick={() => setActiveTab('today')}
@@ -419,11 +438,16 @@ export default function DDExecutiveDashboard() {
                                 </TableHeader>
                                 <TableBody>
                                     {(taskListData as any[])?.length > 0 ? (
-                                        (taskListData as any[]).map((task) => (
+                                        pageSlice(taskListData as any[], taskPage, PAGE_SIZE).map((task: any) => (
                                             <TableRow key={task.id} className="hover:bg-slate-50 border-slate-50 group dark:hover:bg-zinc-800 dark:border-zinc-800">
                                                 <TableCell className="py-4 pl-6 text-sm font-bold text-slate-700 dark:text-zinc-400">{task.company}</TableCell>
                                                 <TableCell className="py-4 text-sm font-bold text-slate-500 dark:text-zinc-400">{task.project}</TableCell>
-                                                <TableCell className="py-4 text-sm font-black text-slate-700 dark:text-zinc-400">{task.task}</TableCell>
+                                                <TableCell className="py-4 text-sm font-black text-slate-700 dark:text-zinc-400">
+                                                    {task.task}
+                                                    {task.isLegacy && (
+                                                        <span className="ml-2 inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-slate-100 text-slate-500 dark:bg-zinc-800 dark:text-zinc-400" title="Assigned in the old DRM">Old DRM</span>
+                                                    )}
+                                                </TableCell>
                                                 <TableCell className="py-4 text-center">
                                                     <span className={cn(
                                                         "inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-black uppercase",
@@ -436,6 +460,10 @@ export default function DDExecutiveDashboard() {
                                                 </TableCell>
                                                 <TableCell className="py-4 text-center">
                                                     <div className="flex items-center justify-center gap-2">
+                                                        <ProjectDocsButton projectId={task.projectId} title={task.company} />
+                                                        {task.isLegacy ? (
+                                                            <span className="text-[11px] text-slate-400" title={task.description}>-</span>
+                                                        ) : (
                                                         <button
                                                             title="View in PMS Task System"
                                                             onClick={() => {
@@ -447,6 +475,7 @@ export default function DDExecutiveDashboard() {
                                                         >
                                                             <Eye className="h-4 w-4 text-indigo-400" />
                                                         </button>
+                                                        )}
                                                     </div>
                                                 </TableCell>
                                                 <TableCell className="py-4 pr-6 text-right">
@@ -464,6 +493,7 @@ export default function DDExecutiveDashboard() {
                                 </TableBody>
                             </Table>
                         </div>
+                        <SimplePager page={taskPage} pageSize={PAGE_SIZE} total={(taskListData as any[])?.length || 0} onPageChange={setTaskPage} />
                     </Card>
 
                     {/* Daily Report */}
@@ -535,7 +565,7 @@ export default function DDExecutiveDashboard() {
                                     </TableHeader>
                                     <TableBody>
                                         {(dailyReportData as any[])?.length > 0 ? (
-                                            (dailyReportData as any[]).map((row, idx) => (
+                                            pageSlice(dailyReportData as any[], dailyPage, PAGE_SIZE).map((row: any, idx: number) => (
                                                 <ReportTableRow 
                                                     key={idx}
                                                     name={row.name}
@@ -554,6 +584,7 @@ export default function DDExecutiveDashboard() {
                                     </TableBody>
                                 </Table>
                             </div>
+                            <SimplePager page={dailyPage} pageSize={PAGE_SIZE} total={(dailyReportData as any[])?.length || 0} onPageChange={setDailyPage} className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-3" />
                         </CardContent>
                     </Card>
 
@@ -588,7 +619,7 @@ export default function DDExecutiveDashboard() {
                                 </TableHeader>
                                 <TableBody>
                                     {(monthlyCompleteData as any[])?.length > 0 ? (
-                                        (monthlyCompleteData as any[]).map((row, idx) => (
+                                        pageSlice(monthlyCompleteData as any[], monthlyPage, PAGE_SIZE).map((row: any, idx: number) => (
                                             <ReportTableRow 
                                                 key={idx}
                                                 name={row.name}
@@ -607,6 +638,7 @@ export default function DDExecutiveDashboard() {
                                 </TableBody>
                             </Table>
                         </div>
+                        <SimplePager page={monthlyPage} pageSize={PAGE_SIZE} total={(monthlyCompleteData as any[])?.length || 0} onPageChange={setMonthlyPage} />
                     </Card>
                 </div>
 
@@ -618,7 +650,7 @@ export default function DDExecutiveDashboard() {
                         <CardHeader className="py-4 px-6 border-b border-slate-50 flex flex-row items-center justify-between dark:border-zinc-800">
                             <CardTitle className="text-[16px] font-bold text-slate-700 tracking-tight dark:text-zinc-400">Activities</CardTitle>
                             <Select value={topSellingFilter} onValueChange={setTopSellingFilter}>
-                                <SelectTrigger className="w-16 h-8 text-[12px] border-slate-200 dark:border-zinc-800">
+                                <SelectTrigger className="w-24 h-8 text-[12px] border-slate-200 dark:border-zinc-800">
                                     <SelectValue />
                                 </SelectTrigger>
                                 <SelectContent>
@@ -626,6 +658,7 @@ export default function DDExecutiveDashboard() {
                                     <SelectItem value="WK">WK</SelectItem>
                                     <SelectItem value="MH">MH</SelectItem>
                                     <SelectItem value="QU">QU</SelectItem>
+                                    <SelectItem value="OverAll">OverAll</SelectItem>
                                 </SelectContent>
                             </Select>
                         </CardHeader>

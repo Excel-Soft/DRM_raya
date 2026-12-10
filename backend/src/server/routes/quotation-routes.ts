@@ -9,6 +9,8 @@ import {
   revalidateStoredQuotationEligibility,
   resolveDownstreamKindForQuotation,
   validateQuotationItemsForCustomer,
+  findDuplicateQuotationForService,
+  duplicateQuotationMessage,
   type QuotationItemEligibility,
 } from "../services/sales-workflow.service";
 
@@ -199,6 +201,9 @@ async function ensureQuotationTables() {
       );
       await client.query(
         `create index if not exists idx_quotations_created_at on quotations(created_at);`,
+      );
+      await client.query(
+        `create index if not exists idx_quotations_created_by_at on quotations(created_by, created_at desc);`,
       );
       await client.query(
         `create index if not exists idx_quotation_items_quotation on quotation_items(quotation_id);`,
@@ -411,6 +416,69 @@ function mapQuotationRow(row: QuotationRow) {
     hodComment: row.hod_comment,
     quotationType: row.quotation_type,
   };
+}
+
+/** Package-GM Add form: PKR / customer $ from quotation, linked invoice, or USD×rate. */
+async function resolveGmBillingPrefill(
+  client: PoolClient,
+  quotationId: string,
+  q: ReturnType<typeof mapQuotationRow>,
+): Promise<{ pkrAmount: number | null; dollarRate: number; customerDollar: number | null }> {
+  let dollarRate = Number(q.dollarRate) || 0;
+  let pkrAmount: number | null =
+    q.pkrTotal != null && Number(q.pkrTotal) > 0 ? Math.round(Number(q.pkrTotal)) : null;
+
+  if (pkrAmount == null) {
+    const invRes = await client.query<{
+      total: string;
+      dollar_rate: string;
+      currency: string | null;
+    }>(
+      `select total, dollar_rate, currency
+         from drm.invoices
+        where quotation_id = $1::uuid
+        order by created_at desc
+        limit 1`,
+      [quotationId],
+    );
+    const inv = invRes.rows[0];
+    if (inv) {
+      const invTotal = Number(inv.total);
+      const invRate = Number(inv.dollar_rate);
+      if (invRate > 0) dollarRate = invRate;
+      const cur = String(inv.currency || "").trim().toUpperCase();
+      if (invTotal > 0) {
+        if (cur === "PKR") {
+          pkrAmount = Math.round(invTotal);
+        } else if (cur === "USD" && dollarRate > 0) {
+          pkrAmount = Math.round(invTotal * dollarRate);
+        } else if (dollarRate > 0 && invTotal > dollarRate * 3) {
+          // Legacy invoices sometimes omit currency while total is stored in PKR.
+          pkrAmount = Math.round(invTotal);
+        } else if (dollarRate > 0) {
+          pkrAmount = Math.round(invTotal * dollarRate);
+        }
+      }
+    }
+  }
+
+  if (pkrAmount == null) {
+    const usdPayable = Number(q.grandTotal ?? q.amount ?? 0);
+    if (usdPayable > 0 && dollarRate > 0) {
+      // Same rule as computeTotals: an "In Amount" PKR discount comes off the PKR total
+      // (a PERCENT discount is already inside grandTotal). Many quotations (old-DRM imports)
+      // have no pkr_total stored, and skipping this made the GM form show e.g. ₨512,787
+      // instead of ₨439,137 (Basic Plus $1859 x 275.84 − ₨73,650).
+      const dType = String(q.discountType || "AMOUNT").toUpperCase();
+      const pkrCut = dType === "PERCENT" || dType === "PERCENTAGE" ? 0 : Number(q.discountValue) || 0;
+      pkrAmount = Math.round(Math.max(usdPayable * dollarRate - pkrCut, 0));
+    }
+  }
+
+  const customerDollar =
+    pkrAmount != null && dollarRate > 0 ? Number((pkrAmount / dollarRate).toFixed(2)) : null;
+
+  return { pkrAmount, dollarRate, customerDollar };
 }
 
 function mapItemRow(row: QuotationItemRow) {
@@ -650,14 +718,17 @@ async function fetchQuotation(id: string) {
       [id],
     );
     const e = extra.rows[0] ?? {};
+    const quotation = {
+      ...mapQuotationRow(qRes.rows[0]),
+      customerAddress: e.customer_address ?? null,
+      customerPhone: e.customer_phone ?? null,
+      legacyNumber: e.legacy_number ?? null,
+    };
+    const gmPrefill = await resolveGmBillingPrefill(client, id, quotation);
     return {
-      quotation: {
-        ...mapQuotationRow(qRes.rows[0]),
-        customerAddress: e.customer_address ?? null,
-        customerPhone: e.customer_phone ?? null,
-        legacyNumber: e.legacy_number ?? null,
-      },
+      quotation,
       items: itemsRes.rows.map((r) => ({ ...mapItemRow(r), productName: r.product_name ?? null })),
+      gmPrefill,
     };
   } finally {
     client.release();
@@ -875,17 +946,18 @@ export function registerQuotationRoutes(app: Express) {
   // requireManualInvoiceCreator's sales_executive carve-out), which stamps
   // quotations.converted_invoice_id/converted_at).
   app.get("/api/sales/quotations/my-summary", async (req, res) => {
+    if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+    const client = await pool.connect();
     try {
-      if (!req.user) return res.status(401).json({ error: "Not authenticated" });
       await ensureQuotationTables();
-      const result = await pool.query(
+      await client.query("set local statement_timeout = '25000'");
+      // Fetch the 200 most recent quotations first — joining/aggregating all
+      // line items for every quotation by this user before LIMIT was timing out.
+      const result = await client.query(
         `select q.id, q.company, q.customer_id, q.save_status, q.confirmed_at, q.hod_status, q.hod_comment,
-                q.converted_invoice_id, q.converted_gm_id, q.downstream_kind, q.converted_at, q.created_at,
-                coalesce(string_agg(distinct qi.detail, ', ') filter (where qi.detail is not null and qi.detail != ''), '') as service_details
+                q.converted_invoice_id, q.converted_gm_id, q.downstream_kind, q.converted_at, q.created_at
            from quotations q
-           left join quotation_items qi on qi.quotation_id = q.id
           where q.created_by = $1
-          group by q.id
           order by q.created_at desc
           limit 200`,
         [req.user.userId],
@@ -893,7 +965,7 @@ export function registerQuotationRoutes(app: Express) {
       const quotationIds = result.rows.map((r: { id: string }) => r.id);
       const labelsByQuotationId = new Map<string, string[]>();
       if (quotationIds.length > 0) {
-        const linesRes = await pool.query(
+        const linesRes = await client.query(
           `select qi.quotation_id, qi.detail, s.name as product_name
              from quotation_items qi
              left join drm.service_subservices s on s.id::text = qi.product_id
@@ -909,16 +981,9 @@ export function registerQuotationRoutes(app: Express) {
       }
       const resolvedKindById = new Map<string, DownstreamKind>();
       for (const r of result.rows) {
-        const labels =
-          labelsByQuotationId.get(r.id) ??
-          (r.service_details ? String(r.service_details).split(",").map((s: string) => s.trim()) : []);
+        const labels = labelsByQuotationId.get(r.id) ?? [];
         const kind = classifyDownstreamFromLineLabels(labels);
-        if (kind) {
-          resolvedKindById.set(r.id, kind);
-          if (r.downstream_kind !== kind) {
-            void pool.query(`update quotations set downstream_kind = $2 where id = $1`, [r.id, kind]);
-          }
-        }
+        if (kind) resolvedKindById.set(r.id, kind);
       }
       const stripServiceDetails = (raw: string) =>
         String(raw || "")
@@ -928,16 +993,8 @@ export function registerQuotationRoutes(app: Express) {
           .trim();
 
       const rows = result.rows.map((r: any, idx: number) => {
-        const labelList =
-          labelsByQuotationId.get(r.id) ??
-          (r.service_details
-            ? String(r.service_details)
-                .split(",")
-                .map((s: string) => stripServiceDetails(s))
-                .filter(Boolean)
-            : []);
-        const serviceSummary =
-          [...new Set(labelList)].slice(0, 4).join(", ") || stripServiceDetails(r.service_details) || "-";
+        const labelList = (labelsByQuotationId.get(r.id) ?? []).map((s) => stripServiceDetails(s)).filter(Boolean);
+        const serviceSummary = [...new Set(labelList)].slice(0, 4).join(", ") || "-";
         let statusComment = r.save_status || "Pending";
         if (r.hod_status === "rejected") statusComment = r.hod_comment ? `Rejected: ${r.hod_comment}` : "Rejected";
         else if (r.converted_invoice_id) statusComment = "Converted to Invoice";
@@ -971,7 +1028,10 @@ export function registerQuotationRoutes(app: Express) {
       // it belongs in the "converted" bucket too.
       const convertedInvoices = rows.filter((r) => r.isConverted || r.isGmConverted);
       const approved = rows.filter((r) => r.isApproved && !r.isConverted && !r.isGmConverted);
-      const pendingRejected = rows.filter((r) => !r.isApproved && !r.isConverted && !r.isGmConverted);
+      // HOD-rejected first, so the salesperson sees what needs Edit / Delete / Resubmit.
+      const pendingRejected = rows
+        .filter((r) => !r.isApproved && !r.isConverted && !r.isGmConverted)
+        .sort((x, y) => Number(y.isRejected) - Number(x.isRejected));
       res.json({
         success: true,
         approved: { count: approved.length, items: approved },
@@ -981,6 +1041,8 @@ export function registerQuotationRoutes(app: Express) {
     } catch (err: any) {
       console.error("Error fetching my-quotations summary", err);
       res.status(500).json({ error: "InternalError", message: "Failed to fetch quotations summary" });
+    } finally {
+      client.release();
     }
   });
 
@@ -992,7 +1054,7 @@ export function registerQuotationRoutes(app: Express) {
       if (!req.user) return res.status(401).json({ error: "Not authenticated" });
       await ensureQuotationTables();
       const result = await pool.query(
-        `select q.id, q.company, q.confirmed_at, q.created_at, u.name as created_by_name,
+        `select q.id, q.company, q.confirmed_at, q.created_at, u.name as created_by_name, q.hod_comment,
                 coalesce(string_agg(distinct qi.detail, ', ') filter (where qi.detail is not null and qi.detail != ''), '') as service_details
            from quotations q
            left join quotation_items qi on qi.quotation_id = q.id
@@ -1012,6 +1074,8 @@ export function registerQuotationRoutes(app: Express) {
           serviceDetails: r.service_details || "-",
           createdBy: r.created_by_name || "-",
           confirmedAt: r.confirmed_at,
+          // Set when the quotation was sent back because its GM was deleted.
+          gmDeletedNote: typeof r.hod_comment === "string" && r.hod_comment.startsWith("GM deleted") ? r.hod_comment : null,
         })),
       });
     } catch (err: any) {
@@ -1046,15 +1110,43 @@ export function registerQuotationRoutes(app: Express) {
       const page = Math.max(1, parseInt(String(req.query.page ?? "1"), 10) || 1);
       const limit = Math.min(200, Math.max(1, parseInt(String(req.query.limit ?? "20"), 10) || 20));
 
-      const conditions = ["q.created_at >= $1", "q.created_at < ($2::date + interval '1 day')"];
-      const params: any[] = [startDate, endDate];
+      // Search by Quotation ID as shown in the report: old-DRM number ("6578" / "LEG-006578"),
+      // new-app number ("QUO-00012"), or the start of the raw id. An ID search ignores the
+      // date range (the quotation may be from another month); otherwise it matches company.
+      const legacyIdMatch = /^(?:LEG-?)?0*(\d{1,9})$/i.exec(search);
+      const appNoMatch = /^QUO-?0*(\d{1,9})$/i.exec(search);
+      const rawIdMatch = !legacyIdMatch && /^[0-9a-f]{8}(?:-[0-9a-f-]{0,28})?$/i.test(search);
+      const idSearch = !!(legacyIdMatch || appNoMatch || rawIdMatch);
+      const conditions: string[] = [];
+      const params: any[] = [];
+      if (!idSearch) {
+        params.push(startDate, endDate);
+        conditions.push("q.created_at >= $1", "q.created_at < ($2::date + interval '1 day')");
+      }
       if (status === "Pending") conditions.push("(q.hod_status is null or lower(q.hod_status) = 'pending')");
       else if (status === "Approved") conditions.push("q.hod_status = 'approved'");
       else if (status === "Rejected") conditions.push("q.hod_status = 'rejected'");
-      if (search) {
+      if (legacyIdMatch) {
+        params.push(legacyIdMatch[1], `%${search}%`);
+        conditions.push(`(q.id::text IN (select ml.modern_id from migration_meta.migration_legacy_ids ml
+                                          where ml.modern_table = 'quotations' and ml.legacy_id = $${params.length - 1})
+                          or q.company ILIKE $${params.length})`);
+      } else if (appNoMatch) {
+        params.push(Number(appNoMatch[1]));
+        conditions.push(`q.id = (select z.id from (
+                            select q2.id, row_number() over (order by q2.created_at, q2.id) as n
+                              from quotations q2
+                             where not exists (select 1 from migration_meta.migration_legacy_ids m
+                                                where m.modern_table = 'quotations' and m.modern_id = q2.id::text)
+                          ) z where z.n = $${params.length})`);
+      } else if (rawIdMatch) {
+        params.push(`${search.toLowerCase()}%`);
+        conditions.push(`q.id::text LIKE $${params.length}`);
+      } else if (search) {
         params.push(`%${search}%`);
         conditions.push(`q.company ILIKE $${params.length}`);
       }
+      if (!conditions.length) conditions.push("true");
       const where = conditions.join(" and ");
 
       const countRes = await pool.query(`select count(*)::int as total from quotations q where ${where}`, params);
@@ -1062,11 +1154,29 @@ export function registerQuotationRoutes(app: Express) {
 
       params.push(limit, (page - 1) * limit);
       const dataRes = await pool.query(
-        `select q.id, q.created_at, q.company, q.grand_total, q.hod_status, q.hod_comment,
+        // Display ID: old-DRM quotations keep their original number (LEG-006568, like
+        // invoices); new-app quotations get QUO-00001.. in creation order.
+        `with appq as (
+           select q2.id, row_number() over (order by q2.created_at, q2.id) as n
+             from quotations q2
+            where not exists (select 1 from migration_meta.migration_legacy_ids m
+                               where m.modern_table = 'quotations' and m.modern_id = q2.id::text)
+         )
+         select q.id, q.created_at, q.company, q.grand_total, q.hod_status, q.hod_comment,
                 q.confirmed_at, q.converted_invoice_id, q.converted_gm_id, q.converted_at,
+                coalesce(
+                  'LEG-' || lpad(min(lq.legacy_id), 6, '0'),
+                  'QUO-' || lpad(min(appq.n)::text, 5, '0')
+                ) as display_id,
                 coalesce(string_agg(distinct qi.detail, ', ') filter (where qi.detail is not null and qi.detail != ''), '') as service_details
            from quotations q
            left join quotation_items qi on qi.quotation_id = q.id
+           left join appq on appq.id = q.id
+           left join lateral (
+             select ml.legacy_id from migration_meta.migration_legacy_ids ml
+              where ml.modern_table = 'quotations' and ml.modern_id = q.id::text
+              limit 1
+           ) lq on true
           where ${where}
           group by q.id
           order by q.created_at desc
@@ -1077,6 +1187,7 @@ export function registerQuotationRoutes(app: Express) {
       const rows = dataRes.rows.map((r, idx) => ({
         no: (page - 1) * limit + idx + 1,
         id: r.id,
+        displayId: r.display_id || String(r.id).slice(0, 8),
         date: r.created_at,
         companyName: r.company || "-",
         services: r.service_details || "-",
@@ -1084,12 +1195,79 @@ export function registerQuotationRoutes(app: Express) {
         hodStatus: r.hod_status,
         hodComment: r.hod_comment,
         confirmed: !!r.confirmed_at,
-        isLocked: r.hod_status === "approved" || !!r.converted_invoice_id || !!r.converted_gm_id || !!r.converted_at,
+        // Old DRM: status is changeable until the quotation is used for an active invoice / GM.
+        isLocked: !!r.converted_invoice_id || !!r.converted_gm_id || !!r.converted_at,
       }));
       res.json({ rows, total, page, limit });
     } catch (err: any) {
       console.error("Error building quotation report", err);
       res.status(500).json({ error: "InternalError", message: "Failed to load the quotation report" });
+    }
+  });
+
+  // Quotation Report status dropdown (old DRM quotation_report.php update_status): the HOD
+  // can set Pending / Approved / Rejected on any quotation that hasn't been used for an
+  // invoice / GM yet. Approve re-runs the same eligibility check as hod-approve; Reject
+  // needs a reason; Pending puts it back into the HOD queue.
+  app.post("/api/reports/quotation-report/:id/status", async (req, res) => {
+    try {
+      if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+      if (!hasHodAccess(req)) return res.status(403).json({ error: "FORBIDDEN", message: "Only a HOD can change quotation status" });
+      await ensureQuotationTables();
+      const status = String(req.body?.status ?? "").trim().toLowerCase();
+      if (!["pending", "approved", "rejected"].includes(status)) {
+        return res.status(400).json({ error: "BadRequest", message: "status must be Pending, Approved or Rejected" });
+      }
+      const existing = await pool.query<QuotationRow>(`select * from quotations where id = $1`, [req.params.id]);
+      const q: any = existing.rows[0];
+      if (!q) return res.status(404).json({ error: "NotFound", message: "Quotation not found" });
+      if (q.converted_invoice_id || q.converted_gm_id || q.converted_at) {
+        return res.status(409).json({ error: "LOCKED", message: "Cannot update status. Quotation is already converted to an active Invoice or GM." });
+      }
+      let updated;
+      if (status === "approved") {
+        const client = await pool.connect();
+        let downstreamKind: DownstreamKind | null = null;
+        try {
+          const revalid = await revalidateStoredQuotationEligibility(client, req.params.id);
+          if (!revalid.ok) return res.status(409).json({ error: revalid.code, message: revalid.message });
+          downstreamKind = await resolveDownstreamKindForQuotation(client, req.params.id);
+        } finally {
+          client.release();
+        }
+        updated = await pool.query<QuotationRow>(
+          `update quotations set hod_status = 'approved', hod_reviewed_by = $2, hod_reviewed_at = now(),
+                  confirmed_at = coalesce(confirmed_at, now()), downstream_kind = coalesce($3, downstream_kind), updated_at = now()
+            where id = $1 and converted_invoice_id is null and converted_gm_id is null and converted_at is null
+            returning *`,
+          [req.params.id, req.user.userId, downstreamKind],
+        );
+      } else if (status === "rejected") {
+        const reason = typeof req.body?.reason === "string" ? req.body.reason.trim().slice(0, 500) : "";
+        if (!reason) return res.status(400).json({ error: "REASON_REQUIRED", message: "Rejection reason is required" });
+        updated = await pool.query<QuotationRow>(
+          `update quotations set hod_status = 'rejected', hod_reviewed_by = $2, hod_reviewed_at = now(), hod_comment = $3,
+                  confirmed_at = coalesce(confirmed_at, now()), updated_at = now()
+            where id = $1 and converted_invoice_id is null and converted_gm_id is null and converted_at is null
+            returning *`,
+          [req.params.id, req.user.userId, reason],
+        );
+      } else {
+        updated = await pool.query<QuotationRow>(
+          `update quotations set hod_status = null, hod_reviewed_by = null, hod_reviewed_at = null, hod_comment = null,
+                  confirmed_at = coalesce(confirmed_at, now()), updated_at = now()
+            where id = $1 and converted_invoice_id is null and converted_gm_id is null and converted_at is null
+            returning *`,
+          [req.params.id],
+        );
+      }
+      if (!updated.rows[0]) {
+        return res.status(409).json({ error: "LOCKED", message: "Cannot update status. Quotation is already converted to an active Invoice or GM." });
+      }
+      res.json({ success: true, data: mapQuotationRow(updated.rows[0]) });
+    } catch (err: any) {
+      console.error("Error updating quotation report status", err);
+      res.status(500).json({ error: "InternalError", message: "Failed to update quotation status" });
     }
   });
 
@@ -1269,21 +1447,10 @@ export function registerQuotationRoutes(app: Express) {
         const productIds = parsed.data.items.map((i) => i.productId).filter(Boolean);
         if (parsed.data.customerId) {
           for (const pid of productIds) {
-            const dup = await client.query(
-              `select q.id from quotations q
-                 join quotation_items qi on qi.quotation_id = q.id
-                where q.created_by = $1 and q.customer_id = $2 and qi.product_id = $3
-                  and coalesce(q.converted_gm_id, '') = ''
-                  and coalesce(q.converted_invoice_id, '') = ''
-                limit 1`,
-              [String(req.user.userId), parsed.data.customerId, pid],
-            );
-            if (dup.rowCount) {
+            const dup = await findDuplicateQuotationForService(client, parsed.data.customerId, pid, null);
+            if (dup) {
               await client.query("rollback");
-              return res.status(409).json({
-                error: "DUPLICATE_QUOTATION_PRODUCT",
-                message: "You already have an open quotation for this service on this customer.",
-              });
+              return res.status(409).json({ error: "DUPLICATE_QUOTATION_PRODUCT", message: duplicateQuotationMessage(dup) });
             }
           }
         }
@@ -1343,10 +1510,13 @@ export function registerQuotationRoutes(app: Express) {
       const client = await pool.connect();
       try {
         await client.query("begin");
-        const existing = await client.query(`select hod_status, converted_invoice_id, converted_gm_id from quotations where id = $1`, [
+        const existing = await client.query(`select hod_status, converted_invoice_id, converted_gm_id, created_by from quotations where id = $1`, [
           req.params.id,
         ]);
         const row = existing.rows[0];
+        // A HOD editing someone else's quotation (e.g. one sent back after its GM was
+        // deleted) is checked against the quotation creator's followups, not the HOD's.
+        const ownerId = row && hasHodAccess(req) && row.created_by ? String(row.created_by) : String(req.user.userId);
         if (!row) {
           await client.query("rollback");
           return res.status(404).json({ error: "NotFound", message: "Quotation not found" });
@@ -1358,31 +1528,24 @@ export function registerQuotationRoutes(app: Express) {
         const productIds = parsed.data.items.map((i) => i.productId).filter(Boolean);
         if (parsed.data.customerId) {
           for (const pid of productIds) {
-            const dup = await client.query(
-              `select q.id from quotations q
-                 join quotation_items qi on qi.quotation_id = q.id
-                where q.created_by = $1 and q.customer_id = $2 and qi.product_id = $3
-                  and coalesce(q.converted_gm_id, '') = ''
-                  and coalesce(q.converted_invoice_id, '') = ''
-                  and q.id <> $4::uuid
-                limit 1`,
-              [String(req.user.userId), parsed.data.customerId, pid, req.params.id],
-            );
-            if (dup.rowCount) {
+            const dup = await findDuplicateQuotationForService(client, parsed.data.customerId, pid, String(req.params.id));
+            if (dup) {
               await client.query("rollback");
-              return res.status(409).json({
-                error: "DUPLICATE_QUOTATION_PRODUCT",
-                message: "You already have an open quotation for this service on this customer.",
-              });
+              return res.status(409).json({ error: "DUPLICATE_QUOTATION_PRODUCT", message: duplicateQuotationMessage(dup) });
             }
           }
         }
+        const legacyQuote = await client.query(
+          `select 1 from migration_meta.migration_legacy_ids
+            where modern_table = 'quotations' and modern_id = $1 limit 1`,
+          [String(req.params.id)],
+        );
         const eligibility = await validateQuotationItemsForCustomer(
           client,
           parsed.data.customerId,
           productIds,
-          String(req.user.userId),
-          { forQuotationId: req.params.id },
+          ownerId,
+          { forQuotationId: req.params.id, allowWithoutFollowup: (legacyQuote.rowCount ?? 0) > 0 },
         );
         if (!eligibility.ok) {
           await client.query("rollback");
@@ -1404,7 +1567,7 @@ export function registerQuotationRoutes(app: Express) {
           await client.query("rollback");
           return res.status(404).json({ error: "NotFound", message: "Quotation not found" });
         }
-        await markFollowupsConverted(client, parsed.data.customerId, productIds, req.user.userId, updated.quotation.id);
+        await markFollowupsConverted(client, parsed.data.customerId, productIds, ownerId, updated.quotation.id);
         await client.query("commit");
         res.json({ success: true, data: updated });
       } catch (err) {
@@ -1433,12 +1596,25 @@ export function registerQuotationRoutes(app: Express) {
       if (existing.rows[0].created_by !== req.user.userId) {
         return res.status(403).json({ error: "FORBIDDEN", message: "Only the quotation's creator can delete it" });
       }
-      if (existing.rows[0].confirmed_at) {
+      const ex = existing.rows[0] as any;
+      // HOD-rejected quotations may also be deleted by their creator (unless already
+      // turned into a GM / invoice).
+      const isRejected = String(ex.hod_status ?? "").toLowerCase() === "rejected";
+      if (ex.converted_gm_id || ex.converted_invoice_id) {
+        return res.status(409).json({ error: "CONVERTED", message: "This quotation is already used for a GM / invoice" });
+      }
+      if (ex.confirmed_at && !isRejected) {
         return res.status(409).json({ error: "ALREADY_CONFIRMED", message: "A confirmed quotation can no longer be deleted" });
       }
       const client = await pool.connect();
       try {
         await client.query("begin");
+        // Free the follow-up services this quotation had claimed, so they can be quoted again.
+        await client.query(
+          `update drm.followup_subservice_details set converted_quotation_id = null, converted_at = null
+            where converted_quotation_id::text = $1::text`,
+          [req.params.id],
+        );
         await client.query(`delete from quotation_items where quotation_id = $1`, [req.params.id]);
         await client.query(`delete from quotations where id = $1`, [req.params.id]);
         await client.query("commit");

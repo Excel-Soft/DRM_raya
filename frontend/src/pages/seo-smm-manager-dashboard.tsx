@@ -23,6 +23,7 @@ import {
     SelectValue,
 } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Button } from "@/components/ui/button";
 import {
     ChevronRight,
@@ -76,7 +77,69 @@ type Project = {
     };
 };
 
-type TabType = "waiting" | "delay" | "approved" | "inProgress";
+type TabType = "waiting" | "delay" | "approved" | "assigned";
+
+// Same 4-tab project section as the Product Posting manager's verification
+// table, backed by GET /api/seo-smm/projects/queue (row.bucket / row.isDelay).
+const VERIFICATION_TAB_LABELS: Record<TabType, string> = {
+    waiting: "Pending Approvals",
+    delay: "Delay Projects",
+    approved: "Approved Projects",
+    assigned: "Assigned Projects",
+};
+
+function formatShortDate(value?: string | null): string {
+    if (!value) return "—";
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) return "—";
+    return d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+}
+
+function TableListPagination({
+    page,
+    pageSize,
+    total,
+    onPageChange,
+}: {
+    page: number;
+    pageSize: number;
+    total: number;
+    onPageChange: (p: number) => void;
+}) {
+    if (total <= pageSize) return null;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = Math.min(page, totalPages);
+    return (
+        <div className="flex flex-col sm:flex-row items-center justify-between gap-3 px-6 py-3 border-t bg-slate-50/50 dark:bg-zinc-900">
+            <span className="text-[11px] font-medium text-muted-foreground">
+                Showing {(safePage - 1) * pageSize + 1} to {Math.min(safePage * pageSize, total)} of {total}
+            </span>
+            <div className="flex items-center gap-2">
+                <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-[11px] px-3"
+                    disabled={safePage <= 1}
+                    onClick={() => onPageChange(Math.max(1, safePage - 1))}
+                >
+                    Previous
+                </Button>
+                <span className="text-[11px] font-medium px-1">
+                    Page {safePage} of {totalPages}
+                </span>
+                <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-[11px] px-3"
+                    disabled={safePage >= totalPages}
+                    onClick={() => onPageChange(Math.min(totalPages, safePage + 1))}
+                >
+                    Next
+                </Button>
+            </div>
+        </div>
+    );
+}
 
 // Live countdown against a task's due date, ticking every second. Shows
 // elapsed time instead (in red) once the deadline has passed.
@@ -163,31 +226,21 @@ export default function SeoSmmManagerDashboard() {
     const [seoSmmDocConfirm, setSeoSmmDocConfirm] = useState<{ documentId: string; project: string; status: "APPROVED" | "REJECTED" } | null>(null);
     const [seoSmmRejectReason, setSeoSmmRejectReason] = useState("");
 
-    // Sales-uploaded project documents routed to the SEO/SMM department
-    // (drm.projects.department_type = 'SEO_SMM') — back the "Pending"
-    // ("waiting") and "Approved" tabs below. "Delayed" stays as-is (unrelated
-    // OnHold-project view).
-    const { data: pendingSeoSmmProjects = [] } = useQuery<any[]>({
-        queryKey: ["/api/seo-smm/projects?status=pending"],
+    // One queue for all 4 tabs (Pending Approvals / Delay / Approved /
+    // Assigned) — SEO/SMM projects incl. old-DRM imported ones, each row
+    // tagged with bucket + isDelay by GET /api/seo-smm/projects/queue.
+    const { data: seoSmmQueueRes, isLoading: seoSmmQueueLoading } = useQuery<{ success: boolean; data: any[] }>({
+        queryKey: ["/api/seo-smm/projects/queue"],
+        refetchInterval: 60_000,
     });
-    const { data: approvedSeoSmmProjects = [] } = useQuery<any[]>({
-        queryKey: ["/api/seo-smm/projects?status=approved"],
-    });
-    // "In Progress" — approved documents whose assigned task has actually
-    // been started (or finished) by the executive; a project moves here from
-    // "Approved" the moment they click "Start Working".
-    const { data: inProgressSeoSmmProjects = [] } = useQuery<any[]>({
-        queryKey: ["/api/seo-smm/projects?status=in-progress"],
-        refetchInterval: 30_000,
-    });
+    const seoSmmQueue: any[] = Array.isArray(seoSmmQueueRes?.data) ? seoSmmQueueRes!.data : [];
     const verifySeoSmmDocumentMutation = useMutation({
         mutationFn: async ({ documentId, status, reason }: { documentId: string; status: "APPROVED" | "REJECTED"; reason?: string }) => {
             return apiRequestJson("PATCH", `/api/seo-smm/documents/${documentId}/verify`, { status, reason });
         },
         onSuccess: (_data, variables) => {
             toast({ title: variables.status === "APPROVED" ? "Document approved" : "Document rejected — sales exec can now re-upload" });
-            queryClient.invalidateQueries({ queryKey: ["/api/seo-smm/projects?status=pending"] });
-            queryClient.invalidateQueries({ queryKey: ["/api/seo-smm/projects?status=approved"] });
+            queryClient.invalidateQueries({ queryKey: ["/api/seo-smm/projects/queue"] });
             setSeoSmmDocConfirm(null);
             setSeoSmmRejectReason("");
             setVerificationModalOpen(false);
@@ -204,6 +257,21 @@ export default function SeoSmmManagerDashboard() {
     const { data: seoSmmExecutives = [] } = useQuery<any[]>({
         queryKey: ["/api/seo-smm/executives"],
     });
+    // Project form details for the modal — GET /api/projects/:id/details also
+    // falls back to the old-DRM project form for imported projects, whose
+    // drm.project_details row is usually missing.
+    const verificationProjectId: string | undefined = selectedVerificationProject?.projectId;
+    const { data: verificationDetailsRes } = useQuery<{ data?: any }>({
+        queryKey: ["/api/projects", verificationProjectId, "details"],
+        enabled: verificationModalOpen && !!verificationProjectId,
+        queryFn: async () => {
+            const res = await apiRequest("GET", `/api/projects/${verificationProjectId}/details`);
+            if (!res.ok) return { data: null };
+            return res.json();
+        },
+        staleTime: 60_000,
+    });
+    const verificationDetails = verificationDetailsRes?.data ?? null;
     const [assignTaskForm, setAssignTaskForm] = useState({ assigneeId: "", title: "", hours: "" });
     const assignTaskMutation = useMutation({
         mutationFn: async ({ projectId, assigneeId, title, hours }: { projectId: string; assigneeId: string; title: string; hours: string }) => {
@@ -220,8 +288,8 @@ export default function SeoSmmManagerDashboard() {
         onSuccess: () => {
             toast({ title: "Task assigned to executive" });
             setAssignTaskForm({ assigneeId: "", title: "", hours: "" });
-            queryClient.invalidateQueries({ queryKey: ["/api/seo-smm/projects?status=approved"] });
-            queryClient.invalidateQueries({ queryKey: ["/api/seo-smm/projects?status=in-progress"] });
+            queryClient.invalidateQueries({ queryKey: ["/api/seo-smm/projects/queue"] });
+            queryClient.invalidateQueries({ queryKey: ["/api/seo-smm/dashboard/summary"] });
             setVerificationModalOpen(false);
             setSelectedVerificationProject(null);
         },
@@ -357,51 +425,36 @@ export default function SeoSmmManagerDashboard() {
     }, [projects]);
 
     const dynamicTableData = useMemo(() => {
-        const safeProjects = Array.isArray(projects) ? projects : (projects as any)?.data || [];
-
-        // "Pending" — sales-uploaded documents awaiting SEO/SMM review.
-        const waiting = pendingSeoSmmProjects.map((p: any, i: number) => ({
-            no: `${i + 1}`,
-            company: p.company,
+        const statusFor = (p: any): string => {
+            if (p.bucket === "pending") return "Pending Approval";
+            if (p.bucket === "assigned") {
+                if (p.isDelay) {
+                    const due = p.dueAt ? new Date(p.dueAt).getTime() : NaN;
+                    return Number.isFinite(due) && due < Date.now() ? "Overdue" : "Due Soon";
+                }
+                return "Assigned";
+            }
+            return "Approved";
+        };
+        // Backend already sorts newest project first (creation date, else last activity).
+        const toRow = (p: any, i: number) => ({
+            no: p.legacyProjectNumber ? `${p.legacyProjectNumber}` : `${i + 1}`,
+            company: p.company || "N/A",
             project: p.project,
-            status: "Pending",
-            time: p.uploadedAt ? new Date(p.uploadedAt).toLocaleDateString() : "N/A",
-            raw: p,
-        }));
-
-        const delay = safeProjects.filter((p: any) => p.status === "OnHold").map((p: any, i: number) => ({
-            no: `${i + 1}`,
-            company: p.companyName || p.workSpace || "N/A",
-            project: p.name,
-            dep: "SEO/SMM",
-            deadlines: p.endDate ? new Date(p.endDate).toLocaleDateString() : "Expired",
-        }));
-
-        // "Approved" — SEO/SMM-reviewed documents whose task (if any) hasn't
-        // been started yet.
-        const approved = approvedSeoSmmProjects.map((p: any, i: number) => ({
-            no: `${i + 1}`,
-            company: p.company,
-            project: p.project,
-            status: "Approved",
-            time: p.uploadedAt ? new Date(p.uploadedAt).toLocaleDateString() : "N/A",
-            raw: p,
-        }));
-
-        // "In Progress" — the executive has clicked "Start Working" (or
-        // finished); shows the live countdown against the time allotted.
-        const inProgress = inProgressSeoSmmProjects.map((p: any, i: number) => ({
-            no: `${i + 1}`,
-            company: p.company,
-            project: p.project,
-            status: p.taskStatus || "InProgress",
-            time: p.uploadedAt ? new Date(p.uploadedAt).toLocaleDateString() : "N/A",
-            dueDate: p.taskDueDate,
-            raw: p,
-        }));
-
-        return { waiting, delay, approved, inProgress };
-    }, [projects, pendingSeoSmmProjects, approvedSeoSmmProjects, inProgressSeoSmmProjects]);
+            salesPerson: p.salesPerson || null,
+            assigneeName: p.assigneeName || null,
+            dueAt: p.dueAt || null,
+            status: statusFor(p),
+            time: formatShortDate(p.projectCreatedAt || p.lastActivityAt),
+            raw: { ...p, statusLabel: statusFor(p) },
+        });
+        const waiting = seoSmmQueue.filter((p) => p.bucket === "pending").map(toRow);
+        const delay = seoSmmQueue.filter((p) => p.bucket === "assigned" && p.isDelay).map(toRow);
+        const approved = seoSmmQueue.filter((p) => p.bucket === "approved").map(toRow);
+        const assigned = seoSmmQueue.filter((p) => p.bucket === "assigned").map(toRow);
+        return { waiting, delay, approved, assigned };
+    }, [seoSmmQueue]);
+    const showAssigneeCols = activeTab === "assigned" || activeTab === "delay";
 
     const currentTableRows = dynamicTableData[activeTab];
     const statusTrackerTotalPages = Math.max(1, Math.ceil(currentTableRows.length / STATUS_TRACKER_PAGE_SIZE));
@@ -477,21 +530,21 @@ export default function SeoSmmManagerDashboard() {
                                     </div>
                                     <CardTitle className="text-lg font-bold text-slate-800 dark:text-zinc-100">Department Status Tracker</CardTitle>
                                 </div>
-                                <div className="flex items-center gap-1 p-1 bg-white border rounded-xl shadow-sm dark:bg-zinc-900">
-                                    {(["waiting", "delay", "approved", "inProgress"] as TabType[]).map((tab) => (
+                                <div className="flex flex-wrap items-center gap-1 p-1 bg-white border rounded-xl shadow-sm dark:bg-zinc-900">
+                                    {(["waiting", "delay", "approved", "assigned"] as TabType[]).map((tab) => (
                                         <Button
                                             key={tab}
                                             variant="ghost"
                                             size="sm"
                                             className={cn(
-                                                "capitalize h-8 px-4 font-bold text-[11px] tracking-wide rounded-lg transition-all",
+                                                "h-8 px-3 font-bold text-[11px] tracking-wide rounded-lg transition-all whitespace-nowrap",
                                                 activeTab === tab
                                                     ? "bg-emerald-600 text-white hover:bg-emerald-700 shadow-md"
                                                     : "text-slate-500 dark:text-slate-400 hover:text-emerald-600 hover:bg-emerald-50"
                                             )}
                                             onClick={() => handleTabChange(tab)}
                                         >
-                                            {tab === 'waiting' ? 'Pending' : tab === 'delay' ? 'Delayed' : tab === 'approved' ? 'Approved' : 'In Progress'}
+                                            {VERIFICATION_TAB_LABELS[tab]} ({dynamicTableData[tab].length})
                                         </Button>
                                     ))}
                                 </div>
@@ -502,15 +555,33 @@ export default function SeoSmmManagerDashboard() {
                                         <thead>
                                             <tr className="bg-slate-50/80 border-b">
                                                 <th className="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">Client / Company</th>
-                                                <th className="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest text-center">Project Strategy</th>
-                                                <th className="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">Progress</th>
+                                                <th className="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest text-center">Project</th>
+                                                {showAssigneeCols && <th className="px-4 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">Assigned To</th>}
+                                                {showAssigneeCols && <th className="px-4 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">Due Date</th>}
+                                                <th className="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">Status</th>
                                                 <th className="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest text-right">Action</th>
                                             </tr>
                                         </thead>
                                         <tbody className="divide-y divide-slate-100">
-                                            {currentTableRows.length === 0 ? (
+                                            {seoSmmQueueLoading ? (
+                                                Array.from({ length: 5 }).map((_, idx) => (
+                                                    <tr key={`skel-${idx}`}>
+                                                        <td className="px-6 py-5">
+                                                            <div className="flex items-center gap-3">
+                                                                <Skeleton className="w-10 h-10 rounded-full" />
+                                                                <div className="space-y-1.5"><Skeleton className="h-4 w-32" /><Skeleton className="h-3 w-20" /></div>
+                                                            </div>
+                                                        </td>
+                                                        <td className="px-6 py-5"><Skeleton className="h-5 w-24 mx-auto rounded-full" /></td>
+                                                        {showAssigneeCols && <td className="px-4 py-5"><Skeleton className="h-4 w-20" /></td>}
+                                                        {showAssigneeCols && <td className="px-4 py-5"><Skeleton className="h-4 w-16" /></td>}
+                                                        <td className="px-6 py-5"><Skeleton className="h-5 w-20" /></td>
+                                                        <td className="px-6 py-5"><Skeleton className="h-8 w-8 ml-auto rounded-lg" /></td>
+                                                    </tr>
+                                                ))
+                                            ) : currentTableRows.length === 0 ? (
                                                 <tr>
-                                                    <td colSpan={4} className="px-6 py-20 text-center">
+                                                    <td colSpan={showAssigneeCols ? 6 : 4} className="px-6 py-20 text-center">
                                                         <div className="flex flex-col items-center justify-center opacity-40">
                                                             <Filter className="w-12 h-12 mb-4 text-slate-300" />
                                                             <p className="font-bold text-slate-500 italic dark:text-zinc-400">No matching records found</p>
@@ -519,14 +590,15 @@ export default function SeoSmmManagerDashboard() {
                                                 </tr>
                                             ) : (
                                                 pagedTableRows.map((row: any, idx: number) => (
-                                                    <tr key={idx} className="group hover:bg-slate-50/50 dark:hover:bg-zinc-800 transition-colors">
+                                                    <tr key={`${row.raw?.projectId || idx}-${idx}`} className="group hover:bg-slate-50/50 dark:hover:bg-zinc-800 transition-colors">
                                                         <td className="px-6 py-5">
                                                             <div className="flex items-center gap-3">
-                                                                <div className="w-10 h-10 rounded-full bg-slate-100 flex items-center justify-center text-slate-500 font-black text-xs border border-white group-hover:border-emerald-100 transition-colors dark:text-zinc-400 dark:bg-zinc-900">
+                                                                <div className="w-10 h-10 rounded-full bg-slate-100 flex items-center justify-center text-slate-500 font-black text-[10px] border border-white group-hover:border-emerald-100 transition-colors dark:text-zinc-400 dark:bg-zinc-900">
                                                                     #{row.no}
                                                                 </div>
                                                                 <div>
                                                                     <p className="text-sm font-bold text-slate-800 leading-none dark:text-zinc-100">{row.company}</p>
+                                                                    {row.salesPerson && <p className="text-[11px] text-slate-400 mt-1 font-medium">Sales: {row.salesPerson}</p>}
                                                                     <p className="text-[11px] text-slate-400 mt-1 flex items-center gap-1 font-medium">
                                                                         <Calendar className="w-3 h-3" /> {row.time}
                                                                     </p>
@@ -538,30 +610,38 @@ export default function SeoSmmManagerDashboard() {
                                                                 {row.project}
                                                             </span>
                                                         </td>
+                                                        {showAssigneeCols && <td className="px-4 py-5 text-xs font-semibold text-slate-600 dark:text-zinc-300">{row.assigneeName || "—"}</td>}
+                                                        {showAssigneeCols && (
+                                                            <td className={cn("px-4 py-5 text-xs whitespace-nowrap", row.status === "Overdue" ? "text-rose-600 font-bold" : row.status === "Due Soon" ? "text-amber-600 font-bold" : "text-slate-500 dark:text-zinc-400")}>
+                                                                {formatShortDate(row.dueAt)}
+                                                            </td>
+                                                        )}
                                                         <td className="px-6 py-5">
                                                             <Badge className={cn(
                                                                 "rounded-md shadow-none font-black text-[9px] uppercase tracking-wider px-2 py-0.5",
-                                                                row.status === "Approved" || row.status === "Completed"
+                                                                row.status === "Approved"
                                                                     ? "bg-emerald-50 text-emerald-600 border-emerald-100"
+                                                                    : row.status === "Overdue"
+                                                                    ? "bg-rose-50 text-rose-600 border-rose-100"
+                                                                    : row.status === "Assigned"
+                                                                    ? "bg-blue-50 text-blue-600 border-blue-100"
                                                                     : "bg-amber-50 text-amber-600 border-amber-100"
                                                             )}>
                                                                 {row.status}
                                                             </Badge>
-                                                            {activeTab === "inProgress" && row.status !== "Completed" && (
-                                                                <div className="mt-1.5"><TaskCountdown dueDate={row.dueDate} /></div>
+                                                            {showAssigneeCols && row.dueAt && (
+                                                                <div className="mt-1.5"><TaskCountdown dueDate={row.dueAt} /></div>
                                                             )}
                                                         </td>
                                                         <td className="px-6 py-5 text-right">
                                                             <Button
                                                                 variant="outline"
                                                                 size="sm"
-                                                                disabled={(activeTab === "waiting" || activeTab === "approved") && !row.raw}
+                                                                disabled={!row.raw}
                                                                 className="h-8 w-8 p-0 rounded-lg hover:bg-emerald-600 hover:text-white border-slate-200 transition-all dark:border-zinc-800 disabled:opacity-30"
                                                                 onClick={() => {
-                                                                    if (activeTab === "waiting" || activeTab === "approved") {
-                                                                        setSelectedVerificationProject(row.raw);
-                                                                        setVerificationModalOpen(true);
-                                                                    }
+                                                                    setSelectedVerificationProject(row.raw);
+                                                                    setVerificationModalOpen(true);
                                                                 }}
                                                             >
                                                                 <ArrowRight className="w-4 h-4" />
@@ -573,33 +653,12 @@ export default function SeoSmmManagerDashboard() {
                                         </tbody>
                                     </table>
                                 </div>
-                                <div className="flex flex-col sm:flex-row items-center justify-between gap-3 px-6 py-4 border-t bg-slate-50/50 dark:bg-zinc-900">
-                                    <span className="text-xs font-bold text-slate-500 dark:text-zinc-400">
-                                        {currentTableRows.length === 0
-                                            ? "Showing 0 entries"
-                                            : `Page ${currentStatusTrackerPage} of ${statusTrackerTotalPages} (${currentTableRows.length} total)`}
-                                    </span>
-                                    <div className="flex gap-2">
-                                        <Button
-                                            variant="outline"
-                                            size="sm"
-                                            className="h-8 text-xs px-3"
-                                            disabled={currentStatusTrackerPage <= 1}
-                                            onClick={() => setStatusTrackerPage((p) => Math.max(1, p - 1))}
-                                        >
-                                            <ChevronLeft className="w-4 h-4 mr-1" /> Previous
-                                        </Button>
-                                        <Button
-                                            variant="outline"
-                                            size="sm"
-                                            className="h-8 text-xs px-3"
-                                            disabled={currentStatusTrackerPage >= statusTrackerTotalPages}
-                                            onClick={() => setStatusTrackerPage((p) => Math.min(statusTrackerTotalPages, p + 1))}
-                                        >
-                                            Next <ChevronRight className="w-4 h-4 ml-1" />
-                                        </Button>
-                                    </div>
-                                </div>
+                                <TableListPagination
+                                    page={currentStatusTrackerPage}
+                                    pageSize={STATUS_TRACKER_PAGE_SIZE}
+                                    total={currentTableRows.length}
+                                    onPageChange={setStatusTrackerPage}
+                                />
                             </CardContent>
                         </Card>
 
@@ -919,9 +978,13 @@ export default function SeoSmmManagerDashboard() {
                                     <div className="flex items-start gap-2 pt-1">
                                         <Calendar className="h-5 w-5 text-[#059669] dark:text-zinc-400" />
                                         <div className="text-right">
-                                            <p className="text-[13px] font-bold text-gray-700 dark:text-zinc-400">Upload Date</p>
+                                            <p className="text-[13px] font-bold text-gray-700 dark:text-zinc-400">{selectedVerificationProject.uploadedAt ? "Upload Date" : "Project Date"}</p>
                                             <p className="text-[12px] text-gray-500 whitespace-nowrap dark:text-zinc-400">
-                                                {selectedVerificationProject.uploadedAt ? new Date(selectedVerificationProject.uploadedAt).toLocaleString("en-GB") : "N/A"}
+                                                {selectedVerificationProject.uploadedAt
+                                                    ? new Date(selectedVerificationProject.uploadedAt).toLocaleString("en-GB")
+                                                    : selectedVerificationProject.projectCreatedAt
+                                                    ? new Date(selectedVerificationProject.projectCreatedAt).toLocaleString("en-GB")
+                                                    : "N/A"}
                                             </p>
                                         </div>
                                     </div>
@@ -932,14 +995,22 @@ export default function SeoSmmManagerDashboard() {
                                     <div className="grid gap-2 pl-1">
                                         {[
                                             ["Company", selectedVerificationProject.company],
-                                            ["Package", selectedVerificationProject.packageName],
-                                            ["Web_url", selectedVerificationProject.minisiteUrl],
-                                            ["Phone", selectedVerificationProject.phone],
-                                            ["Mobile", selectedVerificationProject.mobile],
-                                            ["Address", selectedVerificationProject.address],
-                                            ["Referance_web", selectedVerificationProject.reference],
-                                            ["Categories", selectedVerificationProject.categories],
-                                            ["Detail", selectedVerificationProject.detailNotes],
+                                            ["Sales Person", selectedVerificationProject.salesPerson],
+                                            ["Status", selectedVerificationProject.statusLabel],
+                                            ...(selectedVerificationProject.bucket === "assigned"
+                                                ? [
+                                                    ["Assigned To", selectedVerificationProject.assigneeName],
+                                                    ["Due Date", selectedVerificationProject.dueAt ? new Date(selectedVerificationProject.dueAt).toLocaleString("en-GB") : null],
+                                                ]
+                                                : []),
+                                            ["Package", selectedVerificationProject.packageName || verificationDetails?.packageName],
+                                            ["Web_url", selectedVerificationProject.minisiteUrl || verificationDetails?.minisiteUrl],
+                                            ["Phone", selectedVerificationProject.phone || verificationDetails?.phone],
+                                            ["Mobile", selectedVerificationProject.mobile || verificationDetails?.mobile],
+                                            ["Address", selectedVerificationProject.address || verificationDetails?.address],
+                                            ["Referance_web", selectedVerificationProject.reference || verificationDetails?.reference],
+                                            ["Categories", selectedVerificationProject.categories || verificationDetails?.categories],
+                                            ["Detail", selectedVerificationProject.detailNotes || verificationDetails?.detailNotes],
                                         ].map(([label, value]) => (
                                             <div key={label} className="flex items-center gap-2 text-[13px]">
                                                 <span className="font-bold text-gray-700 min-w-[140px] dark:text-zinc-300">{label}</span>
@@ -950,7 +1021,12 @@ export default function SeoSmmManagerDashboard() {
                                     </div>
                                 </div>
 
-                                {activeTab === "waiting" && (
+                                {activeTab === "waiting" && !selectedVerificationProject.documentId && (
+                                    <p className="pt-6 border-t border-gray-100 text-[12px] font-medium text-amber-600 dark:border-zinc-800">
+                                        Imported from old DRM{selectedVerificationProject.legacyProjectNumber ? ` (#${selectedVerificationProject.legacyProjectNumber})` : ""} — no document has been uploaded in this system yet, so it can only be approved in old DRM.
+                                    </p>
+                                )}
+                                {activeTab === "waiting" && !!selectedVerificationProject.documentId && (
                                     <div className="flex items-center gap-4 pt-6 border-t border-gray-100 dark:border-zinc-800">
                                         <Button
                                             className="bg-[#059669] hover:bg-[#047857] text-white font-bold h-11 px-10 rounded shadow-md transition-all active:scale-95 text-[14px]"
@@ -968,6 +1044,14 @@ export default function SeoSmmManagerDashboard() {
                                         </Button>
                                         <Button variant="outline" className="h-11 px-10 rounded text-[14px]" onClick={() => { setVerificationModalOpen(false); setSelectedVerificationProject(null); }}>
                                             Cancel
+                                        </Button>
+                                    </div>
+                                )}
+
+                                {(activeTab === "assigned" || activeTab === "delay") && (
+                                    <div className="flex items-center gap-4 pt-6 border-t border-gray-100 dark:border-zinc-800">
+                                        <Button variant="outline" className="h-11 px-10 rounded text-[14px]" onClick={() => { setVerificationModalOpen(false); setSelectedVerificationProject(null); }}>
+                                            Close
                                         </Button>
                                     </div>
                                 )}

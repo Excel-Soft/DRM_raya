@@ -49,6 +49,15 @@ import {
   type BridgeActor,
 } from "./services/service-bridge.service";
 import { requireRole } from "../middleware/auth.middleware";
+import {
+  getCustomerRenewalExpiryState,
+  getCustomerServiceExpiryDate,
+  isCustomerInServiceRenewalWindow,
+  isServiceDepartmentRenewalGmEnabled,
+  isServiceRenewalWorkflowRole,
+  isServiceStaffAssignedToCustomer,
+} from "../utils/service-renewal-gm";
+import { getRequestRole, getRequestUserId } from "../utils/ownership";
 
 // --- Stage 7 best-effort communication logging helpers ---------------------
 const COMM_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -162,6 +171,45 @@ function listOpts(req: Request, userIds: string[] | null): ServiceListOptions & 
 }
 
 export function registerServiceCoreRoutes(app: Express) {
+  app.get("/api/service/customers/:customerId/renewal-eligibility", async (req: Request, res: Response) => {
+    try {
+      if (!req.user) return unauthorized(res);
+      const customerId = req.params.customerId;
+      if (!/^[0-9a-fA-F-]{36}$/.test(customerId)) {
+        return badRequest(res, "Invalid customer id");
+      }
+      const role = getRequestRole(req);
+      const userId = getRequestUserId(req);
+      const expiryDate = await getCustomerServiceExpiryDate(customerId);
+      const expiryState = await getCustomerRenewalExpiryState(customerId);
+      const inRenewalWindow = await isCustomerInServiceRenewalWindow(customerId);
+      const gmCreateEnabled = await isServiceDepartmentRenewalGmEnabled();
+      const isServiceRole = isServiceRenewalWorkflowRole(role);
+      let assigned = false;
+      if (userId) {
+        assigned = await isServiceStaffAssignedToCustomer(userId, customerId);
+      }
+      const canRunRenewalWorkflow =
+        isServiceRole && assigned && inRenewalWindow;
+      const canCreateRcGm = canRunRenewalWorkflow && gmCreateEnabled;
+
+      return res.json({
+        success: true,
+        data: {
+          expiryDate: expiryDate ? expiryDate.toISOString() : null,
+          expiryState,
+          inRenewalWindow,
+          assigned,
+          canRunRenewalWorkflow,
+          canCreateRcGm,
+        },
+      });
+    } catch (err) {
+      console.error("[service] renewal-eligibility", err);
+      return res.status(500).json({ error: "Failed to compute renewal eligibility" });
+    }
+  });
+
   // Followups
   app.get("/api/service/followups/due", async (req: Request, res: Response) => {
     try {

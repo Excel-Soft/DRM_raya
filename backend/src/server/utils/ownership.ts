@@ -26,6 +26,12 @@ export function getRequestUserId(req: Request): string | null {
   return u?.id ? String(u.id) : u?.userId ? String(u.userId) : null;
 }
 
+/** Compare user ids from JWT, DB uuid columns, and session payloads. */
+export function userIdsEqual(a: unknown, b: unknown): boolean {
+  if (a == null || b == null) return false;
+  return String(a).toLowerCase() === String(b).toLowerCase();
+}
+
 export function getRequestRole(req: Request): string {
   const u = req.user as any;
   return normalizeRole(u?.activeRoleId || u?.roleId || u?.role || "");

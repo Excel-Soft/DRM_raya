@@ -78,6 +78,12 @@ function formatDate(iso: string) {
   return d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
 }
 
+function todayYmd() {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 export default function DollarBuying() {
   const { toast } = useToast();
 
@@ -88,13 +94,14 @@ export default function DollarBuying() {
   const [buyerId, setBuyerId] = useState("");
   const [referenceId, setReferenceId] = useState("");
   const [accountNo, setAccountNo] = useState("");
+  const [paypalEmail, setPaypalEmail] = useState("");
   const [chequeId, setChequeId] = useState("");
   const [paymentMethod, setPaymentMethod] = useState("");
   const [type, setType] = useState("");
   const [amountMode, setAmountMode] = useState<"dollar" | "pkr">("dollar");
   const [amount, setAmount] = useState("");
   const [dollarRate, setDollarRate] = useState("");
-  const [date, setDate] = useState("");
+  const [date, setDate] = useState(() => todayYmd());
   const [screenshotFile, setScreenshotFile] = useState<File | null>(null);
   const [detail, setDetail] = useState("");
 
@@ -114,6 +121,11 @@ export default function DollarBuying() {
   const buyerReferences = useMemo(() => buyerTree.filter((r) => r.parentId === buyerId), [buyerTree, buyerId]);
   const selectedBuyerNode = topBuyers.find((b) => b.id === buyerId) ?? null;
   const selectedReferenceNode = buyerReferences.find((r) => r.id === referenceId) ?? null;
+  // Paypal Email: pre-filled from the chosen reference's saved email, but the user can
+  // type one when the reference has none (or edit it).
+  useEffect(() => {
+    setPaypalEmail(selectedReferenceNode?.email ?? "");
+  }, [referenceId, selectedReferenceNode?.email]);
 
   const rate = Number(dollarRate || 0);
   const amountNum = Number(amount || 0);
@@ -124,13 +136,14 @@ export default function DollarBuying() {
     mutationFn: async () => {
       if (!buyerId) throw new Error("Choose a buyer");
       if (!amountNum || !rate) throw new Error("Amount and Dollar Rate are required");
+      if (!date) throw new Error("Date is required");
       let screenshotUrl: string | null = null;
       if (screenshotFile) screenshotUrl = await fileToDataUrl(screenshotFile);
 
       return apiRequestJson("POST", "/api/account/buying", {
         buyerName: selectedBuyerNode?.name ?? null,
         buyerReference: selectedReferenceNode?.name ?? null,
-        paypalEmail: selectedReferenceNode?.email ?? null,
+        paypalEmail: paypalEmail.trim() || null,
         accountNo: accountNo || null,
         chequeId: chequeId || null,
         paymentMethod: paymentMethod || null,
@@ -138,7 +151,7 @@ export default function DollarBuying() {
         dollarAmount: dollarAmount.toFixed(2),
         dollarRate: rate.toFixed(2),
         pkrAmount: pkrAmount.toFixed(2),
-        date: date || undefined,
+        date,
         screenshotUrl,
         detail: detail || null,
       });
@@ -151,12 +164,13 @@ export default function DollarBuying() {
       setBuyerId("");
       setReferenceId("");
       setAccountNo("");
+      setPaypalEmail("");
       setChequeId("");
       setPaymentMethod("");
       setType("");
       setAmount("");
       setDollarRate("");
-      setDate("");
+      setDate(todayYmd());
       setScreenshotFile(null);
       setDetail("");
     },
@@ -168,9 +182,12 @@ export default function DollarBuying() {
   // ── View History ──
   const [historyBuyerName, setHistoryBuyerName] = useState("");
   const [historyReference, setHistoryReference] = useState("");
-  const [historyStartDate, setHistoryStartDate] = useState("");
-  const [historyEndDate, setHistoryEndDate] = useState("");
-  const [committedFilters, setCommittedFilters] = useState({ startDate: "", endDate: "" });
+  const [historyStartDate, setHistoryStartDate] = useState(() => todayYmd());
+  const [historyEndDate, setHistoryEndDate] = useState(() => todayYmd());
+  const [committedFilters, setCommittedFilters] = useState(() => ({
+    startDate: todayYmd(),
+    endDate: todayYmd(),
+  }));
 
   const historyQuery = useQuery<DollarBuyingRecord[]>({
     queryKey: ["/api/account/buying", committedFilters],
@@ -281,7 +298,7 @@ export default function DollarBuying() {
             </div>
             <div className="space-y-1.5">
               <label className="text-[12px] font-bold text-muted-foreground">Paypal Email</label>
-              <Input value={selectedReferenceNode?.email ?? ""} readOnly placeholder="buyer paypal" className="h-10 text-[13px]" />
+              <Input type="email" value={paypalEmail} onChange={(e) => setPaypalEmail(e.target.value)} placeholder="buyer paypal" className="h-10 text-[13px]" />
             </div>
             <div className="space-y-1.5">
               <label className="text-[12px] font-bold text-muted-foreground">Account No</label>
@@ -369,8 +386,8 @@ export default function DollarBuying() {
               </div>
             </div>
             <div className="space-y-1.5">
-              <label className="text-[12px] font-bold text-muted-foreground">Date</label>
-              <Input type="date" value={date} onChange={(e) => setDate(e.target.value)} className="h-10 text-[13px]" />
+              <label className="text-[12px] font-bold text-muted-foreground">Date <span className="text-rose-600">*</span></label>
+              <Input type="date" required value={date} onChange={(e) => setDate(e.target.value)} className="h-10 text-[13px]" />
             </div>
             <div className="space-y-1.5">
               <label className="text-[12px] font-bold text-muted-foreground">Screenshot</label>

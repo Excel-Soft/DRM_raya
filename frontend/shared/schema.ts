@@ -1930,7 +1930,7 @@ export const dollarBuying = drmSchema.table("dollar_buying", {
 
 export const insertDollarBuyerSchema = createInsertSchema(dollarBuyers).omit({ id: true, createdAt: true, updatedAt: true });
 export const insertDollarBuyingSchema = createInsertSchema(dollarBuying).omit({ id: true, createdAt: true, updatedAt: true, createdById: true }).extend({
-  date: z.coerce.date().optional(),
+  date: z.coerce.date({ required_error: "Date is required", invalid_type_error: "Date is required" }),
 });
 
 export type DollarBuyer = typeof dollarBuyers.$inferSelect;

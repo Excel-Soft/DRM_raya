@@ -8,7 +8,7 @@ import { useServiceExecutiveCreateGates } from "@/hooks/use-ui-workflow-config";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { apiRequest } from "@/lib/queryClient";
+import { apiRequest, extractApiError } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { exportToCSV, exportToPDF } from "@/lib/export-utils";
 import { FollowCustomerServicesPanel, SubserviceDetail, FollowupServiceOption } from "@/components/FollowCustomerServicesPanel";
@@ -786,7 +786,31 @@ export function CustomerAttributeView({
     const activeRole = normalizeRole(
         sessionStorage.getItem("activeRoleId") || sessionStorage.getItem("userRole") || "",
     );
-    const hideFollowup = activeRole === "service_manager" || activeRole === "service_executive";
+    const isServiceRenewalRole =
+        activeRole === "service_manager" || activeRole === "service_executive";
+    const { canCreateGm } = useServiceExecutiveCreateGates();
+    const { data: renewalEligibility } = useQuery<{
+        success?: boolean;
+        data?: {
+            inRenewalWindow?: boolean;
+            canRunRenewalWorkflow?: boolean;
+            canCreateRcGm?: boolean;
+            expiryState?: string;
+        };
+    }>({
+        queryKey: ["/api/service/customers", customerId, "renewal-eligibility"],
+        queryFn: async () => {
+            const response = await apiRequest(
+                "GET",
+                `/api/service/customers/${customerId}/renewal-eligibility`,
+            );
+            return response.json();
+        },
+        enabled: !!customerId && isServiceRenewalRole,
+        staleTime: 60_000,
+    });
+    const renewalWorkflow = renewalEligibility?.data?.canRunRenewalWorkflow === true;
+    const hideFollowup = isServiceRenewalRole && !renewalWorkflow;
     const showAccountGmBv = ACCOUNT_GM_BV_ROLES.has(activeRole);
     const [activeHistoryTab, setActiveHistoryTab] = useState("Contact History");
     const [isQuotationTemplateModalOpen, setQuotationTemplateModalOpen] = useState(false);
@@ -989,7 +1013,35 @@ export function CustomerAttributeView({
                         {!hideFollowup && (
                             <span onClick={() => setActiveCardModal('followup')} className="bg-[#059669] hover:bg-[#047857] transition-colors text-white px-2 py-[2px] rounded-[3px] text-[12px] font-medium cursor-pointer shadow-sm">Followup</span>
                         )}
-                        <span onClick={() => setLocation(`/sales/quotation?leadId=${customerId}`)} className="bg-[#8b5cf6] hover:bg-[#7c3aed] transition-colors text-white px-2 py-[2px] rounded-[3px] text-[12px] font-medium cursor-pointer shadow-sm">Quotation</span>
+                        <span
+                            onClick={() => {
+                                if (isServiceRenewalRole && !renewalWorkflow) return;
+                                setLocation(`/sales/quotation?leadId=${customerId}`);
+                            }}
+                            title={
+                                isServiceRenewalRole && !renewalWorkflow
+                                    ? "Quotation for RC is available in the last 3 months before expiry"
+                                    : undefined
+                            }
+                            className={cn(
+                                "transition-colors text-white px-2 py-[2px] rounded-[3px] text-[12px] font-medium shadow-sm",
+                                isServiceRenewalRole && !renewalWorkflow
+                                    ? "bg-slate-300 dark:bg-zinc-800 cursor-not-allowed opacity-60"
+                                    : "bg-[#8b5cf6] hover:bg-[#7c3aed] cursor-pointer",
+                            )}
+                        >Quotation</span>
+                        {renewalWorkflow && canCreateGm ? (
+                            <span
+                                onClick={() =>
+                                    setLocation(
+                                        `/gm-pool/add-gm?customerId=${encodeURIComponent(customerId)}&renewalRc=1`,
+                                    )
+                                }
+                                className="bg-[#0d9488] hover:bg-[#0f766e] transition-colors text-white px-2 py-[2px] rounded-[3px] text-[12px] font-medium cursor-pointer shadow-sm"
+                            >
+                                Add RC GM
+                            </span>
+                        ) : null}
                         <span
                             title="Invoice creation is disabled from this view"
                             className="bg-slate-300 dark:bg-zinc-800 text-white px-2 py-[2px] rounded-[3px] text-[12px] font-medium shadow-sm cursor-not-allowed opacity-60"
@@ -1885,11 +1937,13 @@ const RESERVATION_OPTIONS = [
     { value: "NO_NEED", label: "No Need" },
 ];
 
-export function FollowupModal({ open, onClose, customerId, companyName, onBeforeSubmit }: {
+export function FollowupModal({ open, onClose, customerId, companyName, onBeforeSubmit, presetSubServiceName }: {
     open: boolean;
     onClose: () => void;
     customerId?: string;
     companyName?: string;
+    /** Public Pool (Follow up): auto-select this catalog sub-service name when opening. */
+    presetSubServiceName?: string | null;
     // Optional hook run (and awaited) right before the follow-up POST fires —
     // e.g. Public Pool (Follow-up) uses this to claim/self-assign the lead
     // only at actual submission time, not merely when the modal is opened.
@@ -1928,9 +1982,14 @@ export function FollowupModal({ open, onClose, customerId, companyName, onBefore
         },
         enabled: open && !!customerId,
     });
+    const viewerUserId = meData?.id || sessionStorage.getItem("userId") || "";
     const lockedSubservices = Object.fromEntries(
         (locksRes?.locks || [])
-            .filter((l) => l.lockedByUserId !== meData?.id)
+            .filter(
+                (l) =>
+                    String(l.lockedByUserId || "").toLowerCase() !==
+                    String(viewerUserId).toLowerCase(),
+            )
             .map((l) => [l.subServiceId, { lockedByName: l.lockedByName }]),
     );
 
@@ -2070,6 +2129,10 @@ export function FollowupModal({ open, onClose, customerId, companyName, onBefore
         (async () => {
             setPrefillLoading(true);
             resetForm();
+            if (presetSubServiceName?.trim()) {
+                setPrefillLoading(false);
+                return;
+            }
             try {
                 const listRes = await apiRequest("GET", `/api/sales/customers/${customerId}/followups`);
                 const listJson = await listRes.json().catch(() => ([]));
@@ -2108,7 +2171,22 @@ export function FollowupModal({ open, onClose, customerId, companyName, onBefore
         // followupServices identity changes every render when derived via `|| []`;
         // depend on the query payload instead.
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [open, customerId, servicesRes?.items]);
+    }, [open, customerId, servicesRes?.items, presetSubServiceName]);
+
+    useEffect(() => {
+        if (!open || !presetSubServiceName?.trim() || !followupServices.length) return;
+        const target = presetSubServiceName.trim().toLowerCase();
+        for (const svc of followupServices) {
+            const svcCode = normalizeCode(svc.code);
+            const sub = svc.subServices?.find(
+                (s) => s.name?.trim().toLowerCase() === target || normalizeCode(s.code) === normalizeCode(presetSubServiceName),
+            );
+            if (!sub) continue;
+            setSelectedServiceCodes(new Set([svcCode]));
+            setSelectedSubservices({ [svcCode]: new Set([sub.id]) });
+            break;
+        }
+    }, [open, presetSubServiceName, followupServices]);
 
     const handleToggleService = (serviceId: string, checked: boolean) => {
         const svc = followupServices.find((s) => s.id === serviceId);
@@ -2230,18 +2308,18 @@ export function FollowupModal({ open, onClose, customerId, companyName, onBefore
             });
             const json = await res.json().catch(() => ({}));
             if (!res.ok) {
-                if (json?.error === "ALL_SERVICES_LOCKED") {
-                    const names = (json.locked || []).map((l: any) => `${l.name} (${l.reason})`).join(", ");
-                    throw new Error(`All selected services are currently locked: ${names}`);
+                if (json?.error === "ALL_SERVICES_LOCKED" || json?.error?.code === "ALL_SERVICES_LOCKED") {
+                    const names = (json.locked || []).map((l: any) => l.name).join(", ");
+                    throw new Error(`These services are already booked by another user for 60 days: ${names}. Please select a different service.`);
                 }
-                throw new Error(json?.error || json?.message || "Failed to log follow-up");
+                throw new Error(extractApiError(json, res.status));
             }
             return json;
         },
         onSuccess: async (data: any) => {
             if (data?.locked?.length) {
-                const names = data.locked.map((l: any) => `${l.name} (${l.reason})`).join(", ");
-                toast({ title: "Follow-up logged with some services skipped", description: names });
+                const names = data.locked.map((l: any) => l.name).join(", ");
+                toast({ title: "Follow-up logged with some services skipped", description: `Already booked by another user (60 days): ${names}` });
             } else {
                 toast({ title: "Follow-up logged" });
             }

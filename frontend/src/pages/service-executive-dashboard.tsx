@@ -65,7 +65,7 @@ const periodOptions = [
 ];
 
 export default function ServiceExecutiveDashboard() {
-    const [period, setPeriod] = useState<Period>("choose");
+    const [period, setPeriod] = useState<Period>("OverAll"); // old DRM "Choose" = all-time totals
     const [activeView, setActiveView] = useState("dashboard");
 
     // Follow Up Details — same real pattern as the Sales Executive dashboard
@@ -83,7 +83,8 @@ export default function ServiceExecutiveDashboard() {
     const followPageSize = 10;
 
     const { data: followupsRes } = useQuery({ queryKey: ["/api/dashboard/followups?pageSize=50"] });
-    const followupsData = (followupsRes as any)?.data?.items || [];
+    const followupsRaw = (followupsRes as { data?: { items?: unknown } } | undefined)?.data?.items;
+    const followupsData = Array.isArray(followupsRaw) ? followupsRaw : [];
 
     const handleFollowFilter = () => {
         setAppliedStartDate(followStartDate);
@@ -215,7 +216,7 @@ export default function ServiceExecutiveDashboard() {
 
     // Fetch sales overview data -> we can keep this for now to match the UI shape of Service Executive.
     const { data: salesData, isLoading } = useQuery<SalesOverviewData>({
-        queryKey: [`/api/service/executive/stats?period=${period === "choose" ? "TD" : period}`],
+        queryKey: [`/api/service/executive/stats?period=${period === "choose" ? "WC" : period}`],
         enabled: true,
         ...commonQueryOptions,
         placeholderData: emptySalesData,

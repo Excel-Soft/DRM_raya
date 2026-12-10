@@ -11,6 +11,9 @@ import { apiRequest } from "@/lib/queryClient";
 import { groupUsersByRoleTitle } from "@/lib/user-role-groups";
 import { RoleGroupedUserSelect } from "@/components/role-grouped-user-select";
 import { gmTypeLabel } from "@/lib/gm-type-label";
+import { useToast } from "@/hooks/use-toast";
+import { Download } from "lucide-react";
+import * as XLSX from "xlsx";
 
 // Old DRM GM SYSTEM (func.php user_id_gm_view). City / Package options come
 // from GET /api/reports/gm-system/options (old branch + package names, so the
@@ -52,6 +55,8 @@ export default function GMReport() {
   const [currentPage, setCurrentPage] = useState(1);
 
   const [fetchParams, setFetchParams] = useState<GmFetchParams | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const { toast } = useToast();
 
   // Fetch users for the dropdown
   const { data: users = [] } = useQuery<any[]>({
@@ -112,6 +117,172 @@ export default function GMReport() {
     enabled: !!fetchParams,
     placeholderData: keepPreviousData,
   });
+
+  const buildReportQuery = (params: GmFetchParams, opts?: { exportAll?: boolean; page?: number; pageSize?: number }) => {
+    const sp = new URLSearchParams();
+    if (params.from) sp.set("from", params.from);
+    if (params.to) sp.set("to", params.to);
+    if (params.userId && params.userId !== "all") sp.set("userId", params.userId);
+    sp.set("page", String(opts?.page ?? currentPage));
+    sp.set("pageSize", String(opts?.pageSize ?? (parseInt(showEntries, 10) || 25)));
+    sp.set("onlyAccountApproved", "true");
+    sp.set("gmSystem", "1");
+    if (params.city && params.city !== "all") sp.set("city", params.city);
+    if (params.pkg && params.pkg !== "all") sp.set("package", params.pkg);
+    if (params.type && params.type !== "all") sp.set("type", params.type);
+    if (params.paymentType && params.paymentType !== "all") sp.set("paymentType", params.paymentType);
+    if (params.qWise) sp.set("qWise", "true");
+    if (params.abPayDate) sp.set("abPayDate", "true");
+    if (opts?.exportAll) sp.set("exportAll", "true");
+    return sp;
+  };
+
+  const rowsToMatrix = (headers: string[], rows: (string | number)[][]) => [headers, ...rows];
+
+  const toCsv = (data: (string | number)[][]) =>
+    data
+      .map((row) =>
+        row
+          .map((value) => {
+            const str = value === undefined || value === null ? "" : String(value);
+            return /[",\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+          })
+          .join(","),
+      )
+      .join("\n");
+
+  const downloadBlob = (content: string, filename: string, mime: string) => {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const mapDetailToExportRow = (item: any, index: number, qWise: boolean): (string | number)[] => {
+    if (qWise) {
+      return [
+        index + 1,
+        item.memberId || "",
+        item.companyName || "",
+        item.package || "",
+        item.amount != null ? Number(item.amount) : "",
+        item.method || "",
+        fmt(item.payDate, "yyyy-MM-dd"),
+        fmt(item.bvDate, "yyyy-MM-dd"),
+        item.person || "",
+        gmTypeLabel(item.rcNew),
+        fmt(item.gmCreationDate, "yyyy-MM-dd HH:mm:ss"),
+        fmt(item.hodApprovedDate, "yyyy-MM-dd HH:mm:ss"),
+      ];
+    }
+    return [
+      index + 1,
+      item.memberId || "",
+      item.companyName || "",
+      item.package || "",
+      item.kwa ?? "",
+      item.psa ?? "",
+      item.packagePriceUsd ?? "",
+      item.discount ?? "",
+      item.extraDiscount ?? "",
+      item.method || "",
+      fmt(item.payDate, "yyyy-MM-dd"),
+      fmt(item.bvSubmitDate, "yyyy-MM-dd"),
+      fmt(item.bvDate, "yyyy-MM-dd"),
+      item.person || "",
+      gmTypeLabel(item.rcNew),
+      item.accountantStatus || "",
+      item.hodStatus || "",
+      fmt(item.gmCreationDate, "yyyy-MM-dd HH:mm:ss"),
+      fmt(item.hodApprovedDate, "yyyy-MM-dd HH:mm:ss"),
+      fmt(item.lastUpdateDate, "yyyy-MM-dd HH:mm:ss"),
+    ];
+  };
+
+  const qWiseHeaders = [
+    "#",
+    "Member Id",
+    "Company",
+    "Package",
+    "Amount",
+    "Method",
+    "Pay Date",
+    "BV Date",
+    "Person",
+    "Rc/New",
+    "GM Creation Date",
+    "HOD Approval Date",
+  ];
+
+  const standardHeaders = [
+    "#",
+    "Member Id",
+    "Company",
+    "Package",
+    "KWA",
+    "PSA",
+    "P.A",
+    "Discount",
+    "Extra Discount",
+    "Method",
+    "Pay Date",
+    "BV Submit",
+    "BV Date",
+    "Person",
+    "Rc/New",
+    "Accountant",
+    "Hod",
+    "GM Creation Date",
+    "HOD Approval Date",
+    "Last Update Date",
+  ];
+
+  const handleExport = async (fileType: "csv" | "xlsx") => {
+    if (!fetchParams) {
+      toast({ title: "View pehle karein", description: "Filters set karke View dabayein, phir export.", variant: "destructive" });
+      return;
+    }
+    setExporting(true);
+    try {
+      const sp = buildReportQuery(fetchParams, { exportAll: true, page: 1, pageSize: 50000 });
+      const res = await apiRequest("GET", `/api/reports/gm?${sp}`);
+      if (!res.ok) throw new Error(await res.text());
+      const payload = await res.json();
+      let details: any[] = payload?.details || [];
+      if (searchQuery.trim()) {
+        const q = searchQuery.toLowerCase();
+        details = details.filter(
+          (item: any) =>
+            item.companyName?.toLowerCase().includes(q) ||
+            String(item.memberId ?? "").toLowerCase().includes(q) ||
+            item.person?.toLowerCase().includes(q),
+        );
+      }
+      const qWise = !!fetchParams.qWise;
+      const headers = qWise ? qWiseHeaders : standardHeaders;
+      const body = details.map((item, i) => mapDetailToExportRow(item, i, qWise));
+      const stamp = format(new Date(), "yyyy-MM-dd");
+      const base = `gm-system-${stamp}`;
+      if (fileType === "csv") {
+        downloadBlob(toCsv(rowsToMatrix(headers, body)), `${base}.csv`, "text/csv;charset=utf-8");
+      } else {
+        const wb = XLSX.utils.book_new();
+        const ws = XLSX.utils.aoa_to_sheet(rowsToMatrix(headers, body));
+        XLSX.utils.book_append_sheet(wb, ws, "GM View");
+        XLSX.writeFile(wb, `${base}.xlsx`);
+      }
+      toast({ title: "Export ready", description: `${details.length} rows downloaded.` });
+    } catch (e: any) {
+      toast({ title: "Export failed", description: e?.message || "Could not export", variant: "destructive" });
+    } finally {
+      setExporting(false);
+    }
+  };
 
   const handleView = () => {
     setCurrentPage(1);
@@ -323,13 +494,35 @@ export default function GMReport() {
               </Select>
               <span className="text-sm text-slate-500">entries</span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2 justify-end">
               <span className="text-sm text-slate-500">Search:</span>
               <Input 
                 className="h-8 w-[200px] bg-white dark:bg-zinc-800" 
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
               />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 gap-1.5"
+                disabled={!fetchParams || exporting}
+                onClick={() => handleExport("csv")}
+              >
+                <Download className="h-3.5 w-3.5" />
+                CSV
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 gap-1.5"
+                disabled={!fetchParams || exporting}
+                onClick={() => handleExport("xlsx")}
+              >
+                <Download className="h-3.5 w-3.5" />
+                XLS
+              </Button>
             </div>
           </div>
 

@@ -77,17 +77,31 @@ import {
   countLegacyDollarPartialCleared,
   countLegacyDollarPartialPending,
   fetchLegacyDollarDailyTx,
+  fetchLegacyBuyerDollarShort,
+  ensureLegacyBalanceSlotMaterialized,
+  deductLegacyBuyerDollarSlot,
   fetchLegacyAbDollarSystem,
   fetchLegacyDollarFullPayments,
+  fetchLegacyDollarLoanPayments,
+  fetchLegacyPendingApprovals,
   fetchLegacyDollarPartialPayments,
   computeLegacyDollarAbLiabilities,
+  computeLegacyPartialPaymentReceivedTotals,
   computeLegacyWalletStats,
   resolveWalletPeriod,
   fetchLegacyMonthBuyingUsd,
   legacyDollarHistoryAvailable,
+  legacyBuyerDollarsAvailable,
   legacyVerifyGmAvailable,
   modernDollarBuyingEmpty,
   modernDollarFullPaymentsWhere,
+  fetchLegacyMartiniPendingRecords,
+  countLegacyMartiniPending,
+  fetchLegacyMartiniBuyerReferences,
+  fetchLegacyMartiniInstallments,
+  fetchLegacyMartiniInstallmentHistoryRows,
+  recordLegacyMartiniPayment,
+  parseLegacyMartiniHistoryId,
 } from "../utils/dollar-system-legacy";
 import { requireRole } from "../middleware/auth.middleware";
 import { InvoiceWorkflowService, INVOICE_AUDIT_ENTITY } from "./services/invoice-workflow.service";
@@ -104,6 +118,14 @@ import {
   shouldRunProjectGenerationForApproval,
 } from "../services/invoice-project-threshold.service";
 import { loadRoleTitles, userRoleInfo } from "../utils/user-role-titles";
+
+// Effective pay_status of an old-DRM webxl_dollar_pay row `dp` joined to
+// drm.legacy_dollar_pay_status_overrides `po` (Paid Alibaba "Payment Verify" in the
+// new app): the override wins unless the archive row was updated on a later day
+// (old DRM still runs and its newer dumps are merged by Old Data Import).
+const LEGACY_DP_STATUS = `(CASE WHEN po.dollar_pay_id IS NOT NULL
+    AND to_char(po.updated_at AT TIME ZONE 'Asia/Karachi', 'YYYY-MM-DD') >= left(btrim(COALESCE(dp.update_at, '')), 10)
+  THEN po.pay_status ELSE lower(btrim(dp.pay_status)) END)`;
 
 // ── Phase 3: Strict Zod schemas for account-routes write endpoints ──────────
 const createProjectFromGmSchema = z.object({
@@ -207,7 +229,10 @@ function projectPaymentMethodEnum(raw: unknown): string {
 }
 
 const quotationApproveSchema = z.object({
-  action: z.enum(["approve", "reject"]),
+  // not_pay = old DRM Invoice Status "Not Pay": record the payment / receipt, invoice stays
+  // in the Account queue (only for standard invoices).
+  action: z.enum(["approve", "reject", "not_pay"]),
+  payReceiveDate: z.string().trim().max(20).optional(),
   note: z.string().trim().max(2000).optional(),
   amount: z.coerce.number().optional(),
   paymentMethod: z.string().trim().optional(),
@@ -3951,23 +3976,60 @@ export function registerAccountRoutes(app: Express) {
     try {
       if (!req.user) return res.status(401).json({ error: "Not authenticated" });
       const page = Math.max(1, parseInt(String(req.query.page ?? "1")) || 1);
+      const period = String(req.query.period ?? "").trim().toLowerCase();
+      const hasDateRange = Boolean(req.query.dateFrom && req.query.dateTo) || period === "monthly" || period === "today";
       // Pending tab can request a larger page so Account sees the full queue.
-      const limit = Math.min(200, Math.max(1, parseInt(String(req.query.limit ?? "20")) || 20));
+      const limitCap = hasDateRange ? 500 : 200;
+      const limit = Math.min(limitCap, Math.max(1, parseInt(String(req.query.limit ?? "20")) || 20));
       const offset = (page - 1) * limit;
       // pendingOnly=1 → only invoices still waiting on Account action
       // (excludes already APPROVED / Paid / Partial / Overdue noise).
       const pendingOnly =
         String(req.query.pendingOnly ?? "").trim() === "1" ||
         String(req.query.status ?? "").trim().toLowerCase() === "pending";
+      // Create Project tabs: hod=approved|pending, account=pending (Account Pending =
+      // HOD approved + Account pending; HOD Pending = HOD pending), countsOnly=1 → badges.
+      const hodFilterRaw = String(req.query.hod ?? "").trim().toLowerCase();
+      const hodFilter = hodFilterRaw === "approved" ? "Approved" : hodFilterRaw === "pending" ? "Pending" : null;
+      const accountFilter = String(req.query.account ?? "").trim().toLowerCase() === "pending" ? "Pending" : null;
+      const countsOnly = String(req.query.countsOnly ?? "").trim() === "1";
+
+      let dateFrom: Date | null = req.query.dateFrom ? new Date(String(req.query.dateFrom)) : null;
+      let dateTo: Date | null = req.query.dateTo ? new Date(String(req.query.dateTo)) : null;
+      // Pakistan-time day (server runs in UTC: a UTC "today" missed 00:00-05:00 PKT).
+      const pkDayRange = () => {
+        const PK_MS = 5 * 3600 * 1000;
+        const pk = new Date(Date.now() + PK_MS);
+        const start = new Date(Date.UTC(pk.getUTCFullYear(), pk.getUTCMonth(), pk.getUTCDate()) - PK_MS);
+        return { start, end: new Date(start.getTime() + 24 * 3600 * 1000 - 1) };
+      };
+      if (period === "monthly" || period === "today") {
+        const now = new Date();
+        if (period === "today") {
+          const r = pkDayRange();
+          dateFrom = r.start;
+          dateTo = r.end;
+        } else {
+          // Old DRM account_dash.php "Monthly": created in the last 1 month, excluding today
+          // (today's invoices are on the Today tab).
+          const r = pkDayRange();
+          dateFrom = new Date(r.start.getTime());
+          dateFrom.setUTCMonth(dateFrom.getUTCMonth() - 1);
+          dateTo = new Date(r.start.getTime() - 1);
+          void now;
+        }
+      }
 
       const productPostingStatusSql = pendingOnly
         ? `p.status = 'PENDING_ACCOUNT'`
         : `p.status IN ('PENDING_ACCOUNT', 'APPROVED')`;
       const standardInvoiceStatusSql = pendingOnly
         ? `i.status = 'Sent'`
-        : `i.status::text IN ('Sent', 'Paid', 'Partial', 'Overdue')`;
+        : `i.status::text NOT IN ('Cancelled')`;
+      // Old-DRM HOD/Account state per migrated invoice (indexed LATERAL lookup below).
+      const legacyCancelledInvoiceSql = `lg.hod IS DISTINCT FROM 'Cancel'`;
 
-      const { rows } = await pool.query(`
+      const unionSql = `
         SELECT * FROM (
           SELECT
           q.id::text,
@@ -3997,9 +4059,11 @@ export function registerAccountRoutes(app: Express) {
           q.contact          AS "customerPhone",
           cq.address         AS "customerAddress",
           q.dollar_rate      AS "dollarRate",
+          NULL::text         AS "currency",
           q.pkr_total        AS "pkrTotal",
           'Approved'         AS "hodStatus",
-          CASE WHEN q.save_status = 'pending_account_manager' THEN 'Pending' ELSE 'Approved' END AS "accountStatus"
+          CASE WHEN q.save_status = 'pending_account_manager' THEN 'Pending' ELSE 'Approved' END AS "accountStatus",
+          NULL::numeric      AS "paidPkr"
         FROM drm.quotations q
         LEFT JOIN drm.users u ON u.id::text = q.created_by::text
         LEFT JOIN drm.customers cq ON cq.id::text = q.customer_id
@@ -4035,6 +4099,7 @@ export function registerAccountRoutes(app: Express) {
           cp.phone           AS "customerPhone",
           cp.address         AS "customerAddress",
           NULL::numeric      AS "dollarRate",
+          NULL::text         AS "currency",
           NULL::numeric      AS "pkrTotal",
           CASE
             WHEN p.hod_approved_at IS NOT NULL OR p.status IN ('PENDING_ACCOUNT', 'APPROVED') THEN 'Approved'
@@ -4044,7 +4109,8 @@ export function registerAccountRoutes(app: Express) {
             WHEN p.status = 'PENDING_ACCOUNT' THEN 'Pending'
             WHEN p.status = 'APPROVED' THEN 'Approved'
             ELSE 'Pending'
-          END              AS "accountStatus"
+          END              AS "accountStatus",
+          NULL::numeric      AS "paidPkr"
         FROM drm.product_posting_invoices p
         LEFT JOIN drm.users u ON u.id = p.sales_exec_id
         LEFT JOIN drm.customers cp ON cp.id = p.customer_id
@@ -4069,7 +4135,7 @@ export function registerAccountRoutes(app: Express) {
           i.total::numeric    AS "grandTotal",
           i.status::text      AS "saveStatus",
           i.notes             AS "note",
-          i.created_at        AS "createdAt",
+          coalesce(i.issue_date::timestamptz, i.created_at) AS "createdAt",
           i.updated_at        AS "updatedAt",
           NULL                AS "leadId",
           i.customer_id::text AS "customerId",
@@ -4082,8 +4148,18 @@ export function registerAccountRoutes(app: Express) {
           ci.phone            AS "customerPhone",
           COALESCE(i.customer_address, ci.address) AS "customerAddress",
           i.dollar_rate       AS "dollarRate",
-          qi.pkr_total        AS "pkrTotal",
+          i.currency          AS "currency",
+          COALESCE(
+            qi.pkr_total,
+            CASE WHEN i.invoice_number ~ '^LEG-' THEN i.total::numeric ELSE NULL END
+          )                   AS "pkrTotal",
+          -- Old-DRM invoices (LEG-*) carry their real HOD / Account state in
+          -- webxl_invoice.hod ('Approved'/'Pending'/'Cancel') and .account ('Paid'/'Not Pay').
+          -- Blank hod = invoices from before the HOD step existed (up to Mar 2026): approved.
           CASE
+            WHEN lg.hod = 'Pending' THEN 'Pending'
+            WHEN lg.hod = 'Cancel' THEN 'Rejected'
+            WHEN lg.hod IS NOT NULL THEN 'Approved'
             WHEN i.status::text IN ('Paid') THEN 'Approved'
             WHEN i.status::text = 'Sent' THEN 'Approved'
             WHEN i.status::text = 'Cancelled' THEN 'Rejected'
@@ -4094,17 +4170,86 @@ export function registerAccountRoutes(app: Express) {
             WHEN i.status::text = 'Paid' THEN 'Approved'
             WHEN i.status::text = 'Cancelled' THEN 'Rejected'
             WHEN lower(i.status::text) LIKE '%reject%' THEN 'Rejected'
+            WHEN lg.account = 'Paid' THEN 'Approved'
+            WHEN lg.account = 'Rejected' THEN 'Rejected'
             ELSE 'Pending'
-          END                 AS "accountStatus"
+          END                 AS "accountStatus",
+          -- Payments Account already recorded for this invoice (old DRM: green "+" = Payed,
+          -- Due = total - paid).
+          (SELECT sum(le.amount) FROM drm.ledger_entries le
+            WHERE le.reference_id = i.id AND le.category = 'Invoice Payment')::numeric AS "paidPkr"
         FROM drm.invoices i
         LEFT JOIN drm.users u ON u.id::text = i.created_by_user_id::text
         LEFT JOIN drm.customers ci ON ci.id = i.customer_id
         LEFT JOIN drm.quotations qi ON qi.id = i.quotation_id
+        -- Per-row lookup on indexed columns only (migration_legacy_ids(modern_table, modern_id)
+        -- + webxl_invoice(_source_table, _legacy_pk)). A CTE here is mis-estimated as 1 row
+        -- and turns into a nested loop over every invoice (~30 s).
+        LEFT JOIN LATERAL (
+          SELECT btrim(coalesce(li.hod::text, '')) AS hod, btrim(coalesce(li.account::text, '')) AS account
+            FROM migration_meta.migration_legacy_ids ml
+            JOIN legacy_archive.webxl_invoice li
+              ON li._source_table = 'webxl_invoice' AND li._legacy_pk = ml.legacy_id
+           WHERE ml.modern_table = 'invoices' AND ml.modern_id = i.id::text
+             AND ml.legacy_table = 'webxl_invoice'
+           LIMIT 1
+        ) lg ON true
         WHERE ${standardInvoiceStatusSql}
-        ) as combined_results
-        ORDER BY COALESCE(combined_results."updatedAt", combined_results."createdAt") DESC NULLS LAST
-        LIMIT $1 OFFSET $2
-      `, [limit, offset]);
+          AND ${legacyCancelledInvoiceSql}
+          -- Pre-go-live test invoices (INV-000xx made before the first legacy import) stay
+          -- hidden. Real new-app invoices (INV-00001.. created after go-live) must show.
+          AND NOT (
+            i.invoice_number ~ '^INV-[0-9]+$'
+            AND i.created_at < (SELECT min(r.created_at) FROM migration_meta.import_runs r WHERE r.status = 'applied')
+            AND NOT EXISTS (
+              SELECT 1 FROM migration_meta.migration_legacy_ids m
+               WHERE m.modern_table = 'invoices' AND m.modern_id = i.id::text
+            )
+          )
+        ) as combined_results`;
+
+      if (countsOnly) {
+        const { start: todayStart, end: todayEnd } = pkDayRange();
+        const { rows: [c] } = await pool.query(
+          `SELECT
+             count(*) FILTER (WHERE "hodStatus" = 'Approved' AND "accountStatus" = 'Pending' AND "createdAt" >= now() - interval '90 days')::int AS "accountPending",
+             count(*) FILTER (WHERE "hodStatus" = 'Pending')::int AS "hodPending",
+             -- Old DRM Today tab: every invoice created today, whatever its HOD state.
+             count(*) FILTER (WHERE "createdAt" >= $1::timestamptz AND "createdAt" <= $2::timestamptz)::int AS "today"
+           FROM (${unionSql}) combined_results`,
+          [todayStart.toISOString(), todayEnd.toISOString()],
+        );
+        return res.json({ success: true, counts: c });
+      }
+
+      const listParams: unknown[] = [];
+      const listConds: string[] = [];
+      if (dateFrom && dateTo && !Number.isNaN(dateFrom.getTime()) && !Number.isNaN(dateTo.getTime())) {
+        listParams.push(dateFrom.toISOString(), dateTo.toISOString());
+        listConds.push(`combined_results."createdAt" >= $${listParams.length - 1}::timestamptz AND combined_results."createdAt" <= $${listParams.length}::timestamptz`);
+      }
+      if (hodFilter) { listParams.push(hodFilter); listConds.push(`combined_results."hodStatus" = $${listParams.length}`); }
+      if (accountFilter) {
+        listParams.push(accountFilter);
+        // Last 90 days only: older old-DRM invoices still flagged 'Not Pay' (bulk of May–Jun
+        // 2026) are historical noise, not an active Account queue.
+        listConds.push(`combined_results."accountStatus" = $${listParams.length} AND combined_results."createdAt" >= now() - interval '90 days'`);
+      }
+      const dateFilterSql = listConds.length ? ` WHERE ${listConds.join(" AND ")}` : "";
+
+      const countResFiltered = await pool.query(
+        `SELECT count(*)::int AS total FROM (${unionSql}) combined_results${dateFilterSql}`,
+        listParams,
+      );
+      const filteredTotal = countResFiltered.rows[0]?.total ?? 0;
+
+      listParams.push(limit, offset);
+      const { rows } = await pool.query(
+        `SELECT * FROM (${unionSql}) combined_results${dateFilterSql}
+         ORDER BY COALESCE(combined_results."updatedAt", combined_results."createdAt") DESC NULLS LAST
+         LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+        listParams,
+      );
 
       // Always expose the true pending count (for the Pending-tab badge),
       // even when the list query returns the broader "All" mix.
@@ -4112,20 +4257,33 @@ export function registerAccountRoutes(app: Express) {
         `SELECT (
           (SELECT COUNT(*) FROM drm.quotations WHERE save_status = 'pending_account_manager') +
           (SELECT COUNT(*) FROM drm.product_posting_invoices WHERE status = 'PENDING_ACCOUNT') +
-          (SELECT COUNT(*) FROM drm.invoices WHERE status = 'Sent')
+          (SELECT COUNT(*) FROM drm.invoices i WHERE status = 'Sent'
+             AND NOT (
+               i.invoice_number ~ '^INV-[0-9]+$'
+               AND NOT EXISTS (
+                 SELECT 1 FROM migration_meta.migration_legacy_ids m
+                  WHERE m.modern_table = 'invoices' AND m.modern_id = i.id::text
+               )
+               AND EXISTS (SELECT 1 FROM migration_meta.import_runs WHERE status = 'applied' LIMIT 1)
+             ))
         )::int AS count`
       );
       const pendingCount = countRes.rows[0]?.count ?? 0;
+
+      const listTotal = hasDateRange || page > 1 || hodFilter || accountFilter ? filteredTotal : (pendingOnly ? pendingCount : filteredTotal);
 
       return res.json({
         success: true,
         data: rows,
         meta: {
-          total: pendingOnly ? pendingCount : rows.length,
+          total: listTotal,
           pendingCount,
           pendingOnly,
           page,
           limit,
+          period: period || null,
+          dateFrom: dateFrom && !Number.isNaN(dateFrom.getTime()) ? dateFrom.toISOString() : null,
+          dateTo: dateTo && !Number.isNaN(dateTo.getTime()) ? dateTo.toISOString() : null,
         },
       });
     } catch (error) {
@@ -4148,7 +4306,7 @@ export function registerAccountRoutes(app: Express) {
       const { id } = req.params;
       const _qaParsed = quotationApproveSchema.safeParse(req.body);
       if (!_qaParsed.success) return res.status(400).json({ error: "Invalid payload", issues: _qaParsed.error.issues });
-      const { action, note, amount, paymentMethod, receiptNumber, receiptImage, projectName: customProjectName } = _qaParsed.data;
+      const { action, note, amount, paymentMethod, receiptNumber, receiptImage, projectName: customProjectName, payReceiveDate } = _qaParsed.data;
       const approving = action === "approve";
       const actorUserId = getUserId(req)!;
       /** Set when product-posting approval creates a PMS project inline (skip slow second pass). */
@@ -4189,6 +4347,36 @@ export function registerAccountRoutes(app: Express) {
 
       if (!row || !source) {
         return res.status(404).json({ error: "Invoice not found or already processed" });
+      }
+
+      if (action === "not_pay") {
+        if (source !== 'standard_invoice') {
+          return res.status(400).json({ error: "Not Pay is only available for invoices" });
+        }
+        const cur = await pool.query(`SELECT notes, invoice_number AS "invoiceNumber" FROM drm.invoices WHERE id = $1`, [id]);
+        let parsedNotes: any = {};
+        try { if (cur.rows[0]?.notes) parsedNotes = JSON.parse(cur.rows[0].notes); } catch { parsedNotes = { originalNote: cur.rows[0]?.notes }; }
+        if (receiptNumber) parsedNotes.receiptNumber = receiptNumber;
+        if (receiptImage) parsedNotes.receiptImage = receiptImage;
+        if (payReceiveDate) parsedNotes.paymentReceiveDate = payReceiveDate;
+        if (note) parsedNotes.accountComment = note;
+        parsedNotes.accountStatus = "Not Pay";
+        const upd = await pool.query(
+          `UPDATE drm.invoices SET payment_method = COALESCE($1, payment_method), notes = $2, updated_at = now()
+             WHERE id = $3 AND status = 'Sent' RETURNING id`,
+          [paymentMethod ?? null, JSON.stringify(parsedNotes), id],
+        );
+        if (!upd.rows[0]) return res.status(404).json({ error: "Invoice not found or already processed" });
+        if (Number(amount) > 0) {
+          await recordInvoiceApprovalPayment({
+            invoiceId: id,
+            amount,
+            paymentMethod,
+            actorUserId,
+            invoiceNumber: cur.rows[0]?.invoiceNumber,
+          });
+        }
+        return res.json({ success: true, notPay: true });
       }
 
       let quotation: any;
@@ -4370,11 +4558,14 @@ export function registerAccountRoutes(app: Express) {
         );
         const invRow = checkRes.rows[0];
         let updatedNotes = invRow?.notes || "";
-        if (receiptNumber || receiptImage) {
+        if (receiptNumber || receiptImage || payReceiveDate || (approving && note)) {
             let parsedNotes: any = {};
             try { if (updatedNotes) parsedNotes = JSON.parse(updatedNotes); } catch (e) {}
             if (receiptNumber) parsedNotes.receiptNumber = receiptNumber;
             if (receiptImage) parsedNotes.receiptImage = receiptImage;
+            // Old DRM: Delay / Free payments carry a "Payment Receive" date and comments.
+            if (payReceiveDate) parsedNotes.paymentReceiveDate = payReceiveDate;
+            if (approving && note) parsedNotes.accountComment = note;
             updatedNotes = JSON.stringify(parsedNotes);
         }
 
@@ -6326,7 +6517,7 @@ export function registerAccountRoutes(app: Express) {
   app.get("/api/account/dollar-system/full-payments", requireFinancialPermission(FINANCIAL_ACTIONS.walletView, { roles: FINANCIAL_VIEW_ROLES }), async (req, res) => {
     try {
       const page = Math.max(1, parseInt(String(req.query.page ?? "1"), 10) || 1);
-      const pageSize = Math.min(100, Math.max(1, parseInt(String(req.query.pageSize ?? "15"), 10) || 15));
+      const pageSize = Math.min(100, Math.max(1, parseInt(String(req.query.pageSize ?? "20"), 10) || 20));
       const search = String(req.query.search ?? "").trim();
       const start = String(req.query.start ?? "").slice(0, 10);
       const end = String(req.query.end ?? "").slice(0, 10);
@@ -6404,7 +6595,7 @@ export function registerAccountRoutes(app: Express) {
   app.get("/api/account/dollar-system/partial-payments", requireFinancialPermission(FINANCIAL_ACTIONS.walletView, { roles: FINANCIAL_VIEW_ROLES }), async (req, res) => {
     try {
       const page = Math.max(1, parseInt(String(req.query.page ?? "1"), 10) || 1);
-      const pageSize = Math.min(100, Math.max(1, parseInt(String(req.query.pageSize ?? "15"), 10) || 15));
+      const pageSize = Math.min(100, Math.max(1, parseInt(String(req.query.pageSize ?? "20"), 10) || 20));
       const search = String(req.query.search ?? "").trim();
       const start = String(req.query.start ?? "").slice(0, 10);
       const end = String(req.query.end ?? "").slice(0, 10);
@@ -6586,6 +6777,7 @@ export function registerAccountRoutes(app: Express) {
             COALESCE(SUM(pkr_amount),    0) as buy_pkr
           FROM drm.dollar_buying
           WHERE ${DB_NOT_LEGACY("dollar_buying.id")}
+            AND is_confirmed = true   -- Martini (unconfirmed) buys are not balance yet
         ),
         refund_stats AS (
           SELECT COALESCE(SUM(amount), 0) as refund_pkr
@@ -6650,6 +6842,7 @@ export function registerAccountRoutes(app: Express) {
              coalesce(sum(coalesce(remaining_usd, dollar_amount) * coalesce(dollar_rate, 0)) FILTER (WHERE date::date BETWEEN $3::date AND $4::date), 0)::float AS l_pkr
            FROM drm.dollar_buying
           WHERE ${DB_NOT_LEGACY("dollar_buying.id")}
+            AND is_confirmed = true   -- Martini buys join the wallet only once moved to Balance (Show)
             AND coalesce(balance_status, martini, 'Show') = 'Show'
             AND coalesce(remaining_usd, dollar_amount) <> 0`,
           [period.start, period.end, period.loanStart, period.loanEnd],
@@ -6672,6 +6865,9 @@ export function registerAccountRoutes(app: Express) {
       // 3. Partial — legacy Installment rules (cleared PARTIAL tab + pending collection).
       let partialTabCount = 0;
       let partialPayments: { rows: any[] };
+      let partialPaymentReceivedTotals: Awaited<
+        ReturnType<typeof computeLegacyPartialPaymentReceivedTotals>
+      > | null = null;
       if (useLegacyFull) {
         const [clearedPack, pendingPack] = await Promise.all([
           fetchLegacyDollarPartialPayments(pool, { page: 1, pageSize: 500, mode: "cleared" }),
@@ -6679,6 +6875,7 @@ export function registerAccountRoutes(app: Express) {
         ]);
         partialTabCount = Number(clearedPack.total || 0);
         partialPayments = { rows: [...clearedPack.data, ...pendingPack.data] };
+        partialPaymentReceivedTotals = await computeLegacyPartialPaymentReceivedTotals(pool);
       } else {
         const partialRes = await pool.query(`
         SELECT g.id, g.drm_id as "drmId", g.created_at as "date",
@@ -6752,8 +6949,13 @@ export function registerAccountRoutes(app: Express) {
         partialTabCount = partialRes.rows.filter((r: any) => r.fullyPaid).length;
       }
 
-      // 4. Loan Payments — columns matching PHP: #, Drm id, Joining Date, Company, Sale Person, Dollar, Pkr, Dollar Rate, Ex-Disc, Ex-Disc Pkr, loan Amount, Package, Type, Expire, Dropout, Status, Action
-      const loans = await pool.query(`
+      // 4. Loan Payment Received — old DRM uses webxl_behalf='Delay', not gm_entries.is_loan.
+      let loans: { rows: any[] };
+      if (useLegacyFull) {
+        const legacyLoans = await fetchLegacyDollarLoanPayments(pool);
+        loans = { rows: legacyLoans };
+      } else {
+        loans = await pool.query(`
         SELECT id, drm_id as "drmId", created_at as "date",
                company_name as "company", sales_person_name as "salePerson",
                amount_usd as "dollar",
@@ -6783,6 +6985,7 @@ export function registerAccountRoutes(app: Express) {
         WHERE coalesce(is_deleted, false) = false AND (coalesce(is_loan,0) <> 0) = true ${dateWhere}
         ORDER BY created_at DESC
       `, params);
+      }
 
       // 5. Daily Transactions pipeline (Martini -> Buy -> Sell, plus Balance
       // as a running overview): a new buy lands unconfirmed in Martini; an
@@ -6865,8 +7068,15 @@ export function registerAccountRoutes(app: Express) {
         ORDER BY db.date DESC LIMIT 20
       `);
 
-      // 6. Pending Approvals
-      const pendingApprovals = await pool.query(`
+      // 6. Pending Approvals — old func.php gm_approval_pending_from_hod_accounts (not gm_entries.status).
+      let pendingApprovals: { rows: any[] };
+      if (useLegacyFull) {
+        const start = startDate ? String(startDate).slice(0, 10) : "";
+        const end = endDate ? String(endDate).slice(0, 10) : "";
+        const rows = await fetchLegacyPendingApprovals(pool, { start, end });
+        pendingApprovals = { rows };
+      } else {
+        pendingApprovals = await pool.query(`
         SELECT id, drm_id as "drmId", company_name as "company",
                sales_person_name as "salePerson",
                member_id as "memberId", order_id as "orderId", created_at as "date",
@@ -6879,9 +7089,18 @@ export function registerAccountRoutes(app: Express) {
                dropout as "dropout",
                accountant_status as "accountantStatus", hod_status as "hodStatus"
         FROM drm.gm_entries
-        WHERE coalesce(is_deleted, false) = false AND status = 'Pending' ${dateWhere}
+        WHERE coalesce(is_deleted, false) = false
+          AND coalesce(is_loan, 0) = 0 AND coalesce(is_partial_payment, 0) = 0
+          AND lower(coalesce(hod_status, '')) NOT IN ('rejected')
+          AND lower(coalesce(accountant_status, '')) NOT IN ('rejected')
+          AND (
+            lower(coalesce(accountant_status, '')) IN ('pending', '') OR accountant_status IS NULL
+            OR lower(coalesce(hod_status, '')) IN ('pending', '')
+          )
+          ${dateWhere}
         ORDER BY created_at DESC
       `, params);
+      }
 
       // 7. Paid Alibaba — JOIN against real ab_payments
       const alibabaPayments = await pool.query(`
@@ -7044,17 +7263,28 @@ export function registerAccountRoutes(app: Express) {
 
       let legacyDollarTx = false;
       let monthBuyingOut = Number(monthBuying || 0);
-      // Old DRM rows (same tab rules as dollarsystem.php) are always listed after
-      // the new-app rows — old buys were never copied into drm.dollar_buying.
+      // With legacy archive, Current Day Transactions match old dollarsystem.php only.
+      // drm.dollar_buying rows from pre-go-live testing are not merged here.
       if (await legacyDollarHistoryAvailable(pool)) {
         legacyDollarTx = true;
         const legacyTx = await fetchLegacyDollarDailyTx(pool);
+        // New-app Dollar Buying rows (Add Buyer after go-live) are not in the archive,
+        // so merge them on top. Old balance slots copied into drm.dollar_buying are
+        // skipped — the archive lists already show them.
+        const newBuyIds = [...txBalance.rows, ...txBuy.rows, ...txMartini.rows, ...txNotUsed.rows].map((r: any) => String(r.id));
+        const copied = newBuyIds.length
+          ? await pool.query(
+              `SELECT modern_id FROM migration_meta.migration_legacy_ids
+                WHERE modern_table = 'dollar_buying' AND modern_id = ANY($1::text[])`, [newBuyIds])
+          : { rows: [] as any[] };
+        const copiedIds = new Set(copied.rows.map((r: any) => String(r.modern_id)));
+        const appOnly = (rows: any[]) => rows.filter((r: any) => !copiedIds.has(String(r.id)));
         dailyTxSummary = {
-          balance: packTx([...txBalance.rows, ...legacyTx.balance]),
-          buy: packTx([...txBuy.rows, ...legacyTx.buy]),
+          balance: packTx([...appOnly(txBalance.rows), ...legacyTx.balance]),
+          buy: packTx([...appOnly(txBuy.rows), ...legacyTx.buy]),
           sell: packTx([...txSell.rows, ...legacyTx.sell]),
-          martini: packTx([...txMartini.rows, ...legacyTx.martini]),
-          notUsed: packTx([...txNotUsed.rows, ...legacyTx.notUsed]),
+          martini: packTx([...appOnly(txMartini.rows), ...legacyTx.martini]),
+          notUsed: packTx([...appOnly(txNotUsed.rows), ...legacyTx.notUsed]),
         };
       }
 
@@ -7117,6 +7347,7 @@ export function registerAccountRoutes(app: Express) {
         dollarBuys: [...(abDollarLegacy?.buyRows ?? []), ...dollarBuys.rows],
         abPaidLegacy: abDollarLegacy?.abRows ?? [],
         partialPayments: partialPaymentsWithInstallments,
+        partialPaymentReceivedTotals,
         loans: loans.rows,
         pendingApprovals: pendingApprovals.rows,
         alibabaPayments: alibabaPayments.rows,
@@ -7306,6 +7537,10 @@ export function registerAccountRoutes(app: Express) {
   app.get("/api/account/buying", requireFinancialPermission(FINANCIAL_ACTIONS.dollarBuyingView, { roles: FINANCIAL_VIEW_ROLES }), async (req, res) => {
     try {
       const { buyerId, startDate, endDate } = req.query;
+      const ymd = (v: unknown) => (typeof v === "string" && /^\d{4}-\d{2}-\d{2}/.test(v) ? v.slice(0, 10) : null);
+      const startYmd = ymd(startDate);
+      const endYmd = ymd(endDate);
+
       let query = `
         SELECT b.*, db.name as buyer_name_full
         FROM drm.dollar_buying b
@@ -7318,13 +7553,13 @@ export function registerAccountRoutes(app: Express) {
         params.push(buyerId);
         query += ` AND b.buyer_id = $${params.length}`;
       }
-      if (startDate) {
-        params.push(new Date(startDate as string));
-        query += ` AND b.date >= $${params.length}`;
+      if (startYmd) {
+        params.push(startYmd);
+        query += ` AND b.date::date >= $${params.length}::date`;
       }
-      if (endDate) {
-        params.push(new Date(endDate as string));
-        query += ` AND b.date <= $${params.length}`;
+      if (endYmd) {
+        params.push(endYmd);
+        query += ` AND b.date::date <= $${params.length}::date`;
       }
 
       query += ` ORDER BY b.date DESC`;
@@ -7337,8 +7572,8 @@ export function registerAccountRoutes(app: Express) {
       // Martini = show_ab. Rows the old system marked 'delete' are left out.
       // Only when no specific new-app buyer id is requested (old buyers have none).
       let legacyRows: any[] = [];
+      let legacyInstallmentRows: any[] = [];
       if (!buyerId || buyerId === "all") {
-        const ymd = (v: unknown) => (typeof v === "string" && /^\d{4}-\d{2}-\d{2}/.test(v) ? v.slice(0, 10) : null);
         const legacy = await pool.query(
           `SELECT 'legacy-' || h._legacy_pk AS id, NULL::text AS buyer_id,
                   u.name AS buyer_name, u.name AS buyer_name_full,
@@ -7366,11 +7601,61 @@ export function registerAccountRoutes(app: Express) {
               AND ($1::text IS NULL OR left(h.buy_date, 10) >= $1)
               AND ($2::text IS NULL OR left(h.buy_date, 10) <= $2)
             ORDER BY left(h.buy_date, 10) DESC, h._legacy_pk::bigint DESC`,
-          [ymd(startDate), ymd(endDate)],
+          [startYmd, endYmd],
         );
         legacyRows = legacy.rows;
+        legacyInstallmentRows = await fetchLegacyMartiniInstallmentHistoryRows(pool, startYmd, endYmd);
       }
-      res.json([...result.rows, ...legacyRows]);
+
+      const modernInstallmentRows: any[] = [];
+      if ((!buyerId || buyerId === "all") && (startYmd || endYmd)) {
+        const instParams: string[] = [];
+        let instFilter = "";
+        if (startYmd) {
+          instParams.push(startYmd);
+          instFilter += ` AND left(coalesce(elem->>'payDate', left(elem->>'createdAt', 10)), 10) >= $${instParams.length}`;
+        }
+        if (endYmd) {
+          instParams.push(endYmd);
+          instFilter += ` AND left(coalesce(elem->>'payDate', left(elem->>'createdAt', 10)), 10) <= $${instParams.length}`;
+        }
+        const instRes = await pool.query(
+          `SELECT
+             ('inst-' || b.id::text || '-' || t.ord::text) AS id,
+             b.buyer_id,
+             b.buyer_name,
+             db.name AS buyer_name_full,
+             b.buyer_reference,
+             b.paypal_email,
+             b.cheque_id,
+             b.payment_method,
+             'Installment' AS type,
+             0::numeric AS dollar_amount,
+             b.dollar_rate,
+             coalesce((elem->>'amountPkr')::numeric, 0) AS pkr_amount,
+             left(coalesce(elem->>'payDate', left(elem->>'createdAt', 10)), 10) AS date,
+             coalesce(nullif(elem->>'note', ''), 'Martini installment') AS detail,
+             coalesce(nullif(elem->>'status', ''), 'Installment') AS martini,
+             'modern-installment' AS source
+           FROM drm.dollar_buying b
+           LEFT JOIN drm.dollar_buyers db ON b.buyer_id = db.id
+           CROSS JOIN LATERAL jsonb_array_elements(coalesce(b.installments, '[]'::jsonb))
+             WITH ORDINALITY AS t(elem, ord)
+           WHERE ${DB_NOT_LEGACY("b.id")}
+             ${instFilter}
+           ORDER BY date DESC, b.id, t.ord`,
+          instParams,
+        );
+        modernInstallmentRows.push(...instRes.rows);
+      }
+
+      const merged = [...result.rows, ...legacyRows, ...legacyInstallmentRows, ...modernInstallmentRows];
+      merged.sort((a, b) => {
+        const da = String(a.date || "").slice(0, 10);
+        const db = String(b.date || "").slice(0, 10);
+        return db.localeCompare(da);
+      });
+      res.json(merged);
     } catch (err) {
       console.error("Failed to fetch buying records:", err);
       res.status(500).json({ error: "Failed to fetch records" });
@@ -7441,7 +7726,7 @@ export function registerAccountRoutes(app: Express) {
         `, [
           data.buyerId, data.buyerName, data.buyerReference, data.paypalEmail, data.accountNo,
           chequeValue, data.paymentMethod, data.type, data.dollarAmount, data.dollarRate,
-          data.pkrAmount, data.date || new Date(), data.screenshotUrl, data.detail, userId
+          data.pkrAmount, data.date, data.screenshotUrl, data.detail, userId
         ]);
         await client.query("COMMIT");
         row = result.rows[0];
@@ -7556,6 +7841,34 @@ export function registerAccountRoutes(app: Express) {
       const min = Number(req.query.min ?? 0) || 0;
       const max = Number(req.query.max ?? 500) || 500;
       const isTemp = String(req.query.temp ?? "") === "true";
+
+      // Old DRM Pay Alibaba modal lists webxl_dollar_buyer_dollars only — not drm.dollar_buying test rows.
+      if (await legacyBuyerDollarsAvailable(pool)) {
+        const legacyRows = await fetchLegacyBuyerDollarShort(pool, { min, max, temp: isTemp });
+        // New-app buys (Dollar Buying after go-live) are not in the archive: add them.
+        // Normal list = confirmed into Balance (Show); temp list = still in Martini.
+        // Old slots copied into drm.dollar_buying are already in legacyRows.
+        const appWhere = isTemp
+          ? `b.is_confirmed = false AND COALESCE(b.balance_status, 'Show') NOT IN ('Refund', 'Canceled', 'Not Used')`
+          : `b.is_confirmed = true AND COALESCE(b.balance_status, 'Show') = 'Show'`;
+        const app = await pool.query(`
+          SELECT b.id, b.buyer_id AS buyer_main, b.buyer_reference,
+                 b.buyer_name AS name,
+                 COALESCE(b.paypal_email, b.account_no, '') AS buyer_reference_paypal_email,
+                 b.dollar_rate::float8 AS dollar_rate,
+                 COALESCE(b.remaining_usd, b.dollar_amount)::float8 AS dollars,
+                 to_char(b.date, 'YYYY-MM-DD') AS buy_date,
+                 b.dollar_amount::float8 AS total_short_dollars
+            FROM drm.dollar_buying b
+           WHERE ${DB_NOT_LEGACY("b.id")}
+             AND COALESCE(b.remaining_usd, b.dollar_amount) > 0.009
+             AND b.dollar_rate >= $1::numeric AND b.dollar_rate <= $2::numeric
+             AND ${appWhere}`, [min, max]);
+        const records = [...app.rows, ...legacyRows].sort((a: any, b: any) =>
+          Number(a.dollar_rate || 0) - Number(b.dollar_rate || 0) || Number(a.dollars || 0) - Number(b.dollars || 0));
+        return res.json({ records });
+      }
+
       const poolWhere = isTemp
         ? `COALESCE(b.martini, 'Show') = 'Not Show'`
         : `COALESCE(b.martini, 'Show') = 'Show'`;
@@ -7572,7 +7885,8 @@ export function registerAccountRoutes(app: Express) {
           b.date                   AS buy_date,
           b.pkr_amount
         FROM drm.dollar_buying b
-        WHERE COALESCE(b.remaining_usd, b.dollar_amount) > 0
+        WHERE ${DB_NOT_LEGACY("b.id")}
+          AND COALESCE(b.remaining_usd, b.dollar_amount) > 0
           AND b.dollar_rate >= $1::numeric
           AND b.dollar_rate <= $2::numeric
           AND ${poolWhere}
@@ -7798,7 +8112,7 @@ export function registerAccountRoutes(app: Express) {
         params.push(String(buyerReference));
         conditions.push(`b.buyer_reference = $${params.length}`);
       }
-      const { rows } = await pool.query(`
+      const { rows: modernRows } = await pool.query(`
         SELECT
           b.id, b.buyer_id, b.buyer_name, b.buyer_reference, b.paypal_email,
           b.cheque_id, b.date AS buy_date, b.dollar_rate, b.dollar_amount,
@@ -7811,6 +8125,18 @@ export function registerAccountRoutes(app: Express) {
         ORDER BY b.date DESC
         LIMIT 500
       `, params);
+
+      const buyerRef =
+        buyerReference && buyerReference !== "all" && buyerReference !== "0"
+          ? String(buyerReference)
+          : undefined;
+      const legacyRows = await fetchLegacyMartiniPendingRecords(pool, buyerRef);
+      const rows = [...modernRows, ...legacyRows].sort((a: any, b: any) => {
+        const ta = Date.parse(String(a.buy_date || "")) || 0;
+        const tb = Date.parse(String(b.buy_date || "")) || 0;
+        if (tb !== ta) return tb - ta;
+        return String(b.id).localeCompare(String(a.id));
+      });
 
       const totals = rows.reduce((acc: any, r: any) => {
         acc.totalPkr += Number(r.pkr_amount || 0);
@@ -7828,6 +8154,85 @@ export function registerAccountRoutes(app: Express) {
   });
 
   // GET /api/account/dollar-system/martini-status/count — lightweight badge count
+  // ── Account dashboard → Create Project → "Monthly Task" ──
+  // Recurring bills/rent ("Account Monthly Task" attributes, date_label = day of month).
+  // A task shows when its due date is within the next 7 days, or overdue (this cycle,
+  // up to 15 days) and not yet paid. Account picks "Paid" to mark the cycle paid (old
+  // func.php account_monthly_task_id → webxl_acc_month_task); paid tasks drop off the list.
+  const pkYmd = (d: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Karachi" }).format(d);
+  const ymdOf = (y: number, m: number, day: number) => {
+    const last = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+    return new Date(Date.UTC(y, m, Math.min(day, last))).toISOString().slice(0, 10);
+  };
+  const dayDiff = (a: string, b: string) => Math.round((Date.parse(a) - Date.parse(b)) / 86400000);
+
+  async function computeAccountMonthlyTasks() {
+    const today = pkYmd(new Date());
+    const [ty, tm] = today.split("-").map(Number);
+    const { rows: tasks } = await pool.query(
+      `SELECT id::text, name, date_label, branch, to_char(created_at AT TIME ZONE 'Asia/Karachi', 'YYYY-MM-DD') AS created
+         FROM drm.attributes WHERE category = 'Account Monthly Task' ORDER BY created_at`);
+    const { rows: paidNew } = await pool.query(
+      `SELECT attribute_id::text AS aid, to_char(due_date, 'YYYY-MM-DD') AS due, paid_at
+         FROM drm.account_monthly_task_payments WHERE due_date >= (now() - interval '70 days')::date`);
+    // Old DRM account_dash.php Monthly Task: this month's due date (day clamped to the
+    // month's length), shown from 5 days before it; overdue stays (red) until marked
+    // paid; paid tasks leave the list. Sorted by most overdue first, then name.
+    const daysInMonth = new Date(Date.UTC(ty, tm, 0)).getUTCDate();
+    const out: any[] = [];
+    for (const t of tasks) {
+      const day = parseInt(String(t.date_label ?? ""), 10);
+      if (!Number.isFinite(day)) continue;
+      const due = ymdOf(ty, tm - 1, Math.min(Math.max(day, 1), daysInMonth));
+      const daysUntil = dayDiff(due, today);
+      if (daysUntil > 5) continue;
+      if (paidNew.some((p: any) => p.aid === t.id && p.due === due)) continue;
+      out.push({
+        id: t.id, name: t.name, branch: t.branch, dateLabel: t.date_label, dueDate: due, daysUntil,
+        overdueDays: daysUntil < 0 ? -daysUntil : 0,
+        state: daysUntil < 0 ? "Overdue" : daysUntil === 0 ? "Due today" : daysUntil <= 2 ? "Due soon" : "Upcoming",
+        paid: false, paidAt: null, source: null,
+      });
+    }
+    out.sort((a, b) => (b.overdueDays - a.overdueDays) || String(a.name).localeCompare(String(b.name)));
+    return out;
+  }
+
+  app.get("/api/account/monthly-tasks", requireFinancialPermission(FINANCIAL_ACTIONS.walletView, { roles: FINANCIAL_VIEW_ROLES }), async (_req, res) => {
+    try {
+      const records = await computeAccountMonthlyTasks();
+      res.json({ records, pendingCount: records.filter((r) => !r.paid).length });
+    } catch (err) {
+      console.error("Failed to load account monthly tasks:", err);
+      res.status(500).json({ error: "Failed to load monthly tasks" });
+    }
+  });
+
+  app.post("/api/account/monthly-tasks/:id/pay", requireFinancialPermission(FINANCIAL_ACTIONS.walletView, { roles: FINANCIAL_VIEW_ROLES }), async (req, res) => {
+    try {
+      const id = String(req.params.id || "");
+      const dueDate = String(req.body?.dueDate || "").slice(0, 10);
+      const note = String(req.body?.note ?? "").trim().slice(0, 1000) || null;
+      if (!/^[0-9a-f-]{36}$/i.test(id) || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(dueDate)) {
+        return res.status(400).json({ error: "Valid task id and dueDate are required" });
+      }
+      const t = await pool.query(`SELECT name FROM drm.attributes WHERE id = $1 AND category = 'Account Monthly Task'`, [id]);
+      if (!t.rowCount) return res.status(404).json({ error: "Task not found" });
+      const userId = (req.user as any)?.userId ?? (req.user as any)?.id ?? null;
+      const { rows } = await pool.query(
+        `INSERT INTO drm.account_monthly_task_payments (attribute_id, task_name, due_date, note, paid_by)
+         VALUES ($1, $2, $3::date, $4, $5)
+         ON CONFLICT (attribute_id, due_date) DO NOTHING
+         RETURNING id`,
+        [id, t.rows[0].name, dueDate, note, userId],
+      );
+      res.json({ success: true, alreadyPaid: rows.length === 0 });
+    } catch (err) {
+      console.error("Failed to mark monthly task paid:", err);
+      res.status(500).json({ error: "Failed to mark task paid" });
+    }
+  });
+
   app.get("/api/account/dollar-system/martini-status/count", requireFinancialPermission(FINANCIAL_ACTIONS.dollarBuyingView, { roles: FINANCIAL_VIEW_ROLES }), async (_req, res) => {
     try {
       const { rows } = await pool.query(`
@@ -7835,7 +8240,8 @@ export function registerAccountRoutes(app: Express) {
         FROM drm.dollar_buying b
         WHERE coalesce(b.pkr_amount, 0) - coalesce(b.paid_pkr, 0) > 0.009
       `);
-      res.json({ count: rows[0]?.count || 0 });
+      const legacyCount = await countLegacyMartiniPending(pool);
+      res.json({ count: (rows[0]?.count || 0) + legacyCount });
     } catch (err) {
       console.error("Failed to fetch martini status count:", err);
       res.status(500).json({ error: "Failed to fetch martini status count" });
@@ -7851,7 +8257,11 @@ export function registerAccountRoutes(app: Express) {
         WHERE buyer_reference IS NOT NULL AND buyer_reference <> ''
         ORDER BY buyer_reference ASC
       `);
-      res.json({ records: rows.map((r: any) => r.buyer_reference) });
+      const legacyRefs = await fetchLegacyMartiniBuyerReferences(pool);
+      const merged = Array.from(
+        new Set([...rows.map((r: any) => r.buyer_reference), ...legacyRefs].filter(Boolean)),
+      ).sort((a, b) => String(a).localeCompare(String(b)));
+      res.json({ records: merged });
     } catch (err) {
       console.error("Failed to fetch buyer references:", err);
       res.status(500).json({ error: "Failed to fetch buyer references" });
@@ -7861,6 +8271,11 @@ export function registerAccountRoutes(app: Express) {
   // GET /api/account/dollar-system/martini-status/:id/installments — installment history
   app.get("/api/account/dollar-system/martini-status/:id/installments", requireFinancialPermission(FINANCIAL_ACTIONS.dollarBuyingView, { roles: FINANCIAL_VIEW_ROLES }), async (req, res) => {
     try {
+      const legacyHistoryId = parseLegacyMartiniHistoryId(req.params.id);
+      if (legacyHistoryId) {
+        const records = await fetchLegacyMartiniInstallments(pool, legacyHistoryId);
+        return res.json({ records });
+      }
       const { rows } = await pool.query(
         `SELECT installments FROM drm.dollar_buying WHERE id = $1`,
         [req.params.id]
@@ -7894,11 +8309,51 @@ export function registerAccountRoutes(app: Express) {
   app.post("/api/account/dollar-system/martini-status/:id/payment", requireFinancialPermission(FINANCIAL_ACTIONS.dollarBuyingCreate), async (req, res) => {
     try {
       const { amountPkr, status, note, payDate, imageUrl } = req.body;
-      const amount = Number(amountPkr);
+      let amount = Number(amountPkr);
       if (!amount || amount <= 0) {
         return res.status(400).json({ error: "Amount must be greater than 0" });
       }
+      const payDateNorm =
+        typeof payDate === "string" && /^\d{4}-\d{2}-\d{2}/.test(payDate.trim())
+          ? payDate.trim().slice(0, 10)
+          : null;
+      if (!payDateNorm) {
+        return res.status(400).json({ error: "Payment date is required" });
+      }
       const userId = (req.user as any)?.id || (req.user as any)?.userId || null;
+      const legacyHistoryId = parseLegacyMartiniHistoryId(req.params.id);
+      if (legacyHistoryId) {
+        const createdBy =
+          String((req.user as any)?.legacyUserId || (req.user as any)?.username || userId || "").trim() ||
+          null;
+        try {
+          const result = await recordLegacyMartiniPayment(pool, legacyHistoryId, {
+            amountPkr: amount,
+            status: status || undefined,
+            note: note || undefined,
+            payDate: payDateNorm,
+            imageUrl: imageUrl || undefined,
+            createdBy,
+          });
+          return res.json({
+            success: true,
+            totalPkr: result.totalPkr,
+            paidPkr: result.paidPkr,
+            remainingPkr: result.remainingPkr,
+            finalStatus: result.finalStatus,
+          });
+        } catch (e: any) {
+          const msg = String(e?.message || e);
+          if (msg === "NOT_FOUND") return res.status(404).json({ error: "Record not found" });
+          if (msg.startsWith("OVER_LIMIT:")) {
+            const rem = Number(msg.split(":")[1] || 0);
+            return res.status(400).json({
+              error: `Installment amount cannot exceed remaining amount (PKR ${rem.toFixed(0)})`,
+            });
+          }
+          throw e;
+        }
+      }
 
       const result = await withPgTransaction(async (client: any) => {
         const { rows } = await client.query(
@@ -7908,6 +8363,10 @@ export function registerAccountRoutes(app: Express) {
         if (!rows.length) throw new ApiError(404, "NOT_FOUND", "Record not found");
         const row = rows[0];
         const remaining = Number(row.pkr_amount) - Number(row.paid_pkr || 0);
+        // Under-1-PKR excess is the page's whole-rupee rounding: settle as the remaining.
+        if (amount - remaining > 0.01 && amount - remaining < 1 && remaining > 0) {
+          amount = Math.round(remaining * 100) / 100;
+        }
         if (amount - remaining > 0.01) {
           throw new ApiError(400, "BAD_REQUEST", `Installment amount cannot exceed remaining amount (PKR ${remaining.toFixed(0)})`);
         }
@@ -7920,7 +8379,7 @@ export function registerAccountRoutes(app: Express) {
           status: status || finalStatus,
           note: note || null,
           imageUrl: imageUrl || null,
-          payDate: payDate || null,
+          payDate: payDateNorm,
           createdByUserId: userId,
           createdAt: new Date().toISOString(),
         };
@@ -8029,9 +8488,10 @@ export function registerAccountRoutes(app: Express) {
           const useDollar = Number(a.useDollar) || 0;
           if (useDollar <= 0) continue;
 
+          const dollarBuyingId = await ensureLegacyBalanceSlotMaterialized(client, String(a.dollarBuyingId));
           const { rows: buyRows } = await client.query(
             `SELECT * FROM drm.dollar_buying WHERE id = $1 FOR UPDATE`,
-            [a.dollarBuyingId]
+            [dollarBuyingId]
           );
           if (!buyRows.length) {
             throw new ApiError(404, "NOT_FOUND", `Buy record ${a.dollarBuyingId} not found`);
@@ -8042,10 +8502,12 @@ export function registerAccountRoutes(app: Express) {
             throw new ApiError(400, "BAD_REQUEST", `Only $${available.toFixed(2)} remains on buy ${a.dollarBuyingId}`);
           }
 
+          const newRemaining = Math.round((available - useDollar) * 100) / 100;
           await client.query(
             `UPDATE drm.dollar_buying SET remaining_usd = $2, updated_at = NOW() WHERE id = $1`,
-            [a.dollarBuyingId, (available - useDollar).toFixed(2)]
+            [dollarBuyingId, newRemaining.toFixed(2)]
           );
+          await deductLegacyBuyerDollarSlot(client, dollarBuyingId, useDollar);
         }
 
         const { rows: abRows } = await client.query(`
@@ -8066,13 +8528,14 @@ export function registerAccountRoutes(app: Express) {
         for (const a of allocations) {
           const useDollar = Number(a.useDollar) || 0;
           if (useDollar <= 0) continue;
+          const dollarBuyingId = await ensureLegacyBalanceSlotMaterialized(client, String(a.dollarBuyingId));
           await client.query(`
             INSERT INTO drm.dollar_allocations
               (dollar_buying_id, ab_payment_id, amount_usd, rate, pkr_amount,
                custom_dollar_rate, member_id, order_id, created_by_user_id)
             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
           `, [
-            a.dollarBuyingId, abPayment.id, useDollar, a.rate ? Number(a.rate) : null,
+            dollarBuyingId, abPayment.id, useDollar, a.rate ? Number(a.rate) : null,
             a.rate ? (useDollar * Number(a.rate)) : null,
             customDollarRate ? Number(customDollarRate) : null,
             memberId || null, orderId || null, userId,
@@ -8211,7 +8674,7 @@ export function registerAccountRoutes(app: Express) {
         const ymd = (v: unknown) => (/^[0-9]{4}-[0-9]{2}-[0-9]{2}/.test(String(v ?? "")) ? String(v).slice(0, 10) : null);
         if (ymd(fromDate)) { lp.push(ymd(fromDate)); lw.push(`left(btrim(dp.create_at), 10) >= $${lp.length}`); }
         if (ymd(toDate)) { lp.push(ymd(toDate)); lw.push(`left(btrim(dp.create_at), 10) <= $${lp.length}`); }
-        if (status && status !== "all") { lp.push(String(status).toLowerCase()); lw.push(`lower(btrim(dp.pay_status)) = $${lp.length}`); }
+        if (status && status !== "all") { lp.push(String(status).toLowerCase()); lw.push(`${LEGACY_DP_STATUS} = $${lp.length}`); }
         const legacy = await pool.query(`
           SELECT 'legacy-' || dp._legacy_pk AS id,
                  NULLIF(left(btrim(dp.pay_date), 10), '') AS "payDate",
@@ -8223,7 +8686,8 @@ export function registerAccountRoutes(app: Express) {
                  ${N("dp.dollars")} AS dollar, NULLIF(${N("dp.dollar_rate")}, 0) AS "tdRate",
                  v.package, NULLIF(dp.type, '') AS type,
                  ${N("v.extra_discount")} AS "exDisc",
-                 lower(btrim(dp.pay_status)) AS "payStatus",
+                 ${LEGACY_DP_STATUS} AS "payStatus",
+                 to_char(po.ab_pay_date, 'YYYY-MM-DD') AS "abPayDate",
                  CASE WHEN ${N("dp.dollar_rate")} > 0
                       THEN (${N("v.price")} * ${N("v.dollar_rate")} - ${N("dp.dollars")} * ${N("dp.dollar_rate")}) / ${N("dp.dollar_rate")}
                  END AS "reportProfitLoss",
@@ -8242,6 +8706,7 @@ export function registerAccountRoutes(app: Express) {
                ORDER BY g.com_id, g._legacy_pk::bigint DESC
             ) ga ON ga.com_id = btrim(dp.com_id)
             LEFT JOIN drm.legacy_gmaccount_bv_overrides o ON o.gmaccount_id = ga.id
+            LEFT JOIN drm.legacy_dollar_pay_status_overrides po ON po.dollar_pay_id = dp._legacy_pk
            WHERE ${lw.join(" AND ")}
            ORDER BY ${N("v.id")} DESC, dp._legacy_pk::bigint DESC`, lp);
         rows.push(...legacy.rows);
@@ -8268,10 +8733,11 @@ export function registerAccountRoutes(app: Express) {
           SELECT to_char(date_trunc('quarter', now() AT TIME ZONE 'Asia/Karachi'), 'YYYY-MM-DD') AS qs,
                  to_char(date_trunc('quarter', now() AT TIME ZONE 'Asia/Karachi') + interval '3 months' - interval '1 day', 'YYYY-MM-DD') AS qe
         ), lp AS (
-          SELECT lower(btrim(dp.pay_status)) AS st, ${QN("dp.dollars")} AS usd, ${QN("v.extra_discount")} AS exd
+          SELECT ${LEGACY_DP_STATUS} AS st, ${QN("dp.dollars")} AS usd, ${QN("v.extra_discount")} AS exd
             FROM legacy_archive.webxl_dollar_pay dp CROSS JOIN q
             LEFT JOIN legacy_archive.webxl_verify_gm v
               ON v._source_table = 'webxl_verify_gm' AND v._legacy_pk = btrim(dp.gmid) AND btrim(v.com_id) = btrim(dp.com_id)
+            LEFT JOIN drm.legacy_dollar_pay_status_overrides po ON po.dollar_pay_id = dp._legacy_pk
            WHERE left(btrim(dp.pay_date), 10) BETWEEN q.qs AND q.qe
         ), mp AS (
           SELECT ap.status AS st, ap.amount_usd AS usd, COALESCE(g.extra_discount_usd, 0) AS exd
@@ -8300,6 +8766,41 @@ export function registerAccountRoutes(app: Express) {
     } catch (err) {
       console.error("Failed to fetch Paid Alibaba ledger:", err);
       res.status(500).json({ error: "Failed to fetch Paid Alibaba ledger" });
+    }
+  });
+
+  // PATCH /api/account/dollar-system/legacy-dollar-pay/:id/status — "Payment Verify"
+  // (pencil) on Paid Alibaba for an old-DRM row (old func.php dollar_pay_ab_gm_id2:
+  // pay_status / pay_detail + Ab Pay Date). legacy_archive is read-only, so the edit is
+  // stored in drm.legacy_dollar_pay_status_overrides and read via LEGACY_DP_STATUS.
+  app.patch("/api/account/dollar-system/legacy-dollar-pay/:id/status", requireFinancialPermission(FINANCIAL_ACTIONS.walletView, { roles: FINANCIAL_VIEW_ROLES }), async (req, res) => {
+    try {
+      const id = String(req.params.id || "").replace(/^legacy-/, "").trim();
+      const status = String(req.body?.status || "").trim().toLowerCase();
+      const payDateRaw = String(req.body?.payDate || "").slice(0, 10);
+      const payDate = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(payDateRaw) ? payDateRaw : null;
+      const detail = String(req.body?.detail ?? "").trim().slice(0, 2000) || null;
+      if (!/^[0-9]+$/.test(id) || !["paid", "refund", "processing"].includes(status)) {
+        return res.status(400).json({ error: "Valid payment id and status (paid/refund/processing) are required" });
+      }
+      const dp = await pool.query(
+        `SELECT btrim(gmid) AS gmid, btrim(com_id) AS com_id FROM legacy_archive.webxl_dollar_pay
+          WHERE _source_table = 'webxl_dollar_pay' AND _legacy_pk = $1`, [id]);
+      if (!dp.rowCount) return res.status(404).json({ error: "Payment not found" });
+      const userId = (req.user as any)?.userId ?? (req.user as any)?.id ?? null;
+      const { rows } = await pool.query(
+        `INSERT INTO drm.legacy_dollar_pay_status_overrides (dollar_pay_id, gmid, com_id, pay_status, ab_pay_date, detail, updated_by, updated_at)
+         VALUES ($1, $2, $3, $4, $5::date, $6, $7, now())
+         ON CONFLICT (dollar_pay_id) DO UPDATE SET pay_status = EXCLUDED.pay_status,
+           ab_pay_date = COALESCE(EXCLUDED.ab_pay_date, drm.legacy_dollar_pay_status_overrides.ab_pay_date),
+           detail = EXCLUDED.detail, updated_by = EXCLUDED.updated_by, updated_at = now()
+         RETURNING pay_status AS "payStatus", to_char(ab_pay_date, 'YYYY-MM-DD') AS "abPayDate"`,
+        [id, dp.rows[0].gmid, dp.rows[0].com_id, status, payDate, detail, userId],
+      );
+      res.json({ success: true, ...rows[0] });
+    } catch (err) {
+      console.error("Failed to update legacy Paid Alibaba status:", err);
+      res.status(500).json({ error: "Failed to update payment status" });
     }
   });
 

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useLocation } from "wouter";
 import { useQuery, useMutation, keepPreviousData, useQueryClient } from "@tanstack/react-query";
-import { queryClient, apiRequest } from "@/lib/queryClient";
+import { queryClient, apiRequest, extractApiError } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -307,9 +307,13 @@ export default function LeadPools() {
     },
     enabled: !!followupLead?.id,
   });
+  const followupViewerId = meDataForLocks?.id || sessionStorage.getItem("userId") || "";
   const followupLockedSubservices = Object.fromEntries(
     (followupLocksRes?.locks || [])
-      .filter((l) => l.lockedByUserId !== meDataForLocks?.id)
+      .filter(
+        (l) =>
+          String(l.lockedByUserId || "").toLowerCase() !== String(followupViewerId).toLowerCase(),
+      )
       .map((l) => [l.subServiceId, { lockedByName: l.lockedByName }]),
   );
   const [followupReservation, setFollowupReservation] = useState<string | null>(null);
@@ -1564,14 +1568,14 @@ export default function LeadPools() {
       const json = await res.json().catch(() => ({}));
       if (!res.ok) {
         if (json?.error === "ALL_SERVICES_LOCKED") {
-          const names = (json.locked || []).map((l: any) => `${l.name} (${l.reason})`).join(", ");
-          throw new Error(`All selected services are currently locked: ${names}`);
+          const names = (json.locked || []).map((l: any) => l.name).join(", ");
+          throw new Error(`These services are already booked by another user for 60 days: ${names}. Please select a different service.`);
         }
-        throw new Error(json?.error || json?.message || "Failed to log follow-up");
+        throw new Error(extractApiError(json, res.status));
       }
       if (json?.locked?.length) {
-        const names = json.locked.map((l: any) => `${l.name} (${l.reason})`).join(", ");
-        toast({ title: "Follow-up logged with some services skipped", description: names });
+        const names = json.locked.map((l: any) => l.name).join(", ");
+        toast({ title: "Follow-up logged with some services skipped", description: `Already booked by another user (60 days): ${names}` });
       } else {
         toast({ title: isEdit ? "Follow-up updated" : "Follow-up logged" });
       }

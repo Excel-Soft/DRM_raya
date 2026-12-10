@@ -11,6 +11,12 @@ import {
     meetsInvoiceProjectThreshold,
     resolveInvoiceTotalPkr,
 } from "@shared/invoice-project-threshold";
+
+function todayYmd() {
+    const d = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
 import {
     Users,
     CreditCard,
@@ -60,6 +66,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import {
     Table,
     TableBody,
@@ -85,8 +92,9 @@ import {
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { InvoiceReceipt } from "@/components/invoice/InvoiceReceipt";
-import { format, isToday, isSameMonth } from "date-fns";
+import { format } from "date-fns";
 import { AccountApprovalModal } from "@/components/account-approval-modal";
+import { TableRowsSkeleton } from "@/components/skeletons";
 
 function isInvoiceLockedForEdit(inv: { status?: string } | null | undefined): boolean {
     const s = String(inv?.status ?? "").toLowerCase();
@@ -127,7 +135,7 @@ function parseInvoiceMeta(inv: { notes?: string | null; paymentMethod?: string |
 }
 
 const DASHBOARD_PAGE_SIZE = 10;
-const MONTHLY_TASK_PAGE_SIZE = 5;
+const MONTHLY_TASK_PAGE_SIZE = 10; // old DRM: 10 per page
 
 export default function AccountManagerDashboard() {
     const { toast } = useToast();
@@ -135,7 +143,7 @@ export default function AccountManagerDashboard() {
     // Defaults to "all" — a HOD-approved invoice waiting on a project doesn't
     // stop being actionable just because it wasn't approved today, so the
     // Create Project queue must not hide it by default.
-    const [filterType, setFilterType] = useState<'all' | 'pending' | 'today' | 'monthly' | 'monthly-task' | 'martini-status'>('all');
+    const [filterType, setFilterType] = useState<'today' | 'account-pending' | 'hod-pending' | 'monthly' | 'monthly-task' | 'martini-status'>('today');
     const [createProjectPage, setCreateProjectPage] = useState(1);
     const [invoicePage, setInvoicePage] = useState(1);
     const [createProjectOpen, setCreateProjectOpen] = useState(false);
@@ -206,11 +214,13 @@ export default function AccountManagerDashboard() {
             finalQty = 100;
             finalDetail = "100";
         }
+        const invoiceNumber = g?.invoiceNumber || g?.invoice_number || "";
         const amountUsd = Number(g?.amountUsd) || Number(g?.grandTotal) || 0;
         const rate = Number(g?.dollarRate) || 280;
-        // Sub Total PKR is always the pre-discount figure (USD × rate), matching
-        // the quotation form. Net total comes from pkrTotal / discount fields.
-        const subTotalPkr = Math.round(amountUsd * rate);
+        const isLegacyLeg = /^LEG-/i.test(String(invoiceNumber));
+        const subTotalPkr = isLegacyLeg
+            ? Math.round(Number(g?.subAmount ?? g?.subtotal ?? g?.grandTotal ?? 0))
+            : Math.round(amountUsd * rate);
 
         const discountType = String(g?.discountType || "").toUpperCase();
         const discountVal = Number(g?.discountValue) || 0;
@@ -221,17 +231,18 @@ export default function AccountManagerDashboard() {
             discountPkr = Math.round((subTotalPkr * discountVal) / 100);
         }
 
-        // Prefer the quotation's stored net PKR total (handles 100% PKR discount → 0).
-        // Fall back to amountPkr only when it is a real positive/zero from upstream
-        // that already reflects discount; otherwise subtract discount from subtotal.
-        let totalPkr: number;
-        if (g?.pkrTotal !== null && g?.pkrTotal !== undefined && g?.pkrTotal !== "") {
-            totalPkr = Math.max(0, Math.round(Number(g.pkrTotal)));
-        } else if (g?.amountPkr !== null && g?.amountPkr !== undefined && g?.amountPkr !== "" && Number(g.amountPkr) >= 0 && discountPkr === 0) {
-            totalPkr = Math.round(Number(g.amountPkr));
-        } else {
-            totalPkr = Math.max(0, subTotalPkr - discountPkr);
-        }
+        const totalPkr = resolveInvoiceTotalPkr({
+            pkrTotal: g?.pkrTotal,
+            amountPkr: g?.amountPkr,
+            grandTotal: g?.grandTotal ?? g?.amountUsd,
+            total: g?.total,
+            dollarRate: g?.dollarRate,
+            currency: g?.currency,
+            invoiceNumber,
+        });
+        const netTotalPkr = isLegacyLeg
+            ? totalPkr
+            : Math.max(0, totalPkr || subTotalPkr - discountPkr);
 
         let parsedItems: any[] = [];
         if (g?.items) {
@@ -292,7 +303,7 @@ export default function AccountManagerDashboard() {
             subTotalPkr,
             taxUsd: 0,
             discountPkr,
-            totalPkr,
+            totalPkr: netTotalPkr,
         };
     };
     const [projectForm, setProjectForm] = useState({
@@ -304,6 +315,9 @@ export default function AccountManagerDashboard() {
         project: '',
         receiptNumber: '',
         receiptImage: null as File | null,
+        // Old DRM: Delay / Free payments ask for "Payment Receive" date + comments.
+        payReceiveDate: '',
+        comments: '',
     });
 
     const queryClient = useQueryClient();
@@ -574,16 +588,38 @@ export default function AccountManagerDashboard() {
 
     // "Monthly Task" tab — recurring account bills/rent (Account Monthly Task
     // attribute category managed at /drm/attributes), not invoices.
+    // Server works out each task's due date (next 7 days / overdue) and whether this
+    // cycle is already paid (new "Pay" marks + old DRM webxl_acc_month_task logs).
     const monthlyTaskQuery = useQuery({
-        queryKey: ["/api/attributes", "Account Monthly Task"],
+        queryKey: ["/api/account/monthly-tasks"],
         queryFn: async () => {
-            const res = await apiRequest("GET", `/api/attributes/${encodeURIComponent("Account Monthly Task")}`);
+            const res = await apiRequest("GET", "/api/account/monthly-tasks");
             if (!res.ok) throw new Error("Failed to fetch");
             return res.json();
         },
-        enabled: filterType === 'monthly-task',
+        refetchInterval: 60000,
     });
-    const monthlyTaskItems = Array.isArray(monthlyTaskQuery.data) ? monthlyTaskQuery.data : [];
+    const monthlyTaskItems: any[] = Array.isArray(monthlyTaskQuery.data?.records) ? monthlyTaskQuery.data.records : [];
+    const monthlyTaskPendingCount = Number(monthlyTaskQuery.data?.pendingCount ?? 0);
+    const [payingTaskKey, setPayingTaskKey] = useState<string | null>(null);
+    const markMonthlyTaskPaid = async (item: any) => {
+        if (!window.confirm(`Mark "${item.name}" (due ${item.dueDate}) as paid?`)) return;
+        const key = `${item.id}:${item.dueDate}`;
+        setPayingTaskKey(key);
+        try {
+            const res = await apiRequest("POST", `/api/account/monthly-tasks/${item.id}/pay`, { dueDate: item.dueDate });
+            if (!res.ok) {
+                const d = await res.json().catch(() => ({}));
+                throw new Error(d?.error || "Failed to mark paid");
+            }
+            await queryClient.invalidateQueries({ queryKey: ["/api/account/monthly-tasks"] });
+            toast({ title: "Marked as paid", description: item.name });
+        } catch (err: any) {
+            toast({ title: "Error", description: err?.message || "Failed to mark paid", variant: "destructive" });
+        } finally {
+            setPayingTaskKey(null);
+        }
+    };
 
     // Martini Status: real buyer-dollar PKR liability (how much of a dollar
     // purchase hasn't yet been repaid to the buyer) — ported from the legacy
@@ -644,6 +680,7 @@ export default function AccountManagerDashboard() {
             if (!selectedMartiniRecord) throw new Error("No record selected");
             const amount = Number(martiniPaymentForm.amountPkr);
             if (!amount || amount <= 0) throw new Error("Amount must be greater than 0");
+            if (!martiniPaymentForm.payDate?.trim()) throw new Error("Payment date is required");
 
             let imageUrl: string | undefined;
             if (martiniPaymentForm.imageFile) {
@@ -659,7 +696,7 @@ export default function AccountManagerDashboard() {
                 amountPkr: amount,
                 status: martiniPaymentForm.status || undefined,
                 note: martiniPaymentForm.note || undefined,
-                payDate: martiniPaymentForm.payDate || undefined,
+                payDate: martiniPaymentForm.payDate.trim().slice(0, 10),
                 imageUrl,
             });
             if (!res.ok) {
@@ -672,61 +709,51 @@ export default function AccountManagerDashboard() {
             queryClient.invalidateQueries({ queryKey: ["account-martini-status"] });
             queryClient.invalidateQueries({ queryKey: ["account-martini-status-count"] });
             queryClient.invalidateQueries({ queryKey: ["account-martini-installments"] });
+            queryClient.invalidateQueries({ queryKey: ["/api/account/buying"] });
             setMartiniPaymentOpen(false);
-            setMartiniPaymentForm({ amountPkr: "", status: "", note: "", payDate: "", imageFile: null });
+            setMartiniPaymentForm({ amountPkr: "", status: "", note: "", payDate: todayYmd(), imageFile: null });
             toast({ title: "Payment recorded", description: "Installment added successfully." });
         },
         onError: (err: any) => toast({ title: "Error", description: err?.message || "Failed to record payment", variant: "destructive" }),
     });
 
-    // Only surface tasks whose recurring day-of-month falls within the next 7
-    // days (rolling into next month once this month's date has passed) — a
-    // week's notice so the Account Manager can see it and pay it in time.
-    const upcomingMonthlyTaskItems = useMemo(() => {
-        const today = new Date();
-        const todayMidnight = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-        return monthlyTaskItems
-            .map((item: any) => {
-                const day = parseInt(item.dateLabel, 10);
-                if (!Number.isFinite(day) || day < 1 || day > 31) return null;
-                let due = new Date(todayMidnight.getFullYear(), todayMidnight.getMonth(), day);
-                if (due < todayMidnight) {
-                    due = new Date(todayMidnight.getFullYear(), todayMidnight.getMonth() + 1, day);
-                }
-                const daysUntil = Math.round((due.getTime() - todayMidnight.getTime()) / 86400000);
-                return { ...item, daysUntil };
-            })
-            .filter((item: any): item is any => item !== null && item.daysUntil <= 7)
-            .sort((a: any, b: any) => a.daysUntil - b.daysUntil);
-    }, [monthlyTaskItems]);
+    const upcomingMonthlyTaskItems = monthlyTaskItems;
 
-    // Create Project "All/Today/Monthly" list — broader mix (includes already
-    // approved product-posting / paid invoices so Account can still browse them).
-    const pendingQuotationsQuery = useQuery({
-        queryKey: ["account-pending-quotations", "all"],
+    // Create Project list — server-side pagination + monthly/today filters (old DRM:
+    // MONTH(webxl_invoice.create_date) = MONTH(now())).
+    const createProjectListQuery = useQuery({
+        queryKey: ["account-pending-quotations", "list", filterType, createProjectPage],
         queryFn: async () => {
-            const res = await apiRequest("GET", "/api/account/pending-quotations?limit=50");
+            const params = new URLSearchParams();
+            params.set("limit", String(DASHBOARD_PAGE_SIZE));
+            params.set("page", String(createProjectPage));
+            if (filterType === "monthly") params.set("period", "monthly");
+            else if (filterType === "today") { params.set("period", "today"); }
+            else if (filterType === "account-pending") { params.set("hod", "approved"); params.set("account", "pending"); }
+            else if (filterType === "hod-pending") params.set("hod", "pending");
+            const res = await apiRequest("GET", `/api/account/pending-quotations?${params}`);
             if (!res.ok) throw new Error("Failed to fetch");
             return res.json();
         },
+        enabled: filterType !== "martini-status" && filterType !== "monthly-task",
         refetchInterval: 30000,
     });
 
     // Create Project "Pending" tab — only invoices still waiting on Account
     // (quotations pending_account_manager, product_posting PENDING_ACCOUNT,
     // standard invoices Sent).
-    const accountPendingOnlyQuery = useQuery({
-        queryKey: ["account-pending-quotations", "pending-only"],
+    // Tab badges: Today (HOD approved, created today), Account Pending (HOD approved,
+    // Account pending), HOD Pending.
+    const createProjectCountsQuery = useQuery({
+        queryKey: ["account-pending-quotations", "counts"],
         queryFn: async () => {
-            const res = await apiRequest("GET", "/api/account/pending-quotations?pendingOnly=1&limit=100");
-            if (!res.ok) throw new Error("Failed to fetch pending invoices");
+            const res = await apiRequest("GET", "/api/account/pending-quotations?countsOnly=1");
+            if (!res.ok) throw new Error("Failed to fetch counts");
             return res.json();
         },
         refetchInterval: 30000,
     });
-    const accountPendingCount =
-        Number(accountPendingOnlyQuery.data?.meta?.pendingCount ?? accountPendingOnlyQuery.data?.meta?.total ?? 0) ||
-        (Array.isArray(accountPendingOnlyQuery.data?.data) ? accountPendingOnlyQuery.data.data.length : 0);
+    const createProjectCounts = createProjectCountsQuery.data?.counts || { today: 0, accountPending: 0, hodPending: 0 };
 
     const dollarSystemQuery = useQuery({
         queryKey: ["account-dollar-system-list"],
@@ -746,9 +773,10 @@ export default function AccountManagerDashboard() {
         // even when the Account Manager's approval was rejected server-side and
         // nothing in the database actually changed. Matches the pattern
         // createProjectFromGmMutation (below) already used correctly.
-        mutationFn: async ({ id, action, note, amount, paymentMethod, receiptNumber, receiptImage, projectName }: {
+        mutationFn: async ({ id, action, note, amount, paymentMethod, receiptNumber, receiptImage, projectName, payReceiveDate }: {
             id: string;
-            action: "approve" | "reject";
+            action: "approve" | "reject" | "not_pay";
+            payReceiveDate?: string;
             note?: string;
             amount?: string;
             paymentMethod?: string;
@@ -763,7 +791,8 @@ export default function AccountManagerDashboard() {
                 paymentMethod,
                 receiptNumber,
                 receiptImage,
-                projectName
+                projectName,
+                payReceiveDate: payReceiveDate || undefined,
             });
             if (!res.ok) {
                 const errorData = await res.json().catch(() => ({}));
@@ -790,8 +819,12 @@ export default function AccountManagerDashboard() {
             queryClient.invalidateQueries({ queryKey: ["account-dashboard-invoices"] });
             setCreateProjectOpen(false);
             toast({
-                title: vars.action === "approve" ? "Invoice Approved ✅" : "Invoice Rejected",
-                description: vars.action === "approve" ? "Invoice has been approved successfully." : "Invoice has been rejected.",
+                title: vars.action === "approve" ? "Invoice Approved ✅" : vars.action === "not_pay" ? "Payment saved (Not Pay)" : "Invoice Rejected",
+                description: vars.action === "approve"
+                    ? "Invoice has been approved successfully."
+                    : vars.action === "not_pay"
+                        ? "Payment recorded; the invoice stays in Account Pending."
+                        : "Invoice has been rejected.",
             });
         },
         onError: (err: any) => toast({ title: "Error", description: err?.message || "Failed", variant: "destructive" }),
@@ -823,6 +856,7 @@ export default function AccountManagerDashboard() {
             grandTotal: selectedGm.grandTotal ?? selectedGm.totalAmount,
             dollarRate: selectedGm.dollarRate,
             currency: selectedGm.currency,
+            invoiceNumber: selectedGm.invoiceNumber,
         })
         : 0;
     const enteredApprovalPkr = Number(projectForm.amount) || 0;
@@ -841,7 +875,8 @@ export default function AccountManagerDashboard() {
     const handleSaveProject = async () => {
         if (!selectedGm || isCreateProjectSaving) return;
 
-        const action = projectForm.approvalStatus === 'rejected' ? 'reject' : 'approve';
+        const action = projectForm.approvalStatus === 'rejected' ? 'reject' : projectForm.approvalStatus === 'not_pay' ? 'not_pay' : 'approve';
+        const isDelayOrFree = projectForm.method === 'delay' || projectForm.method === 'free';
         let proofUrl: string | undefined;
 
         setProjectSubmitting(true);
@@ -871,6 +906,8 @@ export default function AccountManagerDashboard() {
                     receiptNumber: projectForm.receiptNumber,
                     receiptImage: proofUrl,
                     projectName: projectForm.name,
+                    payReceiveDate: isDelayOrFree ? projectForm.payReceiveDate : undefined,
+                    note: isDelayOrFree && projectForm.comments.trim() ? projectForm.comments.trim() : undefined,
                 });
             } else {
                 await createProjectFromGmMutation.mutateAsync({
@@ -1003,28 +1040,13 @@ export default function AccountManagerDashboard() {
         // Fallback: anything Account can still act on (Create Project enabled).
         return statusUpper !== "APPROVED" && statusUpper !== "PAID";
     };
-    const createProjectSourceRows = filterType === "pending"
-        ? (Array.isArray(accountPendingOnlyQuery.data?.data) ? accountPendingOnlyQuery.data.data : [])
-        : (Array.isArray(pendingQuotationsQuery.data?.data) ? pendingQuotationsQuery.data.data : []);
-    const createProjectPendingInvoices = createProjectSourceRows.map((q: any) => ({ ...q, entrySource: "invoice" }));
-    const createProjectCombined = createProjectPendingInvoices;
-    const createProjectFilteredItems = createProjectCombined.filter((item: any) => {
-        if (filterType === "pending") return isAccountPendingInvoice(item);
-        if (filterType === "all") return true;
-        const createdDate = new Date(item.createdAt || item.updatedAt);
-        const updatedDate = new Date(item.updatedAt || item.createdAt);
-        if (filterType === "today") return isToday(createdDate) || isToday(updatedDate);
-        if (filterType === "monthly" || filterType === "monthly-task") {
-            return isSameMonth(createdDate, new Date()) || isSameMonth(updatedDate, new Date());
-        }
-        return true;
-    });
-    const createProjectTotalPages = Math.max(1, Math.ceil(createProjectFilteredItems.length / DASHBOARD_PAGE_SIZE));
+    // Server filters (period / hod / account) and pages the list; rows here are one page.
+    const createProjectSourceRows = Array.isArray(createProjectListQuery.data?.data) ? createProjectListQuery.data.data : [];
+    const createProjectFilteredItems = createProjectSourceRows.map((q: any) => ({ ...q, entrySource: "invoice" }));
+    const createProjectTotalFromApi = Number(createProjectListQuery.data?.meta?.total ?? createProjectFilteredItems.length);
+    const createProjectTotalPages = Math.max(1, Math.ceil(createProjectTotalFromApi / DASHBOARD_PAGE_SIZE));
     const createProjectCurrentPage = Math.min(createProjectPage, createProjectTotalPages);
-    const createProjectPagedItems = createProjectFilteredItems.slice(
-        (createProjectCurrentPage - 1) * DASHBOARD_PAGE_SIZE,
-        createProjectCurrentPage * DASHBOARD_PAGE_SIZE
-    );
+    const createProjectPagedItems = createProjectFilteredItems.slice(0, DASHBOARD_PAGE_SIZE);
 
     // "Monthly Task" tab shares the same page counter as the table above (only
     // one of the two is ever visible at a time) but shows 5 rows at a time.
@@ -1124,35 +1146,45 @@ export default function AccountManagerDashboard() {
 
                     {/* Create Project Section */}
                     <Card className="border-none shadow-md bg-white dark:bg-zinc-900">
-                        <CardHeader className="flex flex-row items-center justify-between py-4 px-6 border-b">
-                            <CardTitle className="text-xl font-bold text-slate-800 dark:text-zinc-100">Create Project</CardTitle>
-                            <div className="flex items-center gap-4">
-                                <div className="flex items-center gap-2">
-                                    <Button
-                                        variant={filterType === 'all' ? 'default' : 'ghost'}
-                                        onClick={() => { setFilterType('all'); setCreateProjectPage(1); }}
-                                        className={filterType === 'all' ? 'bg-emerald-600 hover:bg-emerald-700 h-10 px-6 rounded-md' : 'text-slate-600 dark:text-slate-300 h-10 px-4'}
-                                    >
-                                        All
-                                    </Button>
-                                    <Button
-                                        variant={filterType === 'pending' ? 'default' : 'ghost'}
-                                        onClick={() => { setFilterType('pending'); setCreateProjectPage(1); }}
-                                        className={filterType === 'pending' ? 'bg-emerald-600 hover:bg-emerald-700 h-10 px-6 rounded-md' : 'text-slate-600 dark:text-slate-300 h-10 px-4'}
-                                    >
-                                        <span className="flex items-center gap-1.5">
-                                            Pending
-                                            <span className="flex items-center justify-center bg-amber-500 text-white min-w-[1.25rem] h-5 px-1 rounded-full text-[10px] font-bold">
-                                                {accountPendingCount}
-                                            </span>
-                                        </span>
-                                    </Button>
+                        <CardHeader className="flex flex-col items-start gap-3 py-4 px-6 border-b">
+                            <CardTitle className="text-xl font-bold text-slate-800 dark:text-zinc-100">Account Quick Approval</CardTitle>
+                            <div className="flex flex-wrap items-center gap-4 w-full">
+                                <div className="flex flex-wrap items-center gap-2">
                                     <Button
                                         variant={filterType === 'today' ? 'default' : 'ghost'}
                                         onClick={() => { setFilterType('today'); setCreateProjectPage(1); }}
                                         className={filterType === 'today' ? 'bg-emerald-600 hover:bg-emerald-700 h-10 px-6 rounded-md' : 'text-slate-600 dark:text-slate-300 h-10 px-4'}
                                     >
-                                        Today
+                                        <span className="flex items-center gap-1.5">
+                                            Today
+                                            <span className="flex items-center justify-center bg-emerald-500 text-white min-w-[1.25rem] h-5 px-1 rounded-full text-[10px] font-bold">
+                                                {createProjectCounts.today}
+                                            </span>
+                                        </span>
+                                    </Button>
+                                    <Button
+                                        variant={filterType === 'account-pending' ? 'default' : 'ghost'}
+                                        onClick={() => { setFilterType('account-pending'); setCreateProjectPage(1); }}
+                                        className={filterType === 'account-pending' ? 'bg-emerald-600 hover:bg-emerald-700 h-10 px-6 rounded-md' : 'text-slate-600 dark:text-slate-300 h-10 px-4'}
+                                    >
+                                        <span className="flex items-center gap-1.5">
+                                            Account Pending
+                                            <span className="flex items-center justify-center bg-amber-500 text-white min-w-[1.25rem] h-5 px-1 rounded-full text-[10px] font-bold">
+                                                {createProjectCounts.accountPending}
+                                            </span>
+                                        </span>
+                                    </Button>
+                                    <Button
+                                        variant={filterType === 'hod-pending' ? 'default' : 'ghost'}
+                                        onClick={() => { setFilterType('hod-pending'); setCreateProjectPage(1); }}
+                                        className={filterType === 'hod-pending' ? 'bg-emerald-600 hover:bg-emerald-700 h-10 px-6 rounded-md' : 'text-slate-600 dark:text-slate-300 h-10 px-4'}
+                                    >
+                                        <span className="flex items-center gap-1.5">
+                                            HOD Pending
+                                            <span className="flex items-center justify-center bg-rose-500 text-white min-w-[1.25rem] h-5 px-1 rounded-full text-[10px] font-bold">
+                                                {createProjectCounts.hodPending}
+                                            </span>
+                                        </span>
                                     </Button>
                                     <Button
                                         variant={filterType === 'monthly' ? 'default' : 'ghost'}
@@ -1169,7 +1201,7 @@ export default function AccountManagerDashboard() {
                                         <span className="flex items-center gap-1.5">
                                             Monthly Task
                                             <span className="flex items-center justify-center bg-rose-500 text-white w-5 h-5 rounded-full text-[10px] font-bold">
-                                                {upcomingMonthlyTaskItems.length}
+                                                {monthlyTaskPendingCount}
                                             </span>
                                         </span>
                                     </Button>
@@ -1188,32 +1220,55 @@ export default function AccountManagerDashboard() {
                         <CardContent className="p-0">
                           {filterType === 'monthly-task' ? (
                             <>
+                            <p className="px-6 pt-3 text-xs text-slate-500 dark:text-zinc-400">
+                                Recurring bills appear <strong>5 days before</strong> the due date. Overdue items are highlighted in red. Paid items disappear from this list.
+                            </p>
                             <Table>
                                 <TableHeader className="bg-slate-100/50">
                                     <TableRow>
-                                        <TableHead className="font-bold text-slate-700 dark:text-zinc-400">Role Title</TableHead>
+                                        <TableHead className="w-[60px] font-bold text-slate-700 dark:text-zinc-400">No</TableHead>
+                                        <TableHead className="font-bold text-slate-700 dark:text-zinc-400">Name</TableHead>
                                         <TableHead className="font-bold text-slate-700 dark:text-zinc-400">Branch</TableHead>
-                                        <TableHead className="font-bold text-slate-700 dark:text-zinc-400">Date</TableHead>
-                                        <TableHead className="font-bold text-slate-700 dark:text-zinc-400">Due In</TableHead>
+                                        <TableHead className="font-bold text-slate-700 dark:text-zinc-400">Due Date</TableHead>
+                                        <TableHead className="font-bold text-slate-700 text-center dark:text-zinc-400">Action</TableHead>
                                     </TableRow>
                                 </TableHeader>
                                 <TableBody>
                                     {monthlyTaskQuery.isLoading ? (
                                         <TableRow>
-                                            <TableCell colSpan={4} className="text-center text-slate-400 py-8">Loading...</TableCell>
+                                            <TableCell colSpan={5} className="p-0"><table className="w-full"><tbody><TableRowsSkeleton rows={5} cols={5} /></tbody></table></TableCell>
                                         </TableRow>
                                     ) : upcomingMonthlyTaskItems.length === 0 ? (
                                         <TableRow>
-                                            <TableCell colSpan={4} className="text-center text-slate-400 py-8">Nothing due in the next 7 days</TableCell>
+                                            <TableCell colSpan={5} className="text-center text-slate-400 py-8">No monthly tasks in the 5-day window right now.</TableCell>
                                         </TableRow>
                                     ) : (
-                                        monthlyTaskPagedItems.map((item: any) => (
-                                            <TableRow key={item.id}>
+                                        monthlyTaskPagedItems.map((item: any, idx: number) => (
+                                            <TableRow key={`${item.id}:${item.dueDate}`} className={item.daysUntil < 0 ? "bg-rose-50 dark:bg-rose-950/30" : ""} title={item.state}>
+                                                <TableCell className="text-slate-600 dark:text-zinc-300">{(monthlyTaskCurrentPage - 1) * MONTHLY_TASK_PAGE_SIZE + idx + 1}</TableCell>
                                                 <TableCell className="font-medium text-slate-700 dark:text-zinc-300">{item.name}</TableCell>
                                                 <TableCell className="text-slate-600 dark:text-zinc-400">{item.branch || "-"}</TableCell>
-                                                <TableCell className="text-rose-500 font-semibold">{item.dateLabel || "-"}</TableCell>
-                                                <TableCell className="font-semibold text-emerald-600">
-                                                    {item.daysUntil === 0 ? "Today" : item.daysUntil === 1 ? "Tomorrow" : `In ${item.daysUntil} days`}
+                                                <TableCell className="whitespace-nowrap">
+                                                    <div className="font-semibold text-slate-700 dark:text-zinc-300">{item.dueDate ? format(new Date(`${item.dueDate}T00:00:00`), "dd, MMM") : item.dateLabel || "-"}</div>
+                                                    {item.daysUntil < 0 ? (
+                                                        <div className="text-xs font-semibold text-rose-600">{-item.daysUntil} day{item.daysUntil === -1 ? "" : "s"} overdue</div>
+                                                    ) : item.daysUntil === 0 ? (
+                                                        <div className="text-xs font-semibold text-amber-600">Due today</div>
+                                                    ) : (
+                                                        <div className={`text-xs ${item.daysUntil <= 2 ? "font-semibold text-amber-600" : "text-slate-500"}`}>Due in {item.daysUntil} day{item.daysUntil === 1 ? "" : "s"}</div>
+                                                    )}
+                                                </TableCell>
+                                                <TableCell className="text-center">
+                                                    {/* Account chooses: Paid removes the task from this list for this cycle. */}
+                                                    <select
+                                                        value="unpaid"
+                                                        disabled={payingTaskKey === `${item.id}:${item.dueDate}`}
+                                                        onChange={(e) => { if (e.target.value === "paid") markMonthlyTaskPaid(item); }}
+                                                        className="h-8 rounded-md border border-slate-300 bg-white px-2 text-xs font-semibold text-rose-600 dark:bg-zinc-900 dark:border-zinc-700"
+                                                    >
+                                                        <option value="unpaid">{payingTaskKey === `${item.id}:${item.dueDate}` ? "Saving..." : "Unpaid"}</option>
+                                                        <option value="paid">Paid</option>
+                                                    </select>
                                                 </TableCell>
                                             </TableRow>
                                         ))
@@ -1288,9 +1343,7 @@ export default function AccountManagerDashboard() {
                                 </TableHeader>
                                 <TableBody>
                                     {martiniStatusQuery.isLoading ? (
-                                        <TableRow>
-                                            <TableCell colSpan={12} className="text-center text-slate-400 py-8">Loading...</TableCell>
-                                        </TableRow>
+                                        <TableRowsSkeleton rows={5} cols={12} />
                                     ) : martiniRecords.length === 0 ? (
                                         <TableRow>
                                             <TableCell colSpan={12} className="text-center text-slate-400 py-8">No pending buyer dollar accounts</TableCell>
@@ -1301,11 +1354,12 @@ export default function AccountManagerDashboard() {
                                             const paidPkr = Number(r.paid_pkr || 0);
                                             const remainingPkr = Number(r.remaining_pkr || 0);
                                             const progress = totalPkr > 0 ? Math.min(100, Math.round((paidPkr / totalPkr) * 100)) : 0;
-                                            const statusColor = r.pay_status === "Paid" ? "bg-emerald-500" : r.pay_status === "Delay" ? "bg-rose-500" : r.pay_status === "Refund" ? "bg-slate-500" : "bg-amber-500";
+                                            const statusColor = r.pay_status === "Paid" ? "bg-emerald-500" : r.pay_status === "Delay" ? "bg-rose-500" : r.pay_status === "Not Show" ? "bg-slate-800" : r.pay_status === "Refund" ? "bg-slate-500" : r.pay_status === "Installment" ? "bg-amber-500" : "bg-slate-400";
                                             return (
                                                 <TableRow key={r.id}>
                                                     <TableCell className="font-medium text-slate-700 dark:text-zinc-300">
-                                                        {r.buyer_name || r.buyer_name_full || "-"}
+                                                        <div>{r.buyer_name || r.buyer_name_full || "-"}</div>
+                                                        <div className="text-[11px] text-slate-400">Record ID: {r.legacy_history_id || String(r.id).replace(/^legacy-(inst-)?/, "").slice(0, 8)}</div>
                                                     </TableCell>
                                                     <TableCell className="text-slate-600 dark:text-zinc-400">{r.buyer_reference || "N/A"}</TableCell>
                                                     <TableCell className="text-slate-600 dark:text-zinc-400">{r.buy_date ? format(new Date(r.buy_date), "dd-MM-yyyy") : "-"}</TableCell>
@@ -1339,7 +1393,7 @@ export default function AccountManagerDashboard() {
                                                             title="Payment / Installment"
                                                             onClick={() => {
                                                                 setSelectedMartiniRecord(r);
-                                                                setMartiniPaymentForm({ amountPkr: "", status: "", note: "", payDate: "", imageFile: null });
+                                                                setMartiniPaymentForm({ amountPkr: "", status: "", note: "", payDate: todayYmd(), imageFile: null });
                                                                 setMartiniPaymentOpen(true);
                                                             }}
                                                         >
@@ -1383,6 +1437,7 @@ export default function AccountManagerDashboard() {
                                     </TableRow>
                                 </TableHeader>
                                 <TableBody>
+                                    {createProjectListQuery.isFetching && createProjectFilteredItems.length === 0 && <TableRowsSkeleton rows={5} cols={9} />}
                                     {(() => {
                                         return createProjectPagedItems.map((item: any, index: number) => {
                                             const isInvoice = item.entrySource === 'invoice';
@@ -1411,36 +1466,22 @@ export default function AccountManagerDashboard() {
                                                         {format(new Date(item.createdAt), "MM/dd/yyyy hh:mm a")}
                                                     </TableCell>
                                                     <TableCell className="text-slate-600 font-medium text-center dark:text-zinc-300">
-                                                        {(() => {
-                                                            // Always show PKR (not USD). Prefer quotation net pkrTotal
-                                                            // so a full Extra Discount still reads as 0 PKR.
-                                                            if (isInvoice) {
-                                                                if (item.pkrTotal !== null && item.pkrTotal !== undefined && item.pkrTotal !== "") {
-                                                                    return `${Math.round(Number(item.pkrTotal)).toLocaleString()} PKR`;
-                                                                }
-                                                                const usd = Number(item.grandTotal) || 0;
-                                                                const rate = Number(item.dollarRate) || 280;
-                                                                const subPkr = Math.round(usd * rate);
-                                                                const discType = String(item.discountType || "").toUpperCase();
-                                                                const discVal = Number(item.discountValue) || 0;
-                                                                let discPkr = 0;
-                                                                if (discType === "AMOUNT") discPkr = Math.round(discVal);
-                                                                else if (discType === "PERCENT" || discType === "PERCENTAGE") {
-                                                                    discPkr = Math.round((subPkr * discVal) / 100);
-                                                                }
-                                                                return `${Math.max(0, subPkr - discPkr).toLocaleString()} PKR`;
-                                                            }
-                                                            const pkr = Number(item.amountPkr) || 0;
-                                                            if (pkr) return `${Math.round(pkr).toLocaleString()} PKR`;
-                                                            const usd = Number(item.amountUsd) || 0;
-                                                            const rate = Number(item.dollarRate) || 280;
-                                                            return `${Math.round(usd * rate).toLocaleString()} PKR`;
-                                                        })()}
+                                                        {`${resolveInvoiceTotalPkr({
+                                                            pkrTotal: item.pkrTotal,
+                                                            amountPkr: item.amountPkr,
+                                                            grandTotal: isInvoice ? item.grandTotal : item.amountUsd ?? item.grandTotal,
+                                                            total: item.total,
+                                                            dollarRate: item.dollarRate,
+                                                            currency: item.currency,
+                                                            invoiceNumber: item.invoiceNumber,
+                                                        }).toLocaleString()} PKR`}
                                                     </TableCell>
                                                     <TableCell className="text-center">
                                                         <div className="flex flex-col gap-1 items-center justify-center">
                                                             {isHodApprovedInvoice(item) ? (
                                                                 <span className="text-emerald-600 font-medium">Approved</span>
+                                                            ) : String(item?.hodStatus ?? "").toLowerCase().includes("reject") ? (
+                                                                <span className="text-rose-600 font-medium">Rejected</span>
                                                             ) : (
                                                                 <span className="text-amber-600 font-medium">Pending</span>
                                                             )}
@@ -1473,33 +1514,48 @@ export default function AccountManagerDashboard() {
                                                                     >
                                                                         <Eye className="h-5 w-5" />
                                                                     </button>
+                                                                    {isHodApprovedInvoice(item) && (
                                                                     <button
                                                                         onClick={() => {
                                                                             setSelectedGm({...item, entrySource: 'invoice'});
                                                                             // Prefer quotation net PKR (after Extra/PKR discount); do not
                                                                             // rebuild from USD×rate or a 100% discount becomes 56000 again.
-                                                                            const totalPkr =
-                                                                                item.pkrTotal !== null && item.pkrTotal !== undefined && item.pkrTotal !== ""
-                                                                                    ? Math.max(0, Math.round(Number(item.pkrTotal)))
-                                                                                    : (Number(item.amountPkr) || (Number(item.grandTotal) || 0) * (Number(item.dollarRate) || 280));
+                                                                            const totalPkr = resolveInvoiceTotalPkr({
+                                                                                pkrTotal: item.pkrTotal,
+                                                                                amountPkr: item.amountPkr,
+                                                                                grandTotal: item.grandTotal,
+                                                                                total: item.total,
+                                                                                dollarRate: item.dollarRate,
+                                                                                currency: item.currency,
+                                                                                invoiceNumber: item.invoiceNumber,
+                                                                            });
+                                                                            // Old DRM: Due = total - already paid (read-only).
+                                                                            const remainingPkr = Math.max(0, totalPkr - Number(item.paidPkr || 0));
                                                                             setProjectForm({
                                                                                 name: item.company,
-                                                                                due: "0",
-                                                                                amount: totalPkr.toString(),
+                                                                                due: remainingPkr.toString(),
+                                                                                amount: remainingPkr.toString(),
                                                                                 method: "",
                                                                                 approvalStatus: 'approved',
                                                                                 project: deriveInvoiceProjectLabel(item),
                                                                                 receiptNumber: "",
-                                                                                receiptImage: null
+                                                                                receiptImage: null,
+                                                                                payReceiveDate: "",
+                                                                                comments: "",
                                                                             });
                                                                             setCreateProjectOpen(true);
                                                                         }}
                                                                         disabled={processQuotationMutation.isPending || item.saveStatus === 'APPROVED' || item.saveStatus === 'Paid'}
-                                                                        className={(item.saveStatus === 'APPROVED' || item.saveStatus === 'Paid') ? 'text-slate-400 cursor-not-allowed' : 'text-rose-500 hover:text-rose-600 transition-colors'}
-                                                                        title={(item.saveStatus === 'APPROVED' || item.saveStatus === 'Paid') ? 'Invoice Paid' : 'Create Project'}
+                                                                        className={(item.saveStatus === 'APPROVED' || item.saveStatus === 'Paid')
+                                                                            ? 'text-emerald-500 opacity-70 cursor-not-allowed'
+                                                                            : Number(item.paidPkr || 0) > 0
+                                                                                ? 'text-emerald-500 hover:text-emerald-600 transition-colors'
+                                                                                : 'text-rose-500 hover:text-rose-600 transition-colors'}
+                                                                        title={(item.saveStatus === 'APPROVED' || item.saveStatus === 'Paid') ? 'Invoice Paid' : Number(item.paidPkr || 0) > 0 ? 'Payed (partial) — Create Project' : 'Pending — Create Project'}
                                                                     >
                                                                         <PlusCircle className="h-5 w-5" />
                                                                     </button>
+                                                                    )}
                                                                 </>
                                                             ) : (
                                                                 <>
@@ -1515,7 +1571,14 @@ export default function AccountManagerDashboard() {
                                                                     <button
                                                                         onClick={() => {
                                                                             setSelectedGm({...item, entrySource: 'gm'});
-                                                                            const totalPkr = Number(item.amountPkr) || (Number(item.grandTotal) || 0) * (Number(item.dollarRate) || 280);
+                                                                            const totalPkr = resolveInvoiceTotalPkr({
+                                                                                pkrTotal: item.pkrTotal,
+                                                                                amountPkr: item.amountPkr,
+                                                                                grandTotal: item.grandTotal ?? item.amountUsd,
+                                                                                dollarRate: item.dollarRate,
+                                                                                currency: item.currency,
+                                                                                invoiceNumber: item.invoiceNumber,
+                                                                            });
                                                                             setProjectForm(prev => ({
                                                                                 ...prev,
                                                                                 name: item.companyName,
@@ -1541,16 +1604,16 @@ export default function AccountManagerDashboard() {
                                             );
                                         });
                                     })()}
-                                    {createProjectFilteredItems.length === 0 && (
+                                    {createProjectFilteredItems.length === 0 && !createProjectListQuery.isFetching && (
                                         <TableRow>
-                                            <TableCell colSpan={8} className="text-center text-slate-400 py-8">No pending entries found for project creation</TableCell>
+                                            <TableCell colSpan={9} className="text-center text-slate-400 py-8">No entries found</TableCell>
                                         </TableRow>
                                     )}
                                 </TableBody>
                             </Table>
                             <div className="flex items-center justify-between px-6 py-3 border-t">
                                 <p className="text-xs text-slate-500 dark:text-zinc-400">
-                                    Page {createProjectCurrentPage} of {createProjectTotalPages} · {createProjectFilteredItems.length} entries
+                                    Page {createProjectCurrentPage} of {createProjectTotalPages} · {createProjectTotalFromApi} entries
                                 </p>
                                 <div className="flex items-center gap-2">
                                     <Button
@@ -1712,6 +1775,7 @@ export default function AccountManagerDashboard() {
                                 <QuickLink label="BV Checking" href="/reports/bv/new" />
                                 <QuickLink label="Add Penalty" href="/drm/add-penalty" />
                                 <QuickLink label="Over Time" href="/hr/overtime" />
+                                <QuickLink label="Increment" href="/drm/increment" />
                                 <QuickLink label="Loan Application" href="/hr/loan" />
                                 <QuickLink label="Due Payment" href="/reports/due-payment" />
                                 <QuickLink label="Commission Verification" href="#" />
@@ -1910,6 +1974,8 @@ export default function AccountManagerDashboard() {
                                 <p className="text-sm font-semibold text-slate-700 dark:text-zinc-200">
                                     {projectForm.approvalStatus === "rejected"
                                         ? "Rejecting invoice…"
+                                        : projectForm.approvalStatus === "not_pay"
+                                        ? "Saving payment…"
                                         : "Approving invoice & creating project…"}
                                 </p>
                                 <p className="text-xs text-muted-foreground">Please wait — do not close this window.</p>
@@ -1953,9 +2019,8 @@ export default function AccountManagerDashboard() {
                                                     currency: selectedGm.currency,
                                                 })
                                                 : 0;
-                                            const enteredAmount = Number(newAmountStr) || 0;
-                                            const newDue = totalPkr - enteredAmount;
-                                            return { ...prev, amount: newAmountStr, due: Math.max(0, newDue).toString() };
+                                            void totalPkr;
+                                            return { ...prev, amount: newAmountStr };
                                         });
                                     }}
                                     className="bg-slate-50 border-slate-200 h-11 dark:bg-zinc-900 dark:border-zinc-800"
@@ -1980,7 +2045,7 @@ export default function AccountManagerDashboard() {
                                 </Select>
                             </div>
                             <div className="space-y-2">
-                                <Label className="text-sm font-semibold text-slate-600 dark:text-zinc-300">Status</Label>
+                                <Label className="text-sm font-semibold text-slate-600 dark:text-zinc-300">Invoice Status</Label>
                                 <Select
                                     value={projectForm.approvalStatus}
                                     onValueChange={(val) => setProjectForm(prev => ({ ...prev, approvalStatus: val }))}
@@ -1990,8 +2055,13 @@ export default function AccountManagerDashboard() {
                                     </SelectTrigger>
                                     <SelectContent>
                                         <SelectItem value="approved">
-                                            <span className="flex items-center gap-2 text-emerald-600 font-semibold">✅ Approved</span>
+                                            <span className="flex items-center gap-2 text-emerald-600 font-semibold">✅ Paid</span>
                                         </SelectItem>
+                                        {selectedGm?.entrySource === 'invoice' && (
+                                            <SelectItem value="not_pay">
+                                                <span className="flex items-center gap-2 text-amber-600 font-semibold">⏳ Not Pay</span>
+                                            </SelectItem>
+                                        )}
                                         <SelectItem value="rejected">
                                             <span className="flex items-center gap-2 text-rose-600 font-semibold">❌ Rejected</span>
                                         </SelectItem>
@@ -2020,6 +2090,28 @@ export default function AccountManagerDashboard() {
                                     className="bg-slate-50 border-slate-200 h-11 pt-2 dark:bg-zinc-900 dark:border-zinc-800"
                                 />
                             </div>
+                            {(projectForm.method === 'delay' || projectForm.method === 'free') && (
+                                <>
+                                    <div className="space-y-2">
+                                        <Label className="text-sm font-semibold text-slate-600 dark:text-zinc-300">Payment Receive</Label>
+                                        <Input
+                                            type="date"
+                                            value={projectForm.payReceiveDate}
+                                            onChange={(e) => setProjectForm(prev => ({ ...prev, payReceiveDate: e.target.value }))}
+                                            className="bg-slate-50 border-slate-200 h-11 dark:bg-zinc-900 dark:border-zinc-800"
+                                        />
+                                    </div>
+                                    <div className="space-y-2 col-span-2">
+                                        <Label className="text-sm font-semibold text-slate-600 dark:text-zinc-300">Comments</Label>
+                                        <Textarea
+                                            rows={1}
+                                            value={projectForm.comments}
+                                            onChange={(e) => setProjectForm(prev => ({ ...prev, comments: e.target.value }))}
+                                            className="bg-slate-50 border-slate-200 dark:bg-zinc-900 dark:border-zinc-800"
+                                        />
+                                    </div>
+                                </>
+                            )}
                         </div>
 
                         {projectCreationDeferred && (
@@ -2045,7 +2137,7 @@ export default function AccountManagerDashboard() {
                                             >
                                                 <X className="h-3.5 w-3.5" />
                                             </button>
-                                            {projectForm.project} ({projectMinPkr})-(0)
+                                            {projectForm.project} ({projectMinPkr})-({Number(selectedGm?.paidPkr || 0).toLocaleString()})
                                         </span>
                                 )}
                             </div>
@@ -2053,8 +2145,8 @@ export default function AccountManagerDashboard() {
                     </div>
                     <DialogFooter className="p-6 pt-4 border-t gap-2 flex-col sm:flex-row sm:justify-between items-center">
                         <div className="flex-1">
-                            {selectedGm?.status === 'Paid' && (
-                                <span className="text-rose-500 font-bold text-sm">Invoice Paid</span>
+                            {(selectedGm?.status === 'Paid' || selectedGm?.saveStatus === 'Paid' || selectedGm?.accountStatus === 'Approved') && (
+                                <Badge className="bg-emerald-600 text-white hover:bg-emerald-600">Paid</Badge>
                             )}
                         </div>
                         <div className="flex gap-2 w-full sm:w-auto">
@@ -2078,10 +2170,10 @@ export default function AccountManagerDashboard() {
                                 {isCreateProjectSaving ? (
                                     <>
                                         <Loader2 className="h-4 w-4 animate-spin mr-2" />
-                                        {projectForm.approvalStatus === 'rejected' ? "Rejecting…" : "Approving…"}
+                                        {projectForm.approvalStatus === 'rejected' ? "Rejecting…" : projectForm.approvalStatus === 'not_pay' ? "Saving…" : "Approving…"}
                                     </>
                                 ) : (
-                                    projectForm.approvalStatus === 'rejected' ? "Reject" : "Approve"
+                                    projectForm.approvalStatus === 'rejected' ? "Reject" : projectForm.approvalStatus === 'not_pay' ? "Save (Not Pay)" : "Approve"
                                 )}
                             </Button>
                         </div>
@@ -2249,8 +2341,8 @@ export default function AccountManagerDashboard() {
                             />
                         </div>
                         <div>
-                            <Label>Date</Label>
-                            <Input type="date" value={martiniPaymentForm.payDate} onChange={(e) => setMartiniPaymentForm((f) => ({ ...f, payDate: e.target.value }))} />
+                            <Label>Date <span className="text-rose-600">*</span></Label>
+                            <Input type="date" required value={martiniPaymentForm.payDate} onChange={(e) => setMartiniPaymentForm((f) => ({ ...f, payDate: e.target.value }))} />
                         </div>
                         <div>
                             <Label>Note</Label>
@@ -2281,8 +2373,13 @@ export default function AccountManagerDashboard() {
                                     toast({ title: "Error", description: "Amount must be greater than 0", variant: "destructive" });
                                     return;
                                 }
-                                if (amount > remaining) {
+                                // Remaining is shown rounded to whole rupees; under 1 PKR over is fine (server settles it).
+                                if (amount - remaining >= 1) {
                                     toast({ title: "Error", description: "Installment amount cannot exceed remaining amount!", variant: "destructive" });
+                                    return;
+                                }
+                                if (!martiniPaymentForm.payDate?.trim()) {
+                                    toast({ title: "Error", description: "Payment date is required", variant: "destructive" });
                                     return;
                                 }
                                 martiniPaymentMutation.mutate();

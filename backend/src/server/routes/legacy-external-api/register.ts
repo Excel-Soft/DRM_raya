@@ -11,11 +11,11 @@ export function registerLegacyExternalApiRoutes(app: Express) {
     if (req.method === "OPTIONS") {
       return res.status(204).end();
     }
-    const { endpoint } = resolveLegacyEndpoint(req);
+    const { endpoint, pathIds } = resolveLegacyEndpoint(req);
     if (!LEGACY_EXTERNAL_API_SEGMENTS.has(endpoint)) {
       return next();
     }
-    if (!isLegacyExternalApiRequest(req, endpoint)) {
+    if (!isLegacyExternalApiRequest(req, endpoint, pathIds)) {
       return next();
     }
     await dispatchLegacyExternalApi(req, res);

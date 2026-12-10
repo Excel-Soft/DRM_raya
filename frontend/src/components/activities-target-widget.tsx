@@ -17,6 +17,11 @@ const defaultActivities = [
     { method: "ShowCase", target: "5 () 0%", time: 0 },
 ];
 
+function ensureArray<T>(value: unknown): T[] {
+    if (Array.isArray(value)) return value;
+    return [];
+}
+
 const defaultTargetData = [
     { name: "LD", value: 0 },
     { name: "QF", value: 0 },
@@ -46,15 +51,18 @@ export function ActivitiesTargetWidget() {
         queryKey: ["/api/service/executive/targets"],
     });
 
-    const activities = Array.isArray(activitiesRes) && activitiesRes.length > 0 ? activitiesRes : defaultActivities;
-    const targetData = targetRes?.overall || defaultTargetData;
-    const tAbData = targetRes?.ab || [];
-    const tVasDataDynamic = targetRes?.vas || [];
+    const activitiesFromApi = ensureArray<{ method: string; target: string; time: number }>(activitiesRes);
+    const activities =
+        activitiesFromApi.length > 0 ? activitiesFromApi : defaultActivities;
+    const targetData = ensureArray<{ name: string; value: number }>(targetRes?.overall);
+    const chartTargetData = targetData.length > 0 ? targetData : defaultTargetData;
+    const tAbData = ensureArray<Record<string, unknown>>(targetRes?.ab);
+    const tVasDataDynamic = ensureArray<Record<string, unknown>>(targetRes?.vas);
 
     return (
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-5 items-start">
             {/* Activities Card */}
-            <div className="bg-white backdrop-blur-xl rounded-2xl border border-white/60 shadow-[0_4px_24px_rgba(0,0,0,0.03)] p-5 col-span-1 relative overflow-hidden dark:bg-zinc-900">
+            <div className="bg-white backdrop-blur-xl rounded-2xl border border-white/60 shadow-[0_4px_24px_rgba(0,0,0,0.03)] p-5 col-span-1 relative overflow-hidden dark:bg-zinc-900 max-h-[420px] flex flex-col">
                 <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-emerald-400 to-teal-400 opacity-80" />
                 <div className="flex justify-between items-center mb-5">
                     <h2 className="text-[16px] font-extrabold text-slate-800 tracking-tight dark:text-zinc-100">Activities</h2>
@@ -77,7 +85,7 @@ export function ActivitiesTargetWidget() {
                 </div>
 
                 {/* Table Rows */}
-                <div className="space-y-1.5">
+                <div className="space-y-1.5 overflow-y-auto flex-1 min-h-0 pr-0.5">
                     {activities.map((act, i) => (
                         <div key={i} className="grid grid-cols-12 gap-2 text-[13px] items-center border-b border-slate-50 pb-1.5 px-1 last:border-0 last:pb-0 dark:border-zinc-800">
                             <div className="col-span-6 flex items-center gap-1.5 text-slate-600 dark:text-zinc-300">
@@ -96,7 +104,7 @@ export function ActivitiesTargetWidget() {
             </div>
 
             {/* Target Card */}
-            <div className="bg-white backdrop-blur-xl rounded-2xl border border-white/60 shadow-[0_4px_24px_rgba(0,0,0,0.03)] p-5 col-span-1 md:col-span-2 overflow-hidden flex flex-col relative dark:bg-zinc-900">
+            <div className="bg-white backdrop-blur-xl rounded-2xl border border-white/60 shadow-[0_4px_24px_rgba(0,0,0,0.03)] p-5 col-span-1 md:col-span-2 overflow-hidden flex flex-col relative dark:bg-zinc-900 max-h-[420px]">
                 <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-indigo-500 to-blue-400 opacity-80" />
                 <div className="flex justify-between items-center mb-6">
                     <h2 className="text-[16px] font-extrabold text-slate-800 tracking-tight dark:text-zinc-100">Target</h2>
@@ -124,8 +132,8 @@ export function ActivitiesTargetWidget() {
 
                 <div className="flex-1 min-h-[280px]">
                     {targetFilter === "overall" && (
-                        <ResponsiveContainer width="100%" height="100%">
-                            <BarChart data={targetData} margin={{ top: 20, right: 10, left: 10, bottom: 0 }} barSize={32}>
+                        <ResponsiveContainer width="100%" height={280}>
+                            <BarChart data={chartTargetData} margin={{ top: 20, right: 10, left: 10, bottom: 0 }} barSize={32}>
                                 <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
                                 <XAxis
                                     dataKey="name"

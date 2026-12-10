@@ -1,7 +1,7 @@
 import type { Request, Response } from "express";
-import { pool } from "../../db";
 import { resolveLegacyEndpoint } from "./resolve";
-import { getAllCompaniesWithDetailsPaginated, getAssignedCompanyCount, legacyListResponse } from "./helpers";
+import { getAllCompaniesWithDetailsPaginated, getAssignedCompanyCounts, legacyListResponse, legacyQuery } from "./helpers";
+import { dispatchLegacyExtra } from "./handlers-extra";
 
 const CUSTOMERS_SQL = `
   SELECT c.com_id, c.id, c.cname, c.contact, c."abAccount", c.city, c.address, c.ntn,
@@ -17,14 +17,14 @@ const CUSTOMERS_SQL_COMPANY_PHP = `
     LEFT JOIN legacy_archive.webxl_com_detail d ON d.com_id = c.id
    LIMIT 10`;
 
-async function usersByRoleIds(roleIds: string[], limit?: number, offset?: number) {
+export async function usersByRoleIds(roleIds: string[], limit?: number, offset?: number) {
   const params: unknown[] = [roleIds];
   let limSql = "";
   if (limit != null && offset != null) {
     params.push(limit, offset);
     limSql = ` LIMIT $2 OFFSET $3`;
   }
-  const { rows } = await pool.query<{ user_id: string; name: string; email: string; roleId: string }>(
+  const { rows } = await legacyQuery<{ user_id: string; name: string; email: string; roleId: string }>(
     `SELECT u.user_id, u.name, u.email, u."roleId" AS "roleId"
        FROM legacy_archive.webxl_user u
       WHERE EXISTS (
@@ -43,7 +43,7 @@ async function usersByRoleIds(roleIds: string[], limit?: number, offset?: number
       .filter((id) => roleIds.includes(id));
     let roleNames: string[] = [];
     if (ids.length) {
-      const rn = await pool.query<{ name: string }>(
+      const rn = await legacyQuery<{ name: string }>(
         `SELECT name FROM legacy_archive.webxl_role WHERE id::text = ANY($1::text[])`,
         [ids],
       );
@@ -69,7 +69,7 @@ export async function handleServicePrivatePoolCustomer(req: Request, res: Respon
     return void res.json({ status: "false", message: "user_id parameter is required", result: "error" });
   }
 
-  const userResult = await pool.query<{ roleId: string }>(
+  const userResult = await legacyQuery<{ roleId: string }>(
     `SELECT btrim("roleId") AS "roleId" FROM legacy_archive.webxl_user WHERE user_id = $1::text LIMIT 1`,
     [String(user_id)],
   );
@@ -89,7 +89,7 @@ export async function handleServicePrivatePoolCustomer(req: Request, res: Respon
     });
   }
 
-  const poolRows = await pool.query<{ com_id: string }>(
+  const poolRows = await legacyQuery<{ com_id: string }>(
     `SELECT com_id FROM legacy_archive.webxl_servicepool WHERE user_id = $1::text`,
     [String(user_id)],
   );
@@ -104,14 +104,14 @@ export async function handleServicePrivatePoolCustomer(req: Request, res: Respon
     });
   }
 
-  const countRes = await pool.query<{ total: string }>(
+  const countRes = await legacyQuery<{ total: string }>(
     `SELECT COUNT(*)::int AS total FROM legacy_archive.webxl_company WHERE id = ANY($1::text[])`,
     [companyIds],
   );
   const totalRecords = Number(countRes.rows[0]?.total ?? 0);
   const totalPages = Math.ceil(totalRecords / limit) || 0;
 
-  const { rows: records } = await pool.query(
+  const { rows: records } = await legacyQuery(
     `SELECT c.id, c.com_id, btrim(c.cname) AS cname, btrim(c.ntn) AS ntn, c."assignId",
             c.create_date, d.email, d.phone
        FROM legacy_archive.webxl_company c
@@ -140,20 +140,20 @@ export async function handleServicePrivatePoolCustomer(req: Request, res: Respon
 }
 
 export async function dispatchLegacyExternalApi(req: Request, res: Response): Promise<void> {
-  const { endpoint, endpointNew, comId } = resolveLegacyEndpoint(req);
+  const { endpoint, endpointNew, comId, pageNo } = resolveLegacyEndpoint(req);
   const ep = endpoint || endpointNew;
 
   try {
     switch (ep) {
       case "customers": {
-        const { rows } = await pool.query(CUSTOMERS_SQL);
+        const { rows } = await legacyQuery(CUSTOMERS_SQL);
         return void res.json(legacyListResponse(rows));
       }
       case "cname": {
         if (!comId) {
           return void res.json({ status: "true", data: "No data found", result: "not found" });
         }
-        const { rows } = await pool.query(
+        const { rows } = await legacyQuery(
           `SELECT c.cname, d.name, d.email
              FROM legacy_archive.webxl_company c
              LEFT JOIN legacy_archive.webxl_com_detail d ON d.com_id = c.id
@@ -172,7 +172,8 @@ export async function dispatchLegacyExternalApi(req: Request, res: Response): Pr
         return void res.json({ status: "true", data: users, result: users.length ? "found" : "not found", count: users.length });
       }
       case "sale-user-private-pool-with-companies":
-      case "service-user-private-pool-with-companies": {
+      case "service-user-private-pool-with-companies":
+      case "development-and-design-projects-with-assigned-user": {
         const limit = Math.max(1, Number(req.query.limit) || 50);
         const page = Math.max(1, Number(req.query.page) || 1);
         const offset = (page - 1) * limit;
@@ -180,11 +181,11 @@ export async function dispatchLegacyExternalApi(req: Request, res: Response): Pr
         const roleFilter = saleRoles ? ["2", "25"] : ["27", "29"];
         let userFilterSql = "";
         const params: unknown[] = [roleFilter, limit, offset];
-        if (!saleRoles && req.query.user_id != null) {
+        if (ep === "service-user-private-pool-with-companies" && req.query.user_id != null) {
           userFilterSql = " AND u.user_id = $4::text ";
           params.push(String(req.query.user_id));
         }
-        const { rows: userRows } = await pool.query<{ user_id: string; name: string; email: string; roleId: string }>(
+        const { rows: userRows } = await legacyQuery<{ user_id: string; name: string; email: string; roleId: string }>(
           `SELECT u.user_id, u.name, u.email, u."roleId"
              FROM legacy_archive.webxl_user u
             WHERE EXISTS (
@@ -213,7 +214,7 @@ export async function dispatchLegacyExternalApi(req: Request, res: Response): Pr
             .filter((id) => roleFilter.includes(id));
           let roleNames: string[] = [];
           if (ids.length) {
-            const rn = await pool.query(`SELECT name FROM legacy_archive.webxl_role WHERE id::text = ANY($1::text[])`, [
+            const rn = await legacyQuery(`SELECT name FROM legacy_archive.webxl_role WHERE id::text = ANY($1::text[])`, [
               ids,
             ]);
             roleNames = rn.rows.map((r: { name: string }) => r.name);
@@ -227,7 +228,7 @@ export async function dispatchLegacyExternalApi(req: Request, res: Response): Pr
           };
         }
         if (userIds.length) {
-          const companies = await pool.query(
+          const companies = await legacyQuery(
             `SELECT c.id AS company_id, c.cname AS company_name, c."assignId", c.create_date,
                     cd.email AS company_email, cd.name AS person_name, cd.phone AS company_phone
                FROM legacy_archive.webxl_company c
@@ -253,11 +254,11 @@ export async function dispatchLegacyExternalApi(req: Request, res: Response): Pr
         }
         const countParams: unknown[] = [roleFilter];
         let countFilter = "";
-        if (!saleRoles && req.query.user_id != null) {
+        if (ep === "service-user-private-pool-with-companies" && req.query.user_id != null) {
           countFilter = " AND u.user_id = $2::text ";
           countParams.push(String(req.query.user_id));
         }
-        const totalRes = await pool.query<{ total: string }>(
+        const totalRes = await legacyQuery<{ total: string }>(
           `SELECT COUNT(*)::int AS total FROM legacy_archive.webxl_user u
             WHERE EXISTS (
               SELECT 1 FROM unnest(string_to_array(btrim(u."roleId"), ',')) AS r(rid)
@@ -300,7 +301,7 @@ export async function dispatchLegacyExternalApi(req: Request, res: Response): Pr
         });
       }
       case "team": {
-        const { rows } = await pool.query(
+        const { rows } = await legacyQuery(
           `SELECT u.user_id, u.name, u.email, u."officeNumber", u.picture, r.department AS designation
              FROM legacy_archive.webxl_user u
              LEFT JOIN legacy_archive.webxl_role r ON u."roleId" = r.id::text
@@ -309,20 +310,20 @@ export async function dispatchLegacyExternalApi(req: Request, res: Response): Pr
         return void res.json(legacyListResponse(rows));
       }
       case "service": {
-        const { rows } = await pool.query(
+        const { rows } = await legacyQuery(
           `SELECT id, main_id, name, price, discount, min_day, max_day, dep_id
              FROM legacy_archive.webxl_quotation_services ORDER BY id::bigint ASC`,
         );
         return void res.json(legacyListResponse(rows));
       }
       case "department": {
-        const { rows } = await pool.query(
+        const { rows } = await legacyQuery(
           `SELECT id, name FROM legacy_archive.webxl_department ORDER BY id::bigint ASC`,
         );
         return void res.json(legacyListResponse(rows));
       }
       case "complaints": {
-        const { rows } = await pool.query(
+        const { rows } = await legacyQuery(
           `SELECT id, com_id, service, user_id, dep, priority, detail, status, chat_system,
                   person_status, dep_status, create_date
              FROM legacy_archive.webxl_complaints ORDER BY id::bigint DESC NULLS LAST`,
@@ -339,9 +340,9 @@ export async function dispatchLegacyExternalApi(req: Request, res: Response): Pr
             usage: "Use: /api/gmupdatedata?com_id=16408 or /api/gmupdatedata/16408",
           });
         }
-        const cn = await pool.query(`SELECT cname FROM legacy_archive.webxl_company WHERE id = $1::text`, [com_id]);
+        const cn = await legacyQuery(`SELECT cname FROM legacy_archive.webxl_company WHERE id = $1::text`, [com_id]);
         const companyName = cn.rows[0]?.cname ?? "";
-        const { rows } = await pool.query(
+        const { rows } = await legacyQuery(
           `SELECT id, com_id, member_id, order_id, package, price AS "orderDollar", amount, customer_dollars,
                   dollar_rate, discount, extra_discount, extra_pkr_discount, user_id, status, create_request,
                   alibaba, renwal, droupout, extension, pay_date
@@ -367,7 +368,7 @@ export async function dispatchLegacyExternalApi(req: Request, res: Response): Pr
         });
       }
       case "latest_company": {
-        const { rows } = await pool.query(
+        const { rows } = await legacyQuery(
           `SELECT * FROM legacy_archive.webxl_company
             WHERE "abAccount" IN ('FM', 'other', 'GS')
             ORDER BY id::bigint DESC NULLS LAST LIMIT 1000`,
@@ -375,7 +376,7 @@ export async function dispatchLegacyExternalApi(req: Request, res: Response): Pr
         return void res.json(legacyListResponse(rows));
       }
       case "promotion": {
-        const { rows } = await pool.query(`SELECT * FROM legacy_archive.webxl_promotions WHERE active = 'active'`);
+        const { rows } = await legacyQuery(`SELECT * FROM legacy_archive.webxl_promotions WHERE active = 'active'`);
         const folderPath = "http://webexcels.pk/drm/assets/images/promotions/";
         if (rows.length) {
           return void res.json({ status: "true", data: rows, result: "found", folderPath });
@@ -384,7 +385,7 @@ export async function dispatchLegacyExternalApi(req: Request, res: Response): Pr
       }
       case "project-payment": {
         if (!comId) return void res.json({ status: "true", data: "No data found", result: "not found" });
-        const { rows } = await pool.query(
+        const { rows } = await legacyQuery(
           `SELECT i.invoice_id, i.user_id, i.create_date, i.doller_rate, i.com_id, i.cname,
                   i.sub_total, i.discount, i.grand_total, i.pay,
                   it.item, it.detail, it.unit_price, it.qty, it."totalPkr", it.pkr, it.pay AS item_pay, it.start,
@@ -401,7 +402,7 @@ export async function dispatchLegacyExternalApi(req: Request, res: Response): Pr
       }
       case "project": {
         if (!comId) return void res.json({ status: "true", data: "No data found", result: "not found" });
-        const { rows } = await pool.query(
+        const { rows } = await legacyQuery(
           `SELECT ps.com_id, ps.pro_id, ps.assign_user, ps.status, ps.pro_update,
                   cp.user_id, cp.project, cp.create_data
              FROM legacy_archive.webxl_project_status ps
@@ -426,19 +427,8 @@ export async function dispatchLegacyExternalApi(req: Request, res: Response): Pr
         }
         return void res.json(legacyListResponse(arr));
       }
-      case "in-service-customers": {
-        const { rows } = await pool.query(
-          `SELECT v.id, v.com_id, v.user_id, v.create_date, d.email
-             FROM legacy_archive.webxl_verify_gm v
-             LEFT JOIN legacy_archive.webxl_com_detail d ON v.com_id = d.com_id
-            WHERE lower(btrim(coalesce(v.acc_disc_status, ''))) = 'approved'
-              AND lower(btrim(coalesce(v.ceo_disc_status, ''))) = 'approved'
-            ORDER BY v.id::bigint DESC NULLS LAST LIMIT 1000`,
-        );
-        return void res.json(legacyListResponse(rows));
-      }
       case "active-clients": {
-        const { rows } = await pool.query(
+        const { rows } = await legacyQuery(
           `SELECT c.id AS company_id, c.cname, c.contact, c.city, c.address, c."assignId",
                   vgm.acc_disc_status, vgm.ceo_disc_status, inv.hod, inv.grand_total, inv.invoice_id,
                   inv.create_date AS invoice_date, cd.id AS company_detail_id, cd.title,
@@ -492,7 +482,7 @@ export async function dispatchLegacyExternalApi(req: Request, res: Response): Pr
         const offset = (page - 1) * limit;
 
         const ignoreIds = new Set<number>();
-        const dist = await pool.query<{ salary_distribution: string }>(
+        const dist = await legacyQuery<{ salary_distribution: string }>(
           `SELECT salary_distribution FROM legacy_archive.webxl_user
             WHERE salary_distribution IS NOT NULL AND btrim(salary_distribution) <> ''`,
         );
@@ -506,7 +496,7 @@ export async function dispatchLegacyExternalApi(req: Request, res: Response): Pr
         const notInSql =
           ignoreList.length > 0 ? ` AND u.user_id::bigint NOT IN (${ignoreList.join(",")}) ` : "";
 
-        const usersRes = await pool.query(
+        const usersRes = await legacyQuery(
           `SELECT u.user_id, u.name AS user_name, u.email, u."roleId"
              FROM legacy_archive.webxl_user u
             WHERE u."roleId" IS NOT NULL AND btrim(u."roleId") <> ''
@@ -516,7 +506,7 @@ export async function dispatchLegacyExternalApi(req: Request, res: Response): Pr
             LIMIT $1 OFFSET $2`,
           [limit, offset],
         );
-        const rolesRes = await pool.query(`SELECT id, name, department FROM legacy_archive.webxl_role`);
+        const rolesRes = await legacyQuery(`SELECT id, name, department FROM legacy_archive.webxl_role`);
         const rolesMap = new Map<number, { role_id: number; role_name: string; department: string }>();
         for (const r of rolesRes.rows) {
           rolesMap.set(Number(r.id), {
@@ -526,9 +516,10 @@ export async function dispatchLegacyExternalApi(req: Request, res: Response): Pr
           });
         }
         const users = [];
+        const counts = await getAssignedCompanyCounts(usersRes.rows.map((r: any) => Number(r.user_id)));
         for (const row of usersRes.rows) {
           const userId = Number(row.user_id);
-          const assignedCompanyCount = await getAssignedCompanyCount(userId);
+          const assignedCompanyCount = counts.get(userId) ?? 0;
           const roleIds = String(row.roleId ?? "")
             .split(",")
             .map((s) => parseInt(s.trim(), 10))
@@ -542,7 +533,7 @@ export async function dispatchLegacyExternalApi(req: Request, res: Response): Pr
             roles,
           });
         }
-        const countRes = await pool.query<{ total: string }>(
+        const countRes = await legacyQuery<{ total: string }>(
           `SELECT COUNT(*)::int AS total FROM legacy_archive.webxl_user u
             WHERE u."roleId" IS NOT NULL AND btrim(u."roleId") <> ''
               AND NOT ('54' = ANY(string_to_array(btrim(u."roleId"), ',')))
@@ -563,6 +554,7 @@ export async function dispatchLegacyExternalApi(req: Request, res: Response): Pr
         });
       }
       default:
+        if (await dispatchLegacyExtra(ep, req, res, comId, pageNo)) return;
         return void res.json({ status: "false", data: "No data found", result: "not found" });
     }
   } catch (err: unknown) {
@@ -577,6 +569,6 @@ export async function dispatchLegacyExternalApi(req: Request, res: Response): Pr
 }
 
 export async function handleCompanyPhp(_req: Request, res: Response) {
-  const { rows } = await pool.query(CUSTOMERS_SQL_COMPANY_PHP);
+  const { rows } = await legacyQuery(CUSTOMERS_SQL_COMPANY_PHP);
   return void res.json(legacyListResponse(rows));
 }

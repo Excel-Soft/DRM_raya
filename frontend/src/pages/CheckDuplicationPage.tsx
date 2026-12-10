@@ -13,6 +13,7 @@ import {
 import { RoleGroupedUserSelect } from "@/components/role-grouped-user-select";
 import { apiRequest, apiRequestJson } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
+import { normalizeRole } from "@/lib/role-utils";
 
 type Row = {
   id: string;
@@ -46,11 +47,10 @@ function parseEmailOrPhone(value: string): { email?: string; phone?: string } {
   return { phone: v };
 }
 
+/** Lead distribute + edit from Check Duplication — admin / lead manager only (not other dept managers). */
 function canManageDuplicateLeads(): boolean {
-  const r = (sessionStorage.getItem("userRole") || "").toLowerCase().replace(/\s+/g, "_");
-  if (["lead_manager", "sales_manager", "admin", "super_admin", "super_hod", "hod"].includes(r)) return true;
-  if (r.includes("exec")) return false;
-  return r.includes("manager") || r.includes("admin") || r.includes("hod");
+  const r = normalizeRole(sessionStorage.getItem("userRole"));
+  return r === "admin" || r === "super_admin" || r === "lead_manager";
 }
 
 function formatFollowDate(iso: string | null | undefined): string {

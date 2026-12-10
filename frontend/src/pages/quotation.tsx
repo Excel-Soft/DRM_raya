@@ -360,8 +360,44 @@ export default function QuotationPage() {
   const isPackageRow = (productId: string) => {
     const product = getProductById(productId);
     if (!product) return false;
+    // Every Alibaba Membership package gets the AB Discount field — the name rule
+    // alone missed e.g. "Alibaba Membership Priority", "RFQs", "S-Brand".
+    if (/alibaba\s*membership/i.test(String(product.parentName || ""))) return true;
     return isPackageProductName(product.name || "");
   };
+
+  // Old-DRM quotations store the product *name* in productId ("Basic Plus Package",
+  // "Hosting Plan"), so the picker showed "Select" and package-only fields (AB Discount)
+  // stayed hidden on Edit. Resolve such names to the catalog product once it's loaded.
+  useEffect(() => {
+    if (!flatProducts.length || !form.items.length) return;
+    const norm = (v: string) => String(v || "").toLowerCase().replace(/\s+/g, " ").trim();
+    const isAlibaba = (p: any) => /alibaba\s*membership/i.test(String(p.parentName || ""));
+    const resolve = (raw: string): string | null => {
+      const n = norm(raw);
+      if (!n) return null;
+      const exact = flatProducts.filter((p: any) => norm(p.name) === n);
+      if (exact.length) return (exact.find(isAlibaba) ?? exact[0]).id;
+      // "Basic Plus Package" / "Alibaba Basic Plus Membership" / "GGS Pro package" -> Alibaba package
+      const core = n.replace(/^alibaba\s+/, "").replace(/\s+(package|membership)$/, "").trim();
+      if (core && core !== n) {
+        const hit = flatProducts.find((p: any) => isAlibaba(p) && norm(p.name) === core)
+          ?? flatProducts.find((p: any) => norm(p.name) === core);
+        if (hit) return hit.id;
+      }
+      return null;
+    };
+    let changed = false;
+    const next = form.items.map((it) => {
+      if (!it.productId || flatProducts.some((p: any) => p.id === it.productId)) return it;
+      const id = resolve(it.productId);
+      if (!id) return it;
+      changed = true;
+      return { ...it, productId: id };
+    });
+    if (changed) setForm((prev) => ({ ...prev, items: next }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [flatProducts, form.items]);
 
   // Renewal from IT -> Domains (?renewProducts=<ids>&domainUrl=<domain>): pre-select the
   // domain's existing services once the catalog is loaded. Eligibility (follow-up) was

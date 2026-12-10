@@ -38,6 +38,7 @@ import { notifyTaskAssignee } from "../utils/task-notifications";
 import { NotificationService as InAppNotifications } from "../services/notification-service";
 import { DEPARTMENT_TEAM_ROLES, listDepartmentTeamIds } from "../middleware/penalty-permission";
 import { getOrCreateProductPostingWorkflow } from "./services/product-posting-workflow.service";
+import { fetchLegacyPpExecutiveTaskStats, ppExecutiveLegacyProjectExistsSql } from "./services/pp-executive-legacy.service";
 import {
   insertProjectSchema,
   insertTaskSchema,
@@ -146,7 +147,7 @@ export function getStatsPeriodRange(period?: string) {
 
 const LEGACY_WS_CHANNEL_PREFIX = "legacy-ws-channel-";
 
-const LEGACY_ASSIGN_COMPLETED_SQL = `
+export const LEGACY_ASSIGN_COMPLETED_SQL = `
   coalesce(p.is_deleted, false) = false
   AND trim(coalesce(a.fy_status, '')) <> '1'
   AND (
@@ -439,7 +440,7 @@ function mergeProjectWorkflowStage(
 }
 
 /** QA / VM / manager asked for rework (legacy webxl_task_assign signals). */
-const LEGACY_ASSIGN_CHANGING_SQL = `
+export const LEGACY_ASSIGN_CHANGING_SQL = `
   (
     trim(coalesce(a.qa_status, '')) = '1'
     AND lower(trim(coalesce(a.stauts, ''))) IN ('stop', 'panding', 'pending')
@@ -750,6 +751,21 @@ function getPeriodRange(periodRaw: string) {
         tasksRepository.getStats(scopeUserId, from, to)
       ]);
 
+      // Product Posting executive: also count their old-DRM tasks (Top Selling cards).
+      const statsRole = resolveRequestUserRole(req);
+      if (scopeUserId && (statsRole.startsWith("product_posting") || statsRole.startsWith("posting_"))) {
+        try {
+          const legacy = await fetchLegacyPpExecutiveTaskStats(scopeUserId, from, to);
+          const t: any = taskStats;
+          t.total = Number(t.total || 0) + legacy.total;
+          t.toDo = Number(t.toDo || 0) + legacy.toDo;
+          t.inProgress = Number(t.inProgress || 0) + legacy.inProgress;
+          t.completed = Number(t.completed || 0) + legacy.completed;
+        } catch (legacyErr) {
+          console.error("PP executive legacy stats failed (non-fatal):", legacyErr);
+        }
+      }
+
       res.json({
         projects: projectStats,
         tasks: taskStats,
@@ -840,6 +856,100 @@ function getPeriodRange(periodRaw: string) {
   });
 
   // GET /api/pms/pending-documents - projects awaiting document upload
+  // GET /api/pms/my-legacy-tasks?status=ToDo|InProgress|Completed — the caller's own old-DRM
+  // task assignments (drm.legacy_task_assignments, kept in sync from old DRM), for executive
+  // dashboards that otherwise only list drm.tasks. Tasks already started in the new system
+  // (legacy_task_reviews) are skipped so they are not listed twice. Read only.
+  app.get("/api/pms/my-legacy-tasks", async (req, res) => {
+    try {
+      const user = (req as any).user;
+      const userId = user?.userId || user?.id;
+      if (!userId) return res.status(401).json({ error: "Not authenticated" });
+      const wanted = String(req.query.status || "").trim();
+      const statusSql = `CASE
+        WHEN lower(btrim(coalesce(a.status, ''))) = 'end' THEN 'Completed'
+        WHEN lower(btrim(coalesce(a.status, ''))) IN ('working', 'start', 'stop') THEN 'InProgress'
+        ELSE 'ToDo' END`;
+      if (wanted && !["ToDo", "InProgress", "Completed"].includes(wanted)) return res.json([]);
+      const { rows } = await pool.query(
+        `SELECT a.id::text AS id, a.legacy_task_id, a.legacy_pro_id, a.assign_date, a.hours, a.min,
+                ${statusSql} AS status
+           FROM drm.legacy_task_assignments a
+          WHERE a.user_id::text = $1::text
+            AND ($2::text = '' OR ${statusSql} = $2::text)
+            AND NOT EXISTS (
+              SELECT 1 FROM drm.legacy_task_reviews rv
+                JOIN drm.tasks t2 ON t2.id = rv.task_id
+                JOIN legacy_archive.webxl_task_assign a2
+                  ON a2._source_table = 'webxl_task_assign' AND a2._legacy_pk = rv.legacy_assign_id
+               WHERE t2.assigned_to_user_id::text = a.user_id::text
+                 AND btrim(a2.pro_id) = btrim(a.legacy_pro_id::text)
+                 AND btrim(a2.task_id) = btrim(a.legacy_task_id::text))
+          ORDER BY a.assign_date DESC NULLS LAST
+          LIMIT 2000`,
+        [String(userId), wanted],
+      );
+      if (!rows.length) return res.json([]);
+      const proIds = Array.from(new Set(rows.map((r: any) => String(r.legacy_pro_id || "").trim()).filter(Boolean)));
+      const taskIds = Array.from(new Set(rows.map((r: any) => String(r.legacy_task_id || "").trim()).filter(Boolean)));
+      const [projects, modern, taskNames] = await Promise.all([
+        proIds.length
+          ? pool.query(
+              `SELECT btrim(cp.pro_id::text) AS pro_id, cp.project, btrim(cp.com_id::text) AS com_id
+                 FROM legacy_archive.webxl_create_project cp
+                WHERE btrim(cp.pro_id::text) = ANY($1::text[])`, [proIds]).then((r) => r.rows)
+          : Promise.resolve([] as any[]),
+        proIds.length
+          ? pool.query(
+              `SELECT btrim(m.legacy_id) AS pro_id, m.modern_id
+                 FROM migration_meta.migration_legacy_ids m
+                WHERE m.modern_table = 'projects' AND btrim(m.legacy_id) = ANY($1::text[])`, [proIds]).then((r) => r.rows)
+          : Promise.resolve([] as any[]),
+        taskIds.length
+          ? pool.query(
+              `SELECT btrim(tl.id::text) AS id, tl.name FROM legacy_archive.webxl_tasks_list tl
+                WHERE btrim(tl.id::text) = ANY($1::text[])`, [taskIds]).then((r) => r.rows)
+          : Promise.resolve([] as any[]),
+      ]);
+      const comIds = Array.from(new Set(projects.map((r: any) => String(r.com_id || "")).filter(Boolean)));
+      const companies = comIds.length
+        ? (await pool.query(
+            `SELECT btrim(w.id::text) AS id, w.cname FROM legacy_archive.webxl_company w
+              WHERE btrim(w.id::text) = ANY($1::text[])`, [comIds])).rows
+        : [];
+      const projBy = new Map(projects.map((r: any) => [String(r.pro_id), r]));
+      const modernBy = new Map(modern.map((r: any) => [String(r.pro_id), String(r.modern_id)]));
+      const comBy = new Map(companies.map((r: any) => [String(r.id), String(r.cname || "").trim()]));
+      const taskBy = new Map(taskNames.map((r: any) => [String(r.id), String(r.name || "").trim()]));
+      res.json(rows.map((r: any) => {
+        const pro = String(r.legacy_pro_id || "").trim();
+        const proj: any = projBy.get(pro);
+        const projectName = String(proj?.project || "").trim() || "No Project";
+        const company = (proj && comBy.get(String(proj.com_id))) || "";
+        const hrs = Number(r.hours) || 0;
+        const mins = Number(r.min) || 0;
+        const at = r.assign_date ? new Date(r.assign_date).toISOString() : null;
+        return {
+          id: `legacy-${r.id}`,
+          title: taskBy.get(String(r.legacy_task_id || "").trim()) || projectName,
+          description: `Old DRM task (project #${pro || "-"}), ${hrs}h ${mins}m`,
+          status: r.status,
+          projectId: modernBy.get(pro) || null,
+          projectName: company ? `${company} — ${projectName}` : projectName,
+          project: { name: company ? `${company} — ${projectName}` : projectName },
+          companyName: company || null,
+          dueDate: null,
+          createdAt: at,
+          updatedAt: at,
+          isLegacy: true,
+        };
+      }));
+    } catch (error) {
+      console.error("Error fetching my legacy tasks:", error);
+      res.status(500).json({ error: "Failed to fetch old tasks" });
+    }
+  });
+
   app.get("/api/pms/pending-documents", async (req, res) => {
     try {
       if (!req.user) return res.status(401).json({ error: "Not authenticated" });
@@ -1213,7 +1323,20 @@ function getPeriodRange(periodRaw: string) {
           // Self-only — never team/org data (explicit product decision).
           roleFilter = `AND p.owner_user_id = '${req.user.userId}'`;
       } else if (userRole.includes("executive") && !userRole.startsWith("sales")) {
-          roleFilter = `AND (${deptScopeForRole}) AND EXISTS (SELECT 1 FROM drm.tasks t WHERE t.project_id = p.id AND t.assigned_to_user_id = '${req.user.userId}')`;
+          const legacyPpExists = isProductPostingRole
+            ? ` OR ${ppExecutiveLegacyProjectExistsSql(req.user.userId)}`
+            : ` OR EXISTS (
+                SELECT 1
+                FROM drm.legacy_task_assignments lta_x
+                JOIN migration_meta.migration_legacy_ids pm_x
+                  ON pm_x.modern_table = 'projects' AND trim(pm_x.legacy_id) = trim(lta_x.legacy_pro_id)
+                WHERE lta_x.user_id = '${req.user.userId}'
+                  AND pm_x.modern_id = p.id::text
+              )`;
+          roleFilter = `AND (${deptScopeForRole}) AND (
+            EXISTS (SELECT 1 FROM drm.tasks t WHERE t.project_id = p.id AND t.assigned_to_user_id = '${req.user.userId}')
+            ${legacyPpExists}
+          )`;
       } else if (userRole.includes("manager") || userRole.includes("hod") || isManagerialRole(userRole)) {
           if (sqlDepartmentFilterForRole("p.department_type", userRole) === null) {
             roleFilter = "";
@@ -2030,6 +2153,142 @@ function getPeriodRange(periodRaw: string) {
     }
   });
 
+  // POST /api/pms/legacy-tasks/:id/activate — the executive starts an old-DRM task they never
+  // finished (Pending / Stop / Running, not ended, not reviewed). It is moved once into the new flow:
+  // a drm.tasks row in ToDo assigned to this executive, the old assigned time as notes.duration, the
+  // time already spent as a task_time_logs row (and deducted from the countdown), the old links in
+  // task_files. After that timer / docs / complete work exactly as for a new task. The archive stays
+  // read-only; drm.legacy_task_reviews links the old task to the new one so it is moved only once.
+  app.post("/api/pms/legacy-tasks/:id/activate", async (req, res) => {
+    const client = await pool.connect();
+    try {
+      if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+      const pk = legacyAssignPk(req.params.id);
+      if (!pk) return res.status(400).json({ error: "Invalid old task id" });
+      const me = req.user.userId;
+
+      await client.query("BEGIN");
+      await client.query("SET LOCAL statement_timeout = '20s'");
+      const existing = await client.query(
+        `SELECT task_id FROM drm.legacy_task_reviews WHERE legacy_assign_id = $1 FOR UPDATE`, [pk]);
+      if (existing.rows[0]?.task_id) {
+        await client.query("COMMIT");
+        return res.json({ taskId: existing.rows[0].task_id, alreadyMoved: true });
+      }
+      if (existing.rowCount) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ error: "This old task was already handled." });
+      }
+      const { rows } = await client.query(
+        `SELECT p.id AS project_id, p.owner_user_id, a.pro_id, a.task_id,
+                coalesce(nullif(trim(tl.name), ''), nullif(trim(td.detail), ''), nullif(trim(a.soft_task_name), ''), 'Task ' || coalesce(a.task_id, a._legacy_pk)) AS title,
+                coalesce(nullif(trim(tl.detail), ''), nullif(trim(td.detail), ''), nullif(trim(a.soft_task_detail), '')) AS detail,
+                um.modern_id AS exec_id,
+                ub.modern_id AS assigner_id,
+                migration_meta.mig_ts(a.assign_date) AS assigned_at,
+                nullif(trim(coalesce(a."totalTimespent", a.timespent, '')), '') AS dur_text,
+                coalesce(nullif(regexp_replace(trim(coalesce(a.hours, '')), '[^0-9]', '', 'g'), '')::int, 0) AS budget_hours,
+                coalesce(nullif(regexp_replace(trim(coalesce(a.min, '')), '[^0-9]', '', 'g'), '')::int, 0) AS budget_min
+           FROM legacy_archive.webxl_task_assign a
+           JOIN LATERAL (
+             SELECT pm.modern_id
+               FROM migration_meta.migration_legacy_ids pm
+              WHERE pm.modern_table = 'projects' AND trim(pm.legacy_id) = trim(a.pro_id)
+              ORDER BY (pm.entity_type = 'create_project_row') DESC
+              LIMIT 1
+           ) pmap ON true
+           JOIN drm.projects p ON p.id::text = pmap.modern_id AND coalesce(p.is_deleted, false) = false
+           LEFT JOIN LATERAL (
+             SELECT x.name, x.detail FROM legacy_archive.webxl_tasks_list x
+              WHERE trim(x._legacy_pk) = trim(a.task_id) OR trim(x.id) = trim(a.task_id)
+              LIMIT 1
+           ) tl ON true
+           LEFT JOIN LATERAL (
+             SELECT y.detail FROM legacy_archive.webxl_task_detail y
+              WHERE trim(y._legacy_pk) = trim(a.task_id)
+              LIMIT 1
+           ) td ON true
+           JOIN migration_meta.migration_legacy_ids um
+             ON um.legacy_table = 'webxl_user' AND um.legacy_id = trim(a.user_id)
+           LEFT JOIN migration_meta.migration_legacy_ids ub
+             ON ub.legacy_table = 'webxl_user' AND ub.legacy_id = trim(a.assgin_by) AND trim(a.assgin_by) NOT IN ('', '0')
+          WHERE a._source_table = 'webxl_task_assign' AND a._legacy_pk = $1
+            AND um.modern_id = $2::text
+            AND lower(trim(coalesce(a.stauts, ''))) NOT IN ('end', 'completed', 'done', 'finish', 'finished')
+            AND trim(coalesce(a.mng_status, '')) NOT IN ('1', 'yes')
+            AND trim(coalesce(a.qa_status, '')) NOT IN ('1', 'yes')
+            AND trim(coalesce(a.fy_status, '')) <> '1'
+          LIMIT 1`,
+        [pk, me],
+      );
+      const t = rows[0];
+      if (!t) {
+        await client.query("ROLLBACK");
+        return res.status(404).json({ error: "This old task is not open for you to start." });
+      }
+      const ownerId: string =
+        (t.assigner_id && (await client.query("SELECT id FROM drm.users WHERE id::text = $1", [t.assigner_id])).rows[0]?.id)
+        || t.owner_user_id
+        || me;
+      const budgetMinutes = Math.max(0, Number(t.budget_hours) * 60 + Number(t.budget_min));
+      // Only real time spent — not the hours/min fallback (that is the assigned budget).
+      const spentMinutes = t.dur_text ? Math.max(0, legacyAssignDurationMinutes(t.dur_text, 0, 0)) : 0;
+      const remainingSeconds = budgetMinutes > 0 && spentMinutes > 0
+        ? Math.max(0, (budgetMinutes - spentMinutes) * 60)
+        : null;
+      const links = (await client.query(
+        `SELECT coalesce(nullif(trim(l.link), ''), nullif(trim(l.detail), '')) AS link,
+                coalesce(migration_meta.mig_ts(l.create_at), now()::timestamp) AS created_at
+           FROM legacy_archive.webxl_task_links l
+          WHERE l._source_table = 'webxl_task_links' AND trim(l.pro_id) = trim($1)
+            AND (trim(l.task_id) = trim($2) OR trim(l.task_id) = $3)
+            AND coalesce(nullif(trim(l.link), ''), nullif(trim(l.detail), '')) IS NOT NULL
+          ORDER BY l._legacy_pk::bigint`,
+        [t.pro_id, t.task_id ?? "", pk],
+      )).rows;
+
+      const task = (await client.query(
+        `INSERT INTO drm.tasks (project_id, title, description, owner_user_id, assigned_to_user_id, status,
+                               start_date, notes, remaining_seconds, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, 'ToDo', $6, $7, $8, coalesce($6, now()), now())
+         RETURNING id`,
+        [t.project_id, t.title, t.detail, ownerId, me, t.assigned_at,
+         JSON.stringify({ duration: String(budgetMinutes), legacyAssignId: pk }), remainingSeconds],
+      )).rows[0];
+      await client.query(
+        `INSERT INTO drm.task_status_history (task_id, user_id, from_status, to_status, changed_at, notes)
+         VALUES ($1, $2, NULL, 'ToDo', now(), $3)`,
+        [task.id, me, `Old DRM task #${pk} started in the new system`],
+      );
+      for (const l of links) {
+        await client.query(
+          `INSERT INTO drm.task_files (task_id, uploaded_by_user_id, description, created_at) VALUES ($1, $2, $3, $4)`,
+          [task.id, me, l.link, l.created_at],
+        );
+      }
+      if (spentMinutes > 0) {
+        await client.query(
+          `INSERT INTO drm.task_time_logs (task_id, user_id, duration_minutes, notes, start_at)
+           VALUES ($1, $2, $3, 'Old DRM time', coalesce($4, now()))`,
+          [task.id, me, spentMinutes, t.assigned_at],
+        );
+      }
+      await client.query(
+        `INSERT INTO drm.legacy_task_reviews (legacy_assign_id, project_id, status, reviewed_by, task_id)
+         VALUES ($1, $2, 'moved', $3, $4)`,
+        [pk, t.project_id, me, task.id],
+      );
+      await client.query("COMMIT");
+      res.json({ taskId: task.id });
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      console.error("Error starting old task in the new flow:", error);
+      res.status(500).json({ error: "Failed to start old task" });
+    } finally {
+      client.release();
+    }
+  });
+
   // POST /api/pms/tasks/:id/send-to-qa — a manager's explicit hand-off from
   // "Completed Projects", a deliberately separate action from Approve
   // (which just moves the task to Completed). Only legal once the task is
@@ -2412,6 +2671,7 @@ function getPeriodRange(periodRaw: string) {
             ON um.legacy_table = 'webxl_user' AND um.legacy_id = trim(a.user_id)
           LEFT JOIN drm.users u ON u.id = um.modern_id::uuid
           WHERE trim(a.soft_task_cname) = $1
+            AND NOT EXISTS (SELECT 1 FROM drm.legacy_task_reviews rv WHERE rv.legacy_assign_id = a._legacy_pk AND rv.task_id IS NOT NULL)
           ${legacyUserFilter}
           ORDER BY coalesce(NULLIF(trim(a.assign_date), '')::timestamp, now()) DESC
           `,
@@ -2559,6 +2819,7 @@ function getPeriodRange(periodRaw: string) {
         LEFT JOIN drm.users u ON u.id = um.modern_id::uuid
         JOIN drm.projects p ON p.id = $1::uuid
         WHERE trim(a.pro_id) = trim($2::text)
+          AND NOT EXISTS (SELECT 1 FROM drm.legacy_task_reviews rv WHERE rv.legacy_assign_id = a._legacy_pk AND rv.task_id IS NOT NULL)
         ${legacyUserFilter}
         ORDER BY coalesce(NULLIF(trim(a.assign_date), '')::timestamp, now()) DESC
         `,

@@ -1,6 +1,8 @@
 import type { Pool } from "pg";
 
-const NUM = (col: string) => `coalesce(nullif(btrim(${col}), '')::numeric, 0)`;
+/** Legacy MySQL export often stores numbers with thousands commas (e.g. 157,330). */
+const NUM = (col: string) =>
+  `coalesce(nullif(replace(btrim(${col}::text), ',', ''), '')::numeric, 0)`;
 
 /**
  * Old-DRM GM (alias v) that has NOT been paid to Alibaba in the new DRM. Pay Alibaba
@@ -45,6 +47,16 @@ export async function legacyDollarHistoryAvailable(pool: Pool): Promise<boolean>
   const t = await pool.query(`
     SELECT 1 FROM information_schema.tables
     WHERE table_schema = 'legacy_archive' AND table_name = 'webxl_dollars_received_history'
+    LIMIT 1
+  `);
+  return t.rows.length > 0;
+}
+
+/** Pay-Alibaba short list source table (webxl_dollar_buyer_dollars). */
+export async function legacyBuyerDollarsAvailable(pool: Pool): Promise<boolean> {
+  const t = await pool.query(`
+    SELECT 1 FROM information_schema.tables
+    WHERE table_schema = 'legacy_archive' AND table_name = 'webxl_dollar_buyer_dollars'
     LIMIT 1
   `);
   return t.rows.length > 0;
@@ -111,10 +123,6 @@ export async function fetchLegacyDollarDailyTx(pool: Pool): Promise<{
     pool.query(`SELECT ${cols("d", "d.show_ab")}, 'balance' AS "txType"
                   FROM legacy_archive.webxl_dollar_buyer_dollars d ${userJoin("d")}
                  WHERE btrim(d.show_ab) = 'Show' AND ${num("d.dollars")} <> 0
-                   -- slots copied into drm.dollar_buying are listed as new-app rows
-                   AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids m
-                                    WHERE m.entity_type = 'dollar_buying' AND m.legacy_table = 'webxl_dollar_buyer_dollars'
-                                      AND m.legacy_id = d._legacy_pk)
                  ORDER BY d.buy_date DESC`),
     pool.query(`SELECT ${cols("h", "h.show_ab")}, 'buy' AS "txType"
                   FROM legacy_archive.webxl_dollars_received_history h ${userJoin("h")}
@@ -144,6 +152,175 @@ export async function fetchLegacyDollarDailyTx(pool: Pool): Promise<{
     notUsed: notUsed.rows,
     sell: sell.rows,
   };
+}
+
+/** func.php buyer dollar short slider (Pay Alibaba modal). */
+export async function fetchLegacyBuyerDollarShort(
+  pool: Pool,
+  opts: { min: number; max: number; temp: boolean },
+): Promise<Record<string, unknown>[]> {
+  const { min, max, temp } = opts;
+  const showFilter = temp
+    ? `btrim(d.show_ab) IN ('Not Show', 'Not-Show') AND btrim(coalesce(d.use_for_tem::text, '0')) = '0'`
+    : `btrim(d.show_ab) = 'Show'`;
+
+  const { rows } = await pool.query(
+    `SELECT
+       coalesce(m.modern_id, 'legacy-' || d._legacy_pk::text) AS id,
+       d._legacy_pk::text AS legacy_pk,
+       d.buyer_main,
+       d.buyer_reference,
+       COALESCE(u.name, 'Buyer') AS name,
+       COALESCE(NULLIF(d.buyer_reference_paypal_email, ''), d.buyer_account_no, '') AS buyer_reference_paypal_email,
+       ${NUM("d.dollar_rate")}::float8 AS dollar_rate,
+       ${NUM("d.dollars")}::float8 AS dollars,
+       left(COALESCE(NULLIF(d.buy_date, ''), d.create_at), 10) AS buy_date,
+       COALESCE(NULLIF(${NUM("h.dollars")}, 0), ${NUM("d.dollars")})::float8 AS total_short_dollars,
+       'legacy' AS source
+     FROM legacy_archive.webxl_dollar_buyer_dollars d
+     LEFT JOIN legacy_archive.webxl_user u
+       ON u._source_table = 'webxl_user' AND u._legacy_pk = d.buyer_main
+     LEFT JOIN legacy_archive.webxl_dollars_received_history h
+       ON h.dollar_slot_id::text IN (d._legacy_pk::text, d.id::text)
+     LEFT JOIN migration_meta.migration_legacy_ids m
+       ON m.modern_table = 'dollar_buying' AND m.legacy_table = 'webxl_dollar_buyer_dollars'
+      AND m.legacy_id = d._legacy_pk::text
+     WHERE ${showFilter}
+       AND ${NUM("d.dollars")} <> 0
+       AND ${NUM("d.dollar_rate")} >= $1::numeric
+       AND ${NUM("d.dollar_rate")} <= $2::numeric
+     ORDER BY ${NUM("d.dollar_rate")} ASC, ${NUM("d.dollars")} ASC`,
+    [min, max],
+  );
+  return rows;
+}
+
+/** Ensure a legacy balance slot has a drm.dollar_buying row for Pay Alibaba allocation. */
+export async function ensureLegacyBalanceSlotMaterialized(
+  client: { query: Pool["query"] },
+  rawSlotId: string,
+): Promise<string> {
+  const id = String(rawSlotId);
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+    return id;
+  }
+  const legacyId = id.replace(/^legacy-/, "");
+  const mapped = await client.query(
+    `SELECT modern_id FROM migration_meta.migration_legacy_ids
+      WHERE modern_table = 'dollar_buying' AND legacy_table = 'webxl_dollar_buyer_dollars'
+        AND legacy_id = $1 LIMIT 1`,
+    [legacyId],
+  );
+  if (mapped.rows[0]?.modern_id) {
+    return String(mapped.rows[0].modern_id);
+  }
+
+  const { rows } = await client.query(
+    `WITH src AS (
+       SELECT d._legacy_pk AS legacy_id,
+              COALESCE(u.name, 'Buyer') AS buyer_name,
+              COALESCE(NULLIF(btrim(d.buyer_reference), ''), '') AS buyer_reference,
+              NULLIF(d.buyer_reference_paypal_email, '') AS paypal_email,
+              NULLIF(d.buyer_account_no, '') AS account_no,
+              NULLIF(d.cheque_id, '') AS cheque_id,
+              NULLIF(d.payment_method, '') AS payment_method,
+              NULLIF(d.type, '') AS type,
+              ${NUM("d.dollars")} AS remaining,
+              ${NUM("d.dollar_rate")} AS rate,
+              NULLIF(left(d.buy_date, 10), '')::date AS buy_date,
+              concat_ws(' — ', NULLIF(d.detail, ''), 'Old DRM balance slot #' || d._legacy_pk) AS detail
+         FROM legacy_archive.webxl_dollar_buyer_dollars d
+         LEFT JOIN legacy_archive.webxl_user u
+           ON u._source_table = 'webxl_user' AND u._legacy_pk = d.buyer_main
+        WHERE d._legacy_pk::text = $1
+     ), ins AS (
+       INSERT INTO drm.dollar_buying (
+         buyer_name, buyer_reference, paypal_email, account_no, cheque_id, payment_method, type,
+         dollar_amount, dollar_rate, pkr_amount, date, detail, martini, balance_status,
+         is_confirmed, confirmed_at, remaining_usd, paid_pkr, pay_status, created_at, updated_at)
+       SELECT buyer_name, buyer_reference, paypal_email, account_no, cheque_id, payment_method, type,
+              remaining, rate, round(remaining * rate, 2), buy_date, detail, 'Show', 'Show',
+              true, buy_date, remaining, round(remaining * rate, 2), 'Paid', coalesce(buy_date, now()), now()
+         FROM src
+       RETURNING id, detail
+     )
+     INSERT INTO migration_meta.migration_legacy_ids (entity_type, legacy_table, legacy_id, modern_id, modern_table)
+     SELECT 'dollar_buying', 'webxl_dollar_buyer_dollars', $1,
+            id, 'dollar_buying'
+       FROM ins
+     RETURNING modern_id`,
+    [legacyId],
+  );
+  if (!rows[0]?.modern_id) {
+    throw new Error(`Legacy dollar slot ${legacyId} not found`);
+  }
+  return String(rows[0].modern_id);
+}
+
+/** After Pay Alibaba in the new app, mirror func.php: reduce webxl_dollar_buyer_dollars so C$/L$ wallets drop. */
+export async function deductLegacyBuyerDollarSlot(
+  client: { query: Pool["query"] },
+  dollarBuyingId: string,
+  useUsd: number,
+): Promise<void> {
+  const use = Number(useUsd);
+  if (!use || use <= 0) return;
+
+  const { rows: mapRows } = await client.query(
+    `SELECT legacy_id FROM migration_meta.migration_legacy_ids
+      WHERE modern_table = 'dollar_buying'
+        AND legacy_table = 'webxl_dollar_buyer_dollars'
+        AND modern_id = $1
+      LIMIT 1`,
+    [String(dollarBuyingId)],
+  );
+  const legacyPk = mapRows[0]?.legacy_id;
+  if (!legacyPk) return;
+
+  const { rows: slotRows } = await client.query(
+    `SELECT ${NUM("dollars")}::float8 AS dollars,
+            ${NUM("dollar_rate")}::float8 AS rate
+       FROM legacy_archive.webxl_dollar_buyer_dollars
+      WHERE _legacy_pk::text = $1
+      FOR UPDATE`,
+    [String(legacyPk)],
+  );
+  if (!slotRows.length) return;
+
+  const current = Number(slotRows[0].dollars) || 0;
+  const rate = Number(slotRows[0].rate) || 0;
+  const newBal = Math.max(0, Math.round((current - use) * 100) / 100);
+  const newPkr = rate ? Math.round(newBal * rate * 100) / 100 : 0;
+
+  await client.query(
+    `UPDATE legacy_archive.webxl_dollar_buyer_dollars
+        SET dollars = $2::text,
+            pkr_amount = $3::text
+      WHERE _legacy_pk::text = $1`,
+    [String(legacyPk), String(newBal), String(newPkr)],
+  );
+}
+
+/**
+ * Self-heal: Pay Alibaba rows that updated drm.dollar_buying but not the legacy slot
+ * (before this fix) — align archive so wallet C$/L$ match old DRM.
+ */
+export async function reconcileLegacyBuyerDollarSlotsFromModern(pool: Pool): Promise<void> {
+  await pool.query(
+    `UPDATE legacy_archive.webxl_dollar_buyer_dollars d
+        SET dollars = round(b.remaining_usd::numeric, 2)::text,
+            pkr_amount = round(
+              (b.remaining_usd::numeric * ${NUM("d.dollar_rate")}),
+              2
+            )::text
+       FROM migration_meta.migration_legacy_ids m
+       JOIN drm.dollar_buying b ON b.id::text = m.modern_id
+      WHERE m.modern_table = 'dollar_buying'
+        AND m.legacy_table = 'webxl_dollar_buyer_dollars'
+        AND d._legacy_pk::text = m.legacy_id
+        AND b.remaining_usd IS NOT NULL
+        AND abs(${NUM("d.dollars")} - b.remaining_usd::numeric) > 0.009`,
+  );
 }
 
 export async function fetchLegacyMonthBuyingUsd(pool: Pool): Promise<number> {
@@ -349,6 +526,115 @@ export async function countLegacyDollarFullPayments(pool: Pool): Promise<number>
   return Number(rows[0]?.c ?? 0);
 }
 
+/** Mirrors func.php `page_dollar_gm_loan`: loan queue = webxl_behalf 'Delay', AB pay pending. */
+export async function fetchLegacyDollarLoanPayments(pool: Pool): Promise<Record<string, unknown>[]> {
+  const gmKind = legacyFullGmKindSql();
+  const usdExpr = legacyFullUsdSql();
+  const pkrExpr = legacyFullPkrSql();
+  const { rows } = await pool.query(
+    `SELECT
+       v.id::text AS id,
+       coalesce(c.com_id, v.member_id, v.id::text) AS "drmId",
+       v.create_date AS "date",
+       c.cname AS "company",
+       u.name AS "salePerson",
+       ${usdExpr} AS dollar,
+       ${pkrExpr} AS pkr,
+       ${NUM("v.dollar_rate")} AS rate,
+       ${NUM("v.extra_discount")} AS "exDisc",
+       ${NUM("v.extra_pkr_discount")} AS "exDiscPkr",
+       (${NUM("v.price")} - 5008)::float AS "loanAmount",
+       v.member_id AS "memberId",
+       v.order_id AS "orderId",
+       v.package,
+       ${gmKind} AS "type",
+       v.expire_date AS "expireDate",
+       nullif(btrim(v.droupout::text), '') AS "dropout",
+       v.status,
+       'legacy' AS source
+     FROM legacy_archive.webxl_verify_gm v
+     LEFT JOIN legacy_archive.webxl_company c ON v.com_id::text = c.id::text
+     LEFT JOIN legacy_archive.webxl_user u ON v.user_id::text = u.user_id::text
+     WHERE coalesce(v.webxl_pay_status, '') = 'Pending'
+       AND coalesce(v.acc_disc_status, '') = 'Approved'
+       AND coalesce(v.ceo_disc_status, '') = 'Approved'
+       AND btrim(coalesce(v.webxl_behalf, '')) = 'Delay'
+       AND ${LEGACY_GM_NOT_PAID_IN_NEW_APP}
+     ORDER BY v.id::bigint DESC`,
+  );
+  return rows;
+}
+
+function legacyDropoutLabelSql() {
+  return `CASE btrim(coalesce(v.droupout::text, ''))
+    WHEN '1' THEN 'Basic Drop'
+    WHEN '2' THEN 'Basic Plus Drop'
+    WHEN '3' THEN 'Basic P/D'
+    WHEN '4' THEN 'Basic Plus P/D'
+    WHEN '5' THEN 'Pkg Update'
+    ELSE 'None' END`;
+}
+
+/** func.php `gm_approval_pending_from_hod_accounts` — GM discount approval queue (not Installment/Delay behalf). */
+export async function fetchLegacyPendingApprovals(
+  pool: Pool,
+  opts: { search?: string; start?: string; end?: string } = {},
+): Promise<Record<string, unknown>[]> {
+  const { search = "", start = "", end = "" } = opts;
+  const params: unknown[] = [];
+  const where: string[] = [
+    `coalesce(v.ceo_disc_status, '') <> 'Rejected'`,
+    `coalesce(v.acc_disc_status, '') <> 'Rejected'`,
+    `(coalesce(v.acc_disc_status, '') = 'Pending' OR coalesce(v.ceo_disc_status, '') = 'Pending')`,
+    `(coalesce(v.webxl_behalf, '') = '' OR v.webxl_behalf IS NULL)`,
+  ];
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(start)) {
+    params.push(start);
+    where.push(`left(coalesce(v.create_date, v.create_request, ''), 10) >= $${params.length}`);
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(end)) {
+    params.push(end);
+    where.push(`left(coalesce(v.create_date, v.create_request, ''), 10) <= $${params.length}`);
+  }
+  if (search.trim()) {
+    params.push(`%${search.trim()}%`);
+    const p = `$${params.length}`;
+    where.push(`(c.cname ILIKE ${p} OR c.com_id ILIKE ${p} OR v.member_id ILIKE ${p} OR v.order_id ILIKE ${p})`);
+  }
+
+  const gmKind = legacyFullGmKindSql();
+  const { rows } = await pool.query(
+    `SELECT v.id::text AS id,
+            coalesce(c.com_id, v.member_id, v.id::text) AS "drmId",
+            coalesce(v.create_date, v.create_request) AS "date",
+            c.cname AS "company",
+            u.name AS "salePerson",
+            v.member_id AS "memberId",
+            v.order_id AS "orderId",
+            ${NUM("v.price")}::float8 AS dollar,
+            ${NUM("v.amount")}::float8 AS pkr,
+            ${NUM("v.dollar_rate")}::float8 AS rate,
+            ${NUM("v.discount")}::float8 AS "abDisc",
+            ${NUM("v.extra_discount")}::float8 AS "exDisc",
+            v.package,
+            ${gmKind} AS "type",
+            ${legacyDropoutLabelSql()} AS "dropout",
+            v.status AS "paymentStatus",
+            v.status,
+            v.acc_disc_status AS "accountantStatus",
+            v.ceo_disc_status AS "hodStatus",
+            'legacy' AS source
+       FROM legacy_archive.webxl_verify_gm v
+       LEFT JOIN legacy_archive.webxl_company c ON v.com_id::text = c.id::text
+       LEFT JOIN legacy_archive.webxl_user u ON v.user_id::text = u.user_id::text
+      WHERE ${where.join(" AND ")}
+      ORDER BY v.id::bigint DESC`,
+    params,
+  );
+  return rows;
+}
+
 export type DollarPartialPaymentsQuery = DollarFullPaymentsQuery & {
   mode: "cleared" | "pending";
 };
@@ -356,6 +642,84 @@ export type DollarPartialPaymentsQuery = DollarFullPaymentsQuery & {
 export type DollarPartialPaymentsResult = Omit<DollarFullPaymentsResult, "counts"> & {
   counts?: { all: number; nc: number; rc: number; ec: number };
 };
+
+/** Go-live parity: incremental old-dump inserts after baseline stay out of Dollar System until synced by policy. */
+export function legacyDollarParityGmSql(alias = "v"): string {
+  const cutoff = (process.env.LEGACY_DOLLAR_PARITY_GM_DATE || "2026-11-20").slice(0, 10);
+  return `(
+    NOT EXISTS (
+      SELECT 1 FROM migration_meta.import_row_history h
+      WHERE h.table_name = 'webxl_verify_gm' AND h.legacy_pk = ${alias}.id::text AND h.action = 'insert'
+    )
+    OR left(coalesce(${alias}.create_date, ${alias}.create_request, ''), 10) <= '${cutoff}'
+  )`;
+}
+
+export type LegacyPartialPaymentReceivedTotals = {
+  cashReceivedUsd: number;
+  cashReceivedPkr: number;
+  extraDiscountUsd: number;
+  extraDiscountPkr: number;
+  onlinePaidUsd: number;
+  onlinePaidPkr: number;
+  customerPaidUsd: number;
+  customerPaidPkr: number;
+};
+
+/** func.php partial_cash_in_hand_gm_* for the Partial Payment Received header badges. */
+export async function computeLegacyPartialPaymentReceivedTotals(
+  pool: Pool,
+): Promise<LegacyPartialPaymentReceivedTotals> {
+  const mode = async (accPayStatus: string) => {
+    if (accPayStatus === "Customer Paid") {
+      const parityB = legacyDollarParityGmSql("b");
+      const { rows } = await pool.query(
+        `SELECT coalesce(sum(${NUM("b.extra_discount")}), 0)::float8 AS usd,
+                coalesce(sum(${NUM("b.extra_pkr_discount")}), 0)::float8 AS pkr
+           FROM legacy_archive.webxl_verify_gm_delay_amount a
+           INNER JOIN legacy_archive.webxl_verify_gm b ON a.gmid::text = b.id::text
+          WHERE coalesce(a.acc_status, '') = 'Paid'
+            AND coalesce(a.alibaba, '') = 'Pending'
+            AND coalesce(a.cash_status, '') = $1
+            AND coalesce(a.delay_dollar_status, '') = 'Installment'
+            AND ${parityB}`,
+        [accPayStatus],
+      );
+      return rows[0] || { usd: 0, pkr: 0 };
+    }
+    const parityG = legacyDollarParityGmSql("g");
+    const { rows } = await pool.query(
+      `SELECT coalesce(sum(${NUM("a.current_dollar_pay")}), 0)::float8 AS usd,
+              coalesce(sum(${NUM("a.current_pkr")}), 0)::float8 AS pkr
+         FROM legacy_archive.webxl_verify_gm_delay_amount a
+         INNER JOIN legacy_archive.webxl_verify_gm g ON a.gmid::text = g.id::text
+        WHERE coalesce(a.acc_status, '') = 'Paid'
+          AND coalesce(a.alibaba, '') = 'Pending'
+          AND coalesce(a.cash_status, '') = $1
+          AND coalesce(a.delay_dollar_status, '') = 'Installment'
+          AND ${parityG}`,
+      [accPayStatus],
+    );
+    return rows[0] || { usd: 0, pkr: 0 };
+  };
+
+  const [cash, extra, online, customer] = await Promise.all([
+    mode("Cash Received"),
+    mode("Extra Discount Paid"),
+    mode("Online Paid"),
+    mode("Customer Paid"),
+  ]);
+  return {
+    cashReceivedUsd: Number(cash.usd || 0),
+    cashReceivedPkr: Number(cash.pkr || 0),
+    extraDiscountUsd: Number(extra.usd || 0),
+    extraDiscountPkr: Number(extra.pkr || 0),
+    onlinePaidUsd: Number(online.usd || 0),
+    onlinePaidPkr: Number(online.pkr || 0),
+    customerPaidUsd: Number(customer.usd || 0),
+    customerPaidPkr: Number(customer.pkr || 0),
+  };
+}
 
 const LEGACY_PARTIAL_INST = `
   SELECT
@@ -395,6 +759,9 @@ export async function fetchLegacyDollarPartialPayments(
   const { page, pageSize, search = "", start = "", end = "", type = "all", mode } = opts;
   const params: unknown[] = [];
   const where = [...legacyPartialModeSql(mode)];
+  if (mode === "pending") {
+    where.push(legacyDollarParityGmSql("v"));
+  }
 
   if (/^\d{4}-\d{2}-\d{2}$/.test(start)) {
     params.push(start);
@@ -506,8 +873,33 @@ export async function fetchLegacyDollarPartialPayments(
     [...params, pageSize, (page - 1) * pageSize],
   );
 
+  // Expiry = BV end date set by the GM account on the new system, else the old-DRM expire_date.
+  const rowsOut: any[] = listRes.rows;
+  const legacyIds = rowsOut.map((r) => String(r.id)).filter(Boolean);
+  if (legacyIds.length) {
+    try {
+      const bv = await pool.query(
+        `SELECT m.legacy_id, to_char(g.account_bv_end_date, 'YYYY-MM-DD') AS bv_end
+           FROM migration_meta.migration_legacy_ids m
+           JOIN drm.gm_entries g ON g.id::text = m.modern_id
+          WHERE m.entity_type = 'gm_entry' AND m.legacy_table = 'webxl_verify_gm'
+            AND m.legacy_id = ANY($1::text[])
+            AND g.account_bv_end_date IS NOT NULL`,
+        [legacyIds],
+      );
+      const byId = new Map(bv.rows.map((r: any) => [String(r.legacy_id), r.bv_end]));
+      for (const r of rowsOut) {
+        const raw = String(r.expireDate ?? "").trim();
+        const legacyExpire = /^\d{4}-\d{2}-\d{2}/.test(raw) && !raw.startsWith("0000") ? raw.slice(0, 10) : null;
+        r.bvEndDate = byId.get(String(r.id)) || legacyExpire;
+      }
+    } catch (bvErr) {
+      console.error("Dollar partial BV end date lookup failed (non-fatal):", bvErr);
+    }
+  }
+
   return {
-    data: listRes.rows,
+    data: rowsOut,
     total: Number(agg.total || 0),
     page,
     pageSize,
@@ -540,7 +932,8 @@ export async function countLegacyDollarPartialPending(pool: Pool): Promise<numbe
        AND coalesce(v.ceo_disc_status, '') <> 'Rejected'
        AND coalesce(v.acc_disc_status, '') NOT IN ('Rejected', 'Refund')
        AND inst.inst_total > 0
-       AND inst.inst_paid < inst.inst_total`,
+       AND inst.inst_paid < inst.inst_total
+       AND ${legacyDollarParityGmSql("v")}`,
   );
   return Number(rows[0]?.c ?? 0);
 }
@@ -719,6 +1112,8 @@ export type LegacyWalletStats = {
 export async function computeLegacyWalletStats(pool: Pool, period: WalletPeriod): Promise<LegacyWalletStats> {
   const { start, end, loanStart, loanEnd } = period;
   const between = (col: string) => `left(coalesce(${col}, ''), 10) >= $1 AND left(coalesce(${col}, ''), 10) <= $2`;
+
+  await reconcileLegacyBuyerDollarSlotsFromModern(pool);
 
   const [
     cBal,
@@ -1184,4 +1579,397 @@ export async function fetchLegacyAbDollarSystem(pool: Pool, start: string, end: 
       abUsd: sum(ab.rows, "amount_usd"),
     },
   };
+}
+
+/** Martini Status (buyer dollar PKR liability) — matches PHP buyer_dollar_ab_show_acc_not_pay(). */
+export const LEGACY_MARTINI_PENDING_WHERE = `
+  coalesce(btrim(wdrh.show_ab::text), '') NOT IN ('Refund', 'delete')
+  AND ${NUM("wdrh.acc_pay_pkr")} < ${NUM("wdrh.pkr_amount")}
+  AND (
+    btrim(coalesce(wdrh.acc_pay_status::text, '')) = 'Installment'
+    OR wdrh.acc_pay_pkr IS NULL
+  )
+`;
+
+export type LegacyMartiniRecord = {
+  id: string;
+  legacyHistoryId: string;
+  source: "legacy";
+  buyer_id: string | null;
+  buyer_name: string | null;
+  buyer_name_full: string | null;
+  buyer_reference: string;
+  paypal_email: string | null;
+  cheque_id: string | null;
+  buy_date: string | null;
+  dollar_rate: number;
+  dollar_amount: number;
+  pkr_amount: number;
+  paid_pkr: number;
+  remaining_pkr: number;
+  pay_status: string;
+};
+
+/** Legacy martini installment proof — files live on old DRM under layouts/uploads/payment_screenshots/. */
+export function legacyMartiniInstallmentImageUrl(filename: string): string | null {
+  const name = filename.trim();
+  if (!name) return null;
+  if (name.startsWith("/api/legacy-assets/")) return name;
+  if (name.startsWith("http://") || name.startsWith("https://")) return name;
+  if (name.startsWith("/uploads/martini-status/")) return name;
+  const base = name.replace(/^.*\//, "");
+  return `/api/legacy-assets/martini-installment?f=${encodeURIComponent(base)}`;
+}
+
+export function parseLegacyMartiniHistoryId(recordId: string): string | null {
+  const prefix = "legacy-wdrh-";
+  if (!recordId.startsWith(prefix)) return null;
+  const id = recordId.slice(prefix.length).trim();
+  return id || null;
+}
+
+function legacyMartiniBuyerRefFilter(buyerReference: string | undefined, params: unknown[]): string {
+  if (!buyerReference || buyerReference === "all" || buyerReference === "0") return "";
+  params.push(buyerReference);
+  const n = params.length;
+  return ` AND (
+    btrim(wdb.buyer_from::text) = btrim($${n}::text)
+    OR btrim(wdrh.buyer_reference::text) = btrim($${n}::text)
+  )`;
+}
+
+function mapLegacyMartiniRow(row: Record<string, unknown>): LegacyMartiniRecord {
+  const legacyHistoryId = String(row.legacy_history_id ?? "");
+  const paidPkr = Number(row.paid_pkr ?? 0);
+  const pkrAmount = Number(row.pkr_amount ?? 0);
+  const rawStatus = String(row.pay_status_raw ?? "").trim();
+  let payStatus = "Show";
+  if (rawStatus === "Installment" || paidPkr > 0.009) payStatus = "Installment";
+  else if (rawStatus) payStatus = rawStatus;
+
+  return {
+    id: `legacy-wdrh-${legacyHistoryId}`,
+    legacyHistoryId,
+    source: "legacy",
+    buyer_id: row.buyer_main != null ? String(row.buyer_main) : null,
+    buyer_name: row.buyer_name != null ? String(row.buyer_name) : null,
+    buyer_name_full: row.buyer_name != null ? String(row.buyer_name) : null,
+    buyer_reference: String(row.buyer_reference ?? "N/A").trim() || "N/A",
+    paypal_email: row.paypal_email != null ? String(row.paypal_email) : null,
+    cheque_id: row.cheque_id != null ? String(row.cheque_id) : null,
+    buy_date: row.buy_date != null ? String(row.buy_date) : null,
+    dollar_rate: Number(row.dollar_rate ?? 0),
+    dollar_amount: Number(row.dollar_amount ?? 0),
+    pkr_amount: pkrAmount,
+    paid_pkr: paidPkr,
+    remaining_pkr: Number(row.remaining_pkr ?? 0),
+    pay_status: payStatus,
+  };
+}
+
+export async function fetchLegacyMartiniPendingRecords(
+  pool: Pool,
+  buyerReference?: string,
+): Promise<LegacyMartiniRecord[]> {
+  if (!(await legacyDollarHistoryAvailable(pool))) return [];
+  const params: unknown[] = [];
+  const refFilter = legacyMartiniBuyerRefFilter(buyerReference, params);
+  const { rows } = await pool.query(
+    `SELECT
+      wdrh.id::text AS legacy_history_id,
+      wdrh.buyer_main,
+      wu.name AS buyer_name,
+      coalesce(nullif(btrim(wdb.buyer_from::text), ''), 'N/A') AS buyer_reference,
+      wdrh.buyer_reference_paypal_email AS paypal_email,
+      wdrh.cheque_id,
+      left(coalesce(nullif(btrim(wdrh.buy_date::text), ''), wdrh.create_at::text), 10) AS buy_date,
+      ${NUM("wdrh.dollar_rate")} AS dollar_rate,
+      ${NUM("wdrh.dollars")} AS dollar_amount,
+      ${NUM("wdrh.pkr_amount")} AS pkr_amount,
+      ${NUM("wdrh.acc_pay_pkr")} AS paid_pkr,
+      (${NUM("wdrh.pkr_amount")} - ${NUM("wdrh.acc_pay_pkr")}) AS remaining_pkr,
+      wdrh.acc_pay_status AS pay_status_raw
+    FROM legacy_archive.webxl_dollars_received_history wdrh
+    LEFT JOIN legacy_archive.webxl_user wu
+      ON wu.user_id::text = btrim(wdrh.buyer_main::text)
+    LEFT JOIN legacy_archive.webxl_dollar_buyer wdb
+      ON btrim(wdb.id::text) = btrim(wdrh.buyer_reference::text)
+    WHERE ${LEGACY_MARTINI_PENDING_WHERE}
+    ${refFilter}
+    ORDER BY wdrh.id::bigint DESC NULLS LAST
+    LIMIT 500`,
+    params,
+  );
+  return rows.map((r) => mapLegacyMartiniRow(r));
+}
+
+export async function countLegacyMartiniPending(
+  pool: Pool,
+  buyerReference?: string,
+): Promise<number> {
+  if (!(await legacyDollarHistoryAvailable(pool))) return 0;
+  const params: unknown[] = [];
+  const refFilter = legacyMartiniBuyerRefFilter(buyerReference, params);
+  const { rows } = await pool.query(
+    `SELECT count(*)::int AS c
+     FROM legacy_archive.webxl_dollars_received_history wdrh
+     LEFT JOIN legacy_archive.webxl_dollar_buyer wdb
+       ON btrim(wdb.id::text) = btrim(wdrh.buyer_reference::text)
+     WHERE ${LEGACY_MARTINI_PENDING_WHERE}
+     ${refFilter}`,
+    params,
+  );
+  return Number(rows[0]?.c ?? 0);
+}
+
+export async function fetchLegacyMartiniBuyerReferences(pool: Pool): Promise<string[]> {
+  if (!(await legacyDollarHistoryAvailable(pool))) return [];
+  const { rows } = await pool.query(
+    `SELECT DISTINCT coalesce(nullif(btrim(wdb.buyer_from::text), ''), 'N/A') AS buyer_reference
+     FROM legacy_archive.webxl_dollars_received_history wdrh
+     LEFT JOIN legacy_archive.webxl_dollar_buyer wdb
+       ON btrim(wdb.id::text) = btrim(wdrh.buyer_reference::text)
+     WHERE ${LEGACY_MARTINI_PENDING_WHERE}
+     ORDER BY 1 ASC`,
+  );
+  return rows.map((r) => String(r.buyer_reference));
+}
+
+/**
+ * Martini installment payments for Dollar Buying → View History (by payment date).
+ * Original buy rows use buy_date; installments use installment_date (old DRM parity).
+ */
+export async function fetchLegacyMartiniInstallmentHistoryRows(
+  pool: Pool,
+  startYmd: string | null,
+  endYmd: string | null,
+): Promise<Record<string, unknown>[]> {
+  const t = await pool.query(`
+    SELECT 1 FROM information_schema.tables
+    WHERE table_schema = 'legacy_archive'
+      AND table_name = 'webxl_dollars_received_history_installment'
+    LIMIT 1
+  `);
+  if (!t.rows.length) return [];
+
+  const { rows } = await pool.query(
+    `SELECT
+      'legacy-inst-' || i.id::text AS id,
+      NULL::text AS buyer_id,
+      u.name AS buyer_name,
+      u.name AS buyer_name_full,
+      COALESCE(NULLIF(btrim(db.buyer_from), ''), h.buyer_reference) AS buyer_reference,
+      NULLIF(h.buyer_reference_paypal_email, '') AS paypal_email,
+      NULL::text AS cheque_id,
+      NULL::text AS payment_method,
+      'Installment' AS type,
+      0::numeric AS dollar_amount,
+      COALESCE(
+        substring(regexp_replace(replace(h.dollar_rate, ',', ''), '[.]{2,}', '.', 'g') from '-?[0-9]+(?:[.][0-9]+)?')::numeric,
+        0
+      ) AS dollar_rate,
+      COALESCE(${NUM("i.installment_amount_pkr")}, 0) AS pkr_amount,
+      left(coalesce(nullif(btrim(i.installment_date::text), ''), i.created_at::text), 10) AS date,
+      coalesce(nullif(btrim(i.note), ''), 'Martini installment') AS detail,
+      coalesce(nullif(btrim(i.installment_status), ''), 'Installment') AS martini,
+      'legacy-installment' AS source
+     FROM legacy_archive.webxl_dollars_received_history_installment i
+     INNER JOIN legacy_archive.webxl_dollars_received_history h
+       ON h.id::text = btrim(i.history_id::text)
+     LEFT JOIN legacy_archive.webxl_user u
+       ON u._source_table = 'webxl_user' AND u._legacy_pk = h.buyer_main
+     LEFT JOIN legacy_archive.webxl_dollar_buyer db
+       ON db._source_table = 'webxl_dollar_buyer' AND db._legacy_pk = h.buyer_reference
+    WHERE ($1::text IS NULL OR left(coalesce(nullif(btrim(i.installment_date::text), ''), i.created_at::text), 10) >= $1)
+      AND ($2::text IS NULL OR left(coalesce(nullif(btrim(i.installment_date::text), ''), i.created_at::text), 10) <= $2)
+    ORDER BY left(coalesce(nullif(btrim(i.installment_date::text), ''), i.created_at::text), 10) DESC,
+             i.id::bigint DESC NULLS LAST`,
+    [startYmd, endYmd],
+  );
+  return rows as Record<string, unknown>[];
+}
+
+export async function fetchLegacyMartiniInstallments(pool: Pool, historyId: string) {
+  const t = await pool.query(`
+    SELECT 1 FROM information_schema.tables
+    WHERE table_schema = 'legacy_archive'
+      AND table_name = 'webxl_dollars_received_history_installment'
+    LIMIT 1
+  `);
+  if (!t.rows.length) return [];
+
+  const { rows } = await pool.query(
+    `SELECT
+      id::text,
+      ${NUM("installment_amount_pkr")} AS amount_pkr,
+      installment_status,
+      left(coalesce(nullif(btrim(installment_date::text), ''), created_at::text), 10) AS pay_date,
+      note,
+      image,
+      created_by
+    FROM legacy_archive.webxl_dollars_received_history_installment
+    WHERE history_id::text = btrim($1::text)
+    ORDER BY id::bigint ASC NULLS LAST`,
+    [historyId],
+  );
+
+  const creators = Array.from(
+    new Set(rows.map((r) => (r.created_by != null ? String(r.created_by).trim() : "")).filter(Boolean)),
+  );
+  let nameByLegacyUser: Record<string, string> = {};
+  if (creators.length) {
+    const { rows: users } = await pool.query(
+      `SELECT user_id::text AS id, name
+         FROM legacy_archive.webxl_user
+        WHERE user_id::text = ANY($1::text[])`,
+      [creators],
+    );
+    nameByLegacyUser = Object.fromEntries(users.map((u) => [String(u.id), String(u.name)]));
+  }
+
+  return rows.map((r) => {
+    const imageRaw = r.image != null ? String(r.image).trim() : "";
+    const imageUrl = imageRaw ? legacyMartiniInstallmentImageUrl(imageRaw) : null;
+    const createdBy = r.created_by != null ? String(r.created_by).trim() : "";
+    return {
+      amountPkr: Number(r.amount_pkr ?? 0),
+      status: r.installment_status != null ? String(r.installment_status) : "Installment",
+      note: r.note != null ? String(r.note) : null,
+      payDate: r.pay_date != null ? String(r.pay_date) : null,
+      imageUrl,
+      createdByUserId: createdBy || null,
+      createdByName: createdBy ? nameByLegacyUser[createdBy] || createdBy : "-",
+    };
+  });
+}
+
+async function nextLegacyMartiniInstallmentId(
+  client: import("pg").PoolClient,
+): Promise<string> {
+  const { rows } = await client.query(
+    `SELECT coalesce(
+       max(nullif(regexp_replace(coalesce(id, _legacy_pk), '[^0-9]', '', 'g'), '')::bigint),
+       0
+     ) + 1 AS n
+     FROM legacy_archive.webxl_dollars_received_history_installment`,
+  );
+  return String(rows[0]?.n ?? Date.now());
+}
+
+export async function recordLegacyMartiniPayment(
+  pool: Pool,
+  historyId: string,
+  opts: {
+    amountPkr: number;
+    status?: string | null;
+    note?: string | null;
+    payDate?: string | null;
+    imageUrl?: string | null;
+    createdBy: string | null;
+  },
+) {
+  const imageName =
+    opts.imageUrl != null && opts.imageUrl.trim()
+      ? opts.imageUrl.replace(/^.*\//, "")
+      : "";
+
+  return withPgTransactionFromPool(pool, async (client) => {
+    const { rows: mainRows } = await client.query(
+      `SELECT
+        buyer_reference_paypal_email,
+        ${NUM("pkr_amount")} AS pkr_amount,
+        ${NUM("acc_pay_pkr")} AS paid_pkr
+       FROM legacy_archive.webxl_dollars_received_history
+       WHERE id::text = btrim($1::text)
+       FOR UPDATE`,
+      [historyId],
+    );
+    if (!mainRows.length) throw new Error("NOT_FOUND");
+    const main = mainRows[0];
+    const totalPkr = Number(main.pkr_amount ?? 0);
+    const currentPaid = Number(main.paid_pkr ?? 0);
+    const remaining = totalPkr - currentPaid;
+    // The page shows whole rupees (515,470.96 → 515471): a payment that is over the
+    // remaining by less than 1 PKR is just that rounding, so settle it as the remaining.
+    if (opts.amountPkr - remaining > 0.01 && opts.amountPkr - remaining < 1 && remaining > 0) {
+      opts = { ...opts, amountPkr: Math.round(remaining * 100) / 100 };
+    }
+    if (opts.amountPkr - remaining > 0.01) {
+      throw new Error(`OVER_LIMIT:${remaining}`);
+    }
+
+    const status = opts.status?.trim() || "Installment";
+    const payDate = opts.payDate?.trim() || new Date().toISOString().slice(0, 10);
+    const paypal = String(main.buyer_reference_paypal_email ?? "");
+    const createdBy = opts.createdBy?.trim() || "system";
+    const installmentId = await nextLegacyMartiniInstallmentId(client);
+    const createdAt = new Date().toISOString().slice(0, 19).replace("T", " ");
+
+    await client.query(
+      `INSERT INTO legacy_archive.webxl_dollars_received_history_installment
+        (_legacy_pk, _legacy_pk_column, _ingested_at, id, history_id, buyer_reference_paypal_email,
+         installment_amount_pkr, installment_status, installment_date, created_at, note, image, created_by)
+       VALUES ($1, 'id', now(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [
+        installmentId,
+        historyId,
+        paypal,
+        String(opts.amountPkr),
+        status,
+        payDate,
+        createdAt,
+        opts.note || "",
+        imageName,
+        createdBy,
+      ],
+    );
+
+    const { rows: sumRows } = await client.query(
+      `SELECT coalesce(sum(${NUM("installment_amount_pkr")}), 0)::float AS paid
+       FROM legacy_archive.webxl_dollars_received_history_installment
+       WHERE history_id::text = btrim($1::text)`,
+      [historyId],
+    );
+    const newPaid = Number(sumRows[0]?.paid ?? 0);
+    const newRemaining = totalPkr - newPaid;
+    let finalStatus = status;
+    if (newRemaining <= 0.00001) finalStatus = "Paid";
+    else if (status === "Paid") finalStatus = "Installment";
+
+    await client.query(
+      `UPDATE legacy_archive.webxl_dollars_received_history
+       SET acc_pay_pkr = $2,
+           acc_pay_status = $3,
+           acc_pay_date = $4,
+           acc_user_pay_by = $5
+       WHERE id::text = btrim($1::text)`,
+      [historyId, String(newPaid), finalStatus, payDate, createdBy],
+    );
+
+    return {
+      totalPkr,
+      paidPkr: newPaid,
+      remainingPkr: newRemaining,
+      finalStatus,
+    };
+  });
+}
+
+/** Local transaction helper (avoids importing account-routes). */
+async function withPgTransactionFromPool<T>(
+  pool: Pool,
+  fn: (client: import("pg").PoolClient) => Promise<T>,
+): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await fn(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (e) {
+    await client.query("ROLLBACK");
+    throw e;
+  } finally {
+    client.release();
+  }
 }

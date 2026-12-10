@@ -65,7 +65,7 @@ export function TopBar({
 }: TopBarProps) {
   const { toast } = useToast();
   const myUserId = myUserIdFromToken();
-  const [period, setPeriod] = useState(() => sessionStorage.getItem("globalPeriod") || "TD");
+  const [period, setPeriod] = useState(() => sessionStorage.getItem("globalPeriod") || "OverAll");
 
   // Fetch RBAC data
   const { data: navData } = useQuery({
@@ -350,6 +350,7 @@ export function TopBar({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
+              <SelectItem value="OverAll">OverAll</SelectItem>
               <SelectItem value="TD">Today</SelectItem>
               <SelectItem value="WC">Weekly</SelectItem>
               <SelectItem value="MN">Monthly</SelectItem>

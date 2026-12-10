@@ -10,6 +10,10 @@ import { AuditLogService } from "./services/audit-log.service";
 import { changeTaskStatus } from "./services/pms-transition.service";
 import { insertItDomainSchema, insertItBackupSchema } from "@shared/schema";
 import { pool } from "../db";
+import { sqlDepartmentFamilyIn } from "@shared/project-department-variants";
+import { fetchLegacyItManagerPendingQueue } from "./services/it-manager-legacy-queue.service";
+
+const IT_PROJECT_SQL = sqlDepartmentFamilyIn("p.department_type", "it");
 
 // Phase 3 — servers/registries/hosting-packages previously used ad hoc
 // per-field `typeof` checks instead of Zod (unlike domains below, which
@@ -640,7 +644,7 @@ router.get("/projects", requireRole(...IT_READ_ROLES), async (req: Request, res:
        ) pd on true
        left join drm.customers c on c.id = p.customer_id
        left join drm.project_details pdet on pdet.project_id = p.id
-       where p.department_type = 'IT' and pd.status = $1
+       where ${IT_PROJECT_SQL} and pd.status = $1
        order by pd.created_at desc`,
       [status],
     );
@@ -648,6 +652,144 @@ router.get("/projects", requireRole(...IT_READ_ROLES), async (req: Request, res:
   } catch (error) {
     console.error("Error fetching IT projects:", error);
     res.status(500).json({ error: "Failed to fetch projects" });
+  }
+});
+
+// GET /api/it/projects/queue — IT Manager "Project Queue" (4 tabs), same
+// contract idea as GET /api/product-posting/manager/queue: every row carries
+// `bucket` (pending | approved | assigned) and `isDelay`.
+//   pending  : latest drm.project_documents row is PENDING (sales submitted,
+//              manager not yet verified) and no open task; plus old-DRM
+//              'verify Data' + mag_verify 0 projects (last 180 days).
+//   approved : latest document APPROVED and no open (non-Completed) task.
+//   assigned : at least one open (not Completed, not deleted) drm.tasks row.
+//   isDelay  : assigned and the earliest open due date is within 3 days or past.
+// Projects whose latest document was REJECTED (back with sales) or that have
+// no document and no open task are not listed. Sorted newest first by project
+// creation date (else last activity).
+router.get("/projects/queue", requireRole(...IT_READ_ROLES), async (_req: Request, res: Response) => {
+  try {
+    const { rows } = await pool.query(
+      `WITH base AS MATERIALIZED (
+         SELECT p.id
+           FROM drm.projects p
+          WHERE coalesce(p.is_deleted, false) = false
+            AND ${IT_PROJECT_SQL}
+            AND (
+              EXISTS (SELECT 1 FROM drm.project_documents d WHERE d.project_id = p.id)
+              OR EXISTS (
+                SELECT 1 FROM drm.tasks t
+                 WHERE t.project_id = p.id
+                   AND coalesce(t.is_deleted, false) = false
+                   AND t.status::text <> 'Completed'
+              )
+            )
+       )
+       SELECT
+         p.id AS "projectId",
+         p.name AS project,
+         COALESCE(c.company_name, p.name, 'Unknown') AS company,
+         COALESCE(
+           (SELECT mli.legacy_id FROM migration_meta.migration_legacy_ids mli
+             WHERE mli.modern_table = 'projects' AND mli.modern_id = p.id::text LIMIT 1),
+           NULLIF(p.project_number, '')
+         ) AS "projectNumber",
+         p.created_at AS "projectCreatedAt",
+         p.updated_at AS "updatedAt",
+         su.name AS "salesPerson",
+         ld.id AS "documentId",
+         ld.document_url AS "documentUrl",
+         ld.status AS "documentStatus",
+         ld.created_at AS "uploadedAt",
+         COALESCE((
+           SELECT json_agg(json_build_object('id', d.id, 'documentUrl', d.document_url, 'status', d.status, 'createdAt', d.created_at))
+             FROM (
+               SELECT d2.id, d2.document_url, d2.status, d2.created_at
+                 FROM drm.project_documents d2
+                WHERE d2.project_id = p.id
+                ORDER BY d2.created_at DESC NULLS LAST
+                LIMIT 5
+             ) d
+         ), '[]'::json) AS documents,
+         pdet.package_name AS "packageName",
+         pdet.minisite_url AS "minisiteUrl",
+         pdet.phone AS "phone",
+         pdet.mobile AS "mobile",
+         pdet.address AS "address",
+         pdet.reference AS "reference",
+         pdet.categories AS "categories",
+         pdet.detail_notes AS "detailNotes",
+         COALESCE(ot.open_tasks, 0) AS "openTasks",
+         ot.due_at AS "dueAt",
+         ot.assignee_names AS "assigneeName",
+         ot.last_task_at AS "lastTaskAt"
+       FROM base b
+       JOIN drm.projects p ON p.id = b.id
+       LEFT JOIN drm.customers c ON c.id = p.customer_id
+       LEFT JOIN drm.users su ON su.id = p.created_by
+       LEFT JOIN LATERAL (
+         SELECT pd2.id, pd2.document_url, pd2.status, pd2.created_at
+           FROM drm.project_documents pd2
+          WHERE pd2.project_id = p.id
+          ORDER BY pd2.created_at DESC NULLS LAST
+          LIMIT 1
+       ) ld ON true
+       LEFT JOIN LATERAL (
+         SELECT * FROM drm.project_details pd3 WHERE pd3.project_id = p.id LIMIT 1
+       ) pdet ON true
+       LEFT JOIN LATERAL (
+         SELECT count(*)::int AS open_tasks,
+                min(t.due_date) AS due_at,
+                max(t.created_at) AS last_task_at,
+                string_agg(DISTINCT COALESCE(u.full_name, u.name, u.username), ', ') AS assignee_names
+           FROM drm.tasks t
+           LEFT JOIN drm.users u ON u.id = t.assigned_to_user_id
+          WHERE t.project_id = p.id
+            AND coalesce(t.is_deleted, false) = false
+            AND t.status::text <> 'Completed'
+       ) ot ON true`,
+    );
+
+    const delayCutoff = Date.now() + 3 * 24 * 60 * 60 * 1000;
+    const data: any[] = [];
+    for (const r of rows as any[]) {
+      const docStatus = String(r.documentStatus || "").toUpperCase();
+      let bucket: "pending" | "approved" | "assigned" | null = null;
+      if (Number(r.openTasks || 0) > 0) bucket = "assigned";
+      else if (docStatus === "PENDING") bucket = "pending";
+      else if (docStatus === "APPROVED") bucket = "approved";
+      if (!bucket) continue;
+      const due = r.dueAt ? new Date(r.dueAt).getTime() : NaN;
+      data.push({
+        ...r,
+        openTasks: Number(r.openTasks || 0),
+        bucket,
+        isDelay: bucket === "assigned" && Number.isFinite(due) && due <= delayCutoff,
+        legacyReadOnly: false,
+      });
+    }
+
+    try {
+      const seen = new Set(data.map((d) => String(d.projectId)));
+      for (const l of await fetchLegacyItManagerPendingQueue()) {
+        if (seen.has(String(l.projectId))) continue;
+        seen.add(String(l.projectId));
+        data.push({ ...l, bucket: "pending", isDelay: false });
+      }
+    } catch (legacyErr) {
+      console.error("IT manager legacy pending queue failed (non-fatal):", legacyErr);
+    }
+
+    for (const d of data) {
+      const src = d.projectCreatedAt || d.lastTaskAt || d.uploadedAt || d.updatedAt;
+      d.sortAt = src ? new Date(src).toISOString() : null;
+    }
+    data.sort((a, b) => String(b.sortAt || "").localeCompare(String(a.sortAt || "")));
+
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error("Error fetching IT project queue:", error);
+    res.status(500).json({ error: "Failed to fetch project queue" });
   }
 });
 

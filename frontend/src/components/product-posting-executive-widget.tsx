@@ -7,6 +7,7 @@ import {
     Users, RefreshCw, Tag, CheckCircle2, ChevronRight,
     Clock, FileText, Play, List, Calendar, Briefcase, Activity, Settings, Eye
 } from "lucide-react";
+import { ProjectDocsButton } from "@/components/project-docs-button";
 import { cn } from "@/lib/utils";
 import {
     Select,
@@ -55,9 +56,12 @@ export function ProductPostingExecutiveWidget() {
     const [, setLocation] = useLocation();
     const { toast } = useToast();
     const [assignedTab, setAssignedTab] = useState<"today" | "waiting" | "complete">("today");
+    const [assignedPage, setAssignedPage] = useState(1);
+    const ASSIGNED_PAGE_SIZE = 10;
+    useEffect(() => { setAssignedPage(1); }, [assignedTab]);
     const [activityPeriod, setActivityPeriod] = useState("TD");
     const [dailyReportPeriod, setDailyReportPeriod] = useState("daily");
-    const [topSellingPeriod, setTopSellingPeriod] = useState("LD");
+    const [topSellingPeriod, setTopSellingPeriod] = useState("OverAll");
     const [linkDialogOpen, setLinkDialogOpen] = useState(false);
     const [overtimeDialogOpen, setOvertimeDialogOpen] = useState(false);
     const [selectedTask, setSelectedTask] = useState<any>(null);
@@ -90,6 +94,11 @@ export function ProductPostingExecutiveWidget() {
             const res = await apiRequest("GET", `/api/dashboard/activities?period=${activityPeriod}`);
             return res.json();
         }
+    });
+
+    const { data: meData } = useQuery<{ id?: string; userId?: string }>({
+        queryKey: ["/api/auth/me"],
+        queryFn: () => apiRequest("GET", "/api/auth/me").then((r) => r.json()),
     });
 
     const { data: pmsStats } = useQuery({
@@ -231,6 +240,20 @@ export function ProductPostingExecutiveWidget() {
         .filter(isExecutiveDone)
         .sort((a: any, b: any) => new Date(b.completedAt || 0).getTime() - new Date(a.completedAt || 0).getTime());
     const assignedRows = assignedTab === "today" ? todayTasks : assignedTab === "waiting" ? waitingTasks : completeTasks;
+    // First load: if nothing was assigned today, open the first tab that has the user's records.
+    const [assignedTabAuto, setAssignedTabAuto] = useState(false);
+    useEffect(() => {
+        if (assignedTabAuto || !myTasksData) return;
+        setAssignedTabAuto(true);
+        if (todayTasks.length === 0) {
+            if (waitingTasks.length > 0) setAssignedTab("waiting");
+            else if (completeTasks.length > 0) setAssignedTab("complete");
+        }
+    }, [myTasksData, assignedTabAuto, todayTasks.length, waitingTasks.length, completeTasks.length]);
+    const assignedTotalPages = Math.max(1, Math.ceil(assignedRows.length / ASSIGNED_PAGE_SIZE));
+    const safeAssignedPage = Math.min(assignedPage, assignedTotalPages);
+    const assignedOffset = (safeAssignedPage - 1) * ASSIGNED_PAGE_SIZE;
+    const pagedAssignedRows = assignedRows.slice(assignedOffset, assignedOffset + ASSIGNED_PAGE_SIZE);
     const statusLabel = (t: any) =>
         t.status === "READY_FOR_QA" ? "Submitted" : t.status === "ToDo" ? "Pending" : t.status === "InProgress" ? "Running" : (t.phaseLabel || t.status || "Active");
 
@@ -241,17 +264,22 @@ export function ProductPostingExecutiveWidget() {
 
     const dailyRows = hodDailyReport?.data || [];
 
+    const myActivityRow = activitiesData?.data?.rows?.find(
+        (r: any) => String(r.userId) === String(meData?.id),
+    ) ?? activitiesData?.data?.rows?.[0];
+    const defaultCopy = activitiesData?.data?.defaultTargets?.copy ?? 90;
+    const defaultNew = activitiesData?.data?.defaultTargets?.new ?? 10;
     const activitiesRows = [
         {
             method: "Copy Product",
-            target: activitiesData?.data?.rows?.[0]?.methods?.copy?.target || 0,
-            done: activitiesData?.data?.rows?.[0]?.methods?.copy?.done || 0,
-            time: activitiesData?.data?.rows?.[0]?.totals?.timeMinutes || 0,
+            target: myActivityRow?.methods?.copy?.target ?? defaultCopy,
+            done: myActivityRow?.methods?.copy?.done ?? 0,
+            time: myActivityRow?.totals?.timeMinutes ?? 0,
         },
         {
             method: "New Product",
-            target: activitiesData?.data?.rows?.[0]?.methods?.new?.target || 0,
-            done: activitiesData?.data?.rows?.[0]?.methods?.new?.done || 0,
+            target: myActivityRow?.methods?.new?.target ?? defaultNew,
+            done: myActivityRow?.methods?.new?.done ?? 0,
             time: 0,
         },
     ];
@@ -271,10 +299,11 @@ export function ProductPostingExecutiveWidget() {
                     <div className="flex items-center justify-between mb-3">
                         <h2 className="text-[14px] font-bold text-gray-800 dark:text-zinc-100">Top Selling</h2>
                         <Select value={topSellingPeriod} onValueChange={setTopSellingPeriod}>
-                            <SelectTrigger className="w-20 h-7 text-[12px]">
+                            <SelectTrigger className="w-24 h-7 text-[12px]">
                                 <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
+                                <SelectItem value="OverAll">OverAll</SelectItem>
                                 <SelectItem value="LD">LD</SelectItem>
                                 <SelectItem value="TD">TD</SelectItem>
                                 <SelectItem value="WC">WC</SelectItem>
@@ -336,9 +365,9 @@ export function ProductPostingExecutiveWidget() {
                                         </td>
                                     </tr>
                                 ) : (
-                                    assignedRows.map((task: any, i: number) => (
+                                    pagedAssignedRows.map((task: any, i: number) => (
                                         <tr key={task.id} className="border-b hover:bg-gray-50 transition-colors dark:hover:bg-zinc-800">
-                                            <td className="px-4 py-2.5 text-gray-500 dark:text-zinc-400">{i + 1}</td>
+                                            <td className="px-4 py-2.5 text-gray-500 dark:text-zinc-400">{assignedOffset + i + 1}</td>
                                             <td className="px-4 py-2.5 font-medium text-gray-700 dark:text-zinc-400">{task.companyName || task.workSpace || "N/A"}</td>
                                             <td className="px-4 py-2.5 text-gray-600 dark:text-zinc-300">{task.title || task.name || "—"}</td>
                                             <td className="px-4 py-2.5">
@@ -359,6 +388,7 @@ export function ProductPostingExecutiveWidget() {
                                             </td>
                                             <td className="px-4 py-2.5">
                                                 <div className="flex items-center justify-end gap-2">
+                                                    <ProjectDocsButton projectId={task.projectId} title={task.companyName || task.workSpace} />
                                                     <Button
                                                         variant="ghost"
                                                         size="icon"
@@ -375,6 +405,22 @@ export function ProductPostingExecutiveWidget() {
                             </tbody>
                         </table>
                     </div>
+                    {assignedRows.length > ASSIGNED_PAGE_SIZE && (
+                        <div className="flex flex-col sm:flex-row items-center justify-between gap-3 px-4 py-3 border-t">
+                            <span className="text-[11px] font-medium text-muted-foreground">
+                                Showing {assignedOffset + 1} to {Math.min(assignedOffset + ASSIGNED_PAGE_SIZE, assignedRows.length)} of {assignedRows.length}
+                            </span>
+                            <div className="flex items-center gap-2">
+                                <Button variant="outline" size="sm" className="h-7 text-[11px] px-3" disabled={safeAssignedPage <= 1} onClick={() => setAssignedPage(Math.max(1, safeAssignedPage - 1))}>
+                                    Previous
+                                </Button>
+                                <span className="text-[11px] font-medium px-1">Page {safeAssignedPage} of {assignedTotalPages}</span>
+                                <Button variant="outline" size="sm" className="h-7 text-[11px] px-3" disabled={safeAssignedPage >= assignedTotalPages} onClick={() => setAssignedPage(Math.min(assignedTotalPages, safeAssignedPage + 1))}>
+                                    Next
+                                </Button>
+                            </div>
+                        </div>
+                    )}
                 </div>
 
                 {/* Daily Report */}

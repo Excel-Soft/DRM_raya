@@ -3,6 +3,7 @@ import {
   formatPkr,
   invoiceMinimumProjectPkr,
   meetsInvoiceProjectThreshold,
+  resolveInvoiceTotalPkr,
 } from "@shared/invoice-project-threshold";
 import { WORKFLOW_ENTITY_TYPES } from "@shared/gm-sales-constants";
 import { NotificationService } from "./notification-service";
@@ -52,14 +53,14 @@ async function loadStandardInvoiceFinancials(invoiceId: string): Promise<Invoice
   const row = rows[0];
   if (!row) return null;
   const rate = Number(row.dollarRate) || 280;
-  let totalPkr = 0;
-  if (row.pkrTotal != null && row.pkrTotal !== "") {
-    totalPkr = Math.max(0, Math.round(Number(row.pkrTotal)));
-  } else if (String(row.currency || "").toUpperCase() === "PKR") {
-    totalPkr = Math.max(0, Math.round(Number(row.total || 0)));
-  } else {
-    totalPkr = Math.max(0, Math.round(Number(row.total || 0) * rate));
-  }
+  const totalPkr = resolveInvoiceTotalPkr({
+    pkrTotal: row.pkrTotal,
+    total: row.total,
+    grandTotal: row.total,
+    dollarRate: rate,
+    currency: row.currency,
+    invoiceNumber: row.invoiceNumber,
+  });
   const paidPkr = await sumInvoicePaidPkr(invoiceId, rate);
   return {
     invoiceId,

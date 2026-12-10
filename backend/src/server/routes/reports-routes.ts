@@ -2624,7 +2624,8 @@ export async function getGmSystemLegacyReport(
   const abPay = Boolean(filters.abPayDate);
   const usePagination = !qWise && !abPay;
   const page = Math.max(1, filters.page ?? 1);
-  const pageSize = Math.min(100, Math.max(5, filters.pageSize ?? 25));
+  // The route already caps the on-screen page at 100; exportAll asks for up to 50,000 rows.
+  const pageSize = Math.min(50_000, Math.max(5, filters.pageSize ?? 25));
   const legacyLimit = usePagination ? pageSize : 50_000;
   const legacyOffset = usePagination ? (page - 1) * pageSize : 0;
   const typeLabel = filters.type && filters.type !== "all" ? filters.type : null;
@@ -2730,9 +2731,9 @@ export async function getGmSystemLegacyReport(
       `WITH ${GM_LEGACY_FILTERED_CTE},
        stats AS (
          SELECT COUNT(*)::int AS total,
-                COALESCE(SUM(CASE WHEN trim(discount) ~ '^-?[0-9.]+$' THEN trim(discount)::numeric ELSE 0 END), 0)::text AS discount_sum,
-                COALESCE(SUM(CASE WHEN trim(extra_discount) ~ '^-?[0-9.]+$' THEN trim(extra_discount)::numeric ELSE 0 END), 0)::text AS extra_sum,
-                COALESCE(SUM(CASE WHEN trim(amount) ~ '^-?[0-9.]+$' THEN trim(amount)::numeric ELSE 0 END), 0)::text AS amount_sum
+                COALESCE(SUM(CASE WHEN trim(discount) ~ '^-?[0-9]+([.][0-9]*)?' THEN substring(trim(discount) from '^-?[0-9]+(?:[.][0-9]*)?')::numeric ELSE 0 END), 0)::text AS discount_sum,
+                COALESCE(SUM(CASE WHEN trim(extra_discount) ~ '^-?[0-9]+([.][0-9]*)?' THEN substring(trim(extra_discount) from '^-?[0-9]+(?:[.][0-9]*)?')::numeric ELSE 0 END), 0)::text AS extra_sum,
+                COALESCE(SUM(CASE WHEN trim(amount) ~ '^-?[0-9]+([.][0-9]*)?' THEN substring(trim(amount) from '^-?[0-9]+(?:[.][0-9]*)?')::numeric ELSE 0 END), 0)::text AS amount_sum
            FROM filtered
        ),
        page_slice AS (
@@ -4389,8 +4390,11 @@ router.get("/reports/:type", async (req, res, next) => {
         if (req.query.gmSystem === "1") {
           const q = req.query as Record<string, unknown>;
           const str = (k: string) => (typeof q[k] === "string" && q[k] !== "" ? (q[k] as string) : null);
-          const page = Math.max(1, Number(req.query.page) || 1);
-          const pageSize = Math.min(100, Math.max(5, Number(req.query.pageSize) || Number(req.query.limit) || 25));
+          const exportAll = q.exportAll === "true";
+          const page = exportAll ? 1 : Math.max(1, Number(req.query.page) || 1);
+          const pageSize = exportAll
+            ? 50_000
+            : Math.min(100, Math.max(5, Number(req.query.pageSize) || Number(req.query.limit) || 25));
           report = await getGmSystemLegacyReport(filterUserIds, fromDate, toDate, {
             city: str("city"),
             pkg: str("package"),

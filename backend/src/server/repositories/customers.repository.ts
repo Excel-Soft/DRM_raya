@@ -760,27 +760,34 @@ export class CustomersRepositoryExtended extends CustomersRepository {
   async create(data: Partial<InsertCustomer>, userId: string): Promise<Customer> {
     const requiredCompany = data.companyName ?? (data as any).company ?? undefined;
     const requiredAccount = data.accountName ?? (data as any).accountHolderName ?? (data as any).accountHolder ?? undefined;
-    const requiredPhone = data.phone ?? undefined;
-    const requiredEmail = data.email ?? undefined;
-    const requiredRegion = data.region ?? (data as any).region ?? undefined;
+    const requiredEmail = data.email?.trim?.() ?? undefined;
+    const mobileRaw =
+      (data as any).mobile?.trim?.() ||
+      ((data as any).mobiles?.[0] ? String((data as any).mobiles[0]).trim() : "");
+    // Old DRM: Contact No is optional; Mobile alone is enough to create the lead.
+    const phoneForDb = (data.phone?.trim?.() || mobileRaw || "").trim();
+    const regionForDb = (data.region ?? (data as any).region ?? "").toString().trim();
 
-    if (!requiredCompany || !requiredAccount || !requiredPhone || !requiredEmail || !requiredRegion) {
+    if (!requiredCompany || !requiredAccount || !requiredEmail || !phoneForDb) {
       throw new Error("Missing required customer fields");
     }
 
     // Derived here (not trusted from callers) so the phone_normalized unique
     // index actually catches duplicates for every creation path, not just the
     // ones that happen to pass it explicitly.
-    const phoneNormalized = (data as any).phoneNormalized || String(requiredPhone).replace(/\D/g, "") || null;
+    const phoneNormalized =
+      (data as any).phoneNormalized ||
+      (phoneForDb ? String(phoneForDb).replace(/\D/g, "") : null) ||
+      null;
 
     return db.transaction(async (tx) => {
       const [customer] = await tx.insert(customers).values({
         companyName: requiredCompany,
         accountName: requiredAccount,
         email: requiredEmail,
-        phone: requiredPhone,
+        phone: phoneForDb,
         phoneNormalized,
-        region: requiredRegion,
+        region: regionForDb,
         grade: data.grade ?? "C",
         status: (data as any).status ?? "New",
         ntn: (data as any).ntn ?? null,

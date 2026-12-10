@@ -8,8 +8,22 @@ import { projectsRepository } from "../repositories/projects.repository";
 import { tasksRepository } from "../repositories/tasks.repository";
 import { taskStatusHistoryRepository } from "../repositories/task-status-history.repository";
 import { insertTaskSchema } from "@shared/schema";
-import { getStatsPeriodRange } from "./pms-routes";
+import {
+    getStatsPeriodRange,
+    LEGACY_ASSIGN_CHANGING_SQL,
+    LEGACY_ASSIGN_COMPLETED_SQL,
+} from "./pms-routes";
+import {
+    fetchLegacyPpManagerVerificationQueue,
+    fetchLegacyPpManagerAssignedQueue,
+    fetchLegacyPpManagerApprovedQueue,
+    fetchLegacyPpLinksSummary,
+    LEGACY_LINK_IS_REJECTED_SQL,
+    LEGACY_LINK_STATUS_SQL,
+} from "./services/pp-manager-legacy-queue.service";
+import { DEFAULT_TTL_MS, invalidatePpLegacyCache, withPpLegacyCache } from "./services/pp-legacy-cache";
 import { sqlDepartmentFamilyIn } from "@shared/project-department-variants";
+import { canonicalRoleKey } from "@shared/legacy-role-keys";
 
 const router = Router();
 
@@ -70,6 +84,11 @@ const PRODUCT_POSTING_DEPARTMENT_TYPES_SQL = sqlDepartmentFamilyIn(
 router.get("/manager/links/summary", async (req: any, res: any) => {
     try {
         if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+        const mode = String(req.query.mode || "qa") === "reject" ? "reject" : "qa";
+        const limit = Math.min(200, Math.max(10, Number(req.query.limit) || 50));
+        const legacyRows = await fetchLegacyPpLinksSummary(mode, limit);
+
+        // New-app-only rows (no legacy open assign): keep task_files path for tasks created after go-live.
         await ensureLinkQaColumns();
         const { rows } = await pool.query(`
             select t.id as "taskId", t.notes as "taskNotes",
@@ -87,14 +106,15 @@ router.get("/manager/links/summary", async (req: any, res: any) => {
               left join drm.users u on u.id = f.uploaded_by_user_id
              where ${PRODUCT_POSTING_DEPARTMENT_TYPES_SQL}
                and f.file_url is null and f.description is not null and f.description <> ''
+               and not exists (
+                 select 1 from migration_meta.migration_legacy_ids ml
+                  where ml.modern_table = 'projects' and ml.modern_id = p.id::text
+               )
              group by t.id, t.notes, p.id, p.name, c.company_name, f.uploaded_by_user_id, u.full_name, u.name, u.username
-        `);
+             limit $1
+        `, [limit]);
 
-        const mapped = rows.map((r) => {
-            // notes is a plain text column holding a JSON blob (duration/links)
-            // set at assign-task time — not always valid JSON (older tasks may
-            // hold free-text notes instead), so parse defensively rather than
-            // casting in SQL (an invalid ::jsonb cast would fail the whole query).
+        const modernMapped = rows.map((r) => {
             let requiredQty = 0;
             try { requiredQty = Number(JSON.parse(r.taskNotes || "{}")?.links) || 0; } catch { /* not JSON */ }
             return {
@@ -110,13 +130,48 @@ router.get("/manager/links/summary", async (req: any, res: any) => {
                 rejectedQty: r.rejectedQty,
             };
         });
+        const modernFiltered = mode === "reject"
+            ? modernMapped.filter((r) => r.rejectedQty > 0)
+            : modernMapped.filter((r) => r.unsentQty > 0);
 
-        const mode = String(req.query.mode || "qa");
-        const data = mode === "reject" ? mapped.filter((r) => r.rejectedQty > 0) : mapped.filter((r) => r.unsentQty > 0);
-        res.json({ success: true, data });
+        res.json({ success: true, data: [...legacyRows, ...modernFiltered] });
     } catch (error) {
         console.error("Error fetching links summary:", error);
         res.status(500).json({ error: "Failed to fetch links summary" });
+    }
+});
+
+// Legacy webxl_task_links list for "View Links" on migrated PP rows.
+router.get("/manager/links/by-legacy/:proId/:userId", async (req: any, res: any) => {
+    try {
+        if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+        const proId = String(req.params.proId || "").trim();
+        const userId = String(req.params.userId || "").trim();
+        if (!proId || !userId) return res.status(400).json({ error: "Invalid legacy link scope" });
+        const mode = String(req.query.mode || "").toLowerCase();
+        const rejectOnly = mode === "reject" || mode === "rejected";
+
+        const { rows } = await pool.query(
+            `
+            SELECT coalesce(nullif(btrim(l.id), ''), l._legacy_pk::text) AS id,
+                   coalesce(nullif(btrim(l.link), ''), nullif(btrim(l.detail), '')) AS link,
+                   NULLIF(btrim(l.create_at), '')::timestamptz AS "createdAt",
+                   coalesce(nullif(btrim(l.qa_com), ''), nullif(btrim(l.note), '')) AS "qaComment",
+                   l.qa_reject_image AS "qaRejectImageUrl",
+                   ${LEGACY_LINK_STATUS_SQL} AS status
+              FROM legacy_archive.webxl_task_links l
+             WHERE btrim(l.pro_id) = $1 AND btrim(l.user_id) = $2
+               AND coalesce(nullif(btrim(l.link), ''), nullif(btrim(l.detail), '')) IS NOT NULL
+               ${rejectOnly ? `AND ${LEGACY_LINK_IS_REJECTED_SQL}` : ""}
+             ORDER BY l._legacy_pk::bigint ASC
+             LIMIT 500
+            `,
+            [proId, userId],
+        );
+        res.json({ success: true, data: rows });
+    } catch (error) {
+        console.error("Error fetching legacy links:", error);
+        res.status(500).json({ error: "Failed to fetch legacy links" });
     }
 });
 
@@ -126,7 +181,15 @@ router.get("/manager/links/summary", async (req: any, res: any) => {
 router.get("/manager/links/by-task/:taskId", async (req: any, res: any) => {
     try {
         if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+        const taskId = String(req.params.taskId || "");
+        if (taskId.startsWith("legacy-links-")) {
+            return res.status(400).json({
+                error: "Use legacy link endpoint",
+                message: "This row is from legacy data; open with legacy pro/user ids.",
+            });
+        }
         await ensureLinkQaColumns();
+        const rejectOnly = ["reject", "rejected"].includes(String(req.query.mode || "").toLowerCase());
         const { rows } = await pool.query(`
             select f.id, f.description as link, f.send_to_qa as "sendToQa", f.qa_status as "qaStatus",
                    f.qa_comment as "qaComment", f.qa_reject_image_url as "qaRejectImageUrl",
@@ -137,16 +200,25 @@ router.get("/manager/links/by-task/:taskId", async (req: any, res: any) => {
              where f.task_id = $1
                and ${PRODUCT_POSTING_DEPARTMENT_TYPES_SQL}
                and f.file_url is null and f.description is not null and f.description <> ''
+               ${rejectOnly ? `and lower(coalesce(f.qa_status, '')) = 'rejected'` : ""}
              order by f.created_at asc
         `, [req.params.taskId]);
 
+        const norm = (v: string | null | undefined) => String(v ?? "").toLowerCase();
         const data = rows.map((r) => ({
             id: r.id,
             link: r.link,
             createdAt: r.createdAt,
             qaComment: r.qaComment,
             qaRejectImageUrl: r.qaRejectImageUrl,
-            status: r.qaStatus === "approved" ? "approved" : r.qaStatus === "rejected" ? "rejected" : r.sendToQa ? "pending_qa" : "unsent",
+            status:
+                norm(r.qaStatus) === "approved"
+                    ? "approved"
+                    : norm(r.qaStatus) === "rejected"
+                      ? "rejected"
+                      : r.sendToQa
+                        ? "pending_qa"
+                        : "unsent",
         }));
         res.json({ success: true, data });
     } catch (error) {
@@ -169,6 +241,7 @@ router.post("/manager/links/send-to-qa", async (req: any, res: any) => {
              returning id`,
             [linkIds],
         );
+        invalidatePpLegacyCache("pp-links-summary");
         res.json({ success: true, sent: result.rowCount });
     } catch (error) {
         console.error("Error sending links to QA:", error);
@@ -195,6 +268,7 @@ router.post("/manager/links/:id/resubmit", async (req: any, res: any) => {
             [req.params.id, newLink],
         );
         if (result.rowCount === 0) return res.status(404).json({ error: "Rejected link not found" });
+        invalidatePpLegacyCache("pp-links-summary");
         res.json({ success: true });
     } catch (error) {
         console.error("Error resubmitting link:", error);
@@ -627,6 +701,87 @@ router.get("/manager/daily-submissions", async (req: any, res: any) => {
     }
 });
 
+type PpQueueInvoiceInfo = { createdAt: string | null; invoiceNumber: string | null; invoiceDate: string | null; productQty: number | null; salesPerson: string | null };
+
+const PP_PENDING_PHASES = new Set(["PENDING_PROJECT", "PROJECT_CREATED", "DATA_VERIFY", "VERIFICATION_PENDING", "VERIFICATION_REVIEW", ""]);
+
+const UUID_RX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Per project: its creation date, and the invoice it was made from with the product quantity.
+ * New projects use their own product_posting_invoices row. Old-DRM projects have no invoice id, so
+ * (as in old DRM) the invoice is the latest one of the same company whose item is the project's
+ * service, created before the project. Old posting invoices usually keep the product count in the
+ * detail ("product posting 300 per month") with qty 1, so that number wins over unit_price x qty.
+ * legacy_archive is read only.
+ */
+async function fetchPpQueueInvoiceInfo(projectIds: string[]): Promise<Map<string, PpQueueInvoiceInfo>> {
+    const ids = Array.from(new Set(projectIds.filter((id) => UUID_RX.test(id)))).sort();
+    const out = new Map<string, PpQueueInvoiceInfo>();
+    if (!ids.length) return out;
+    const base = await pool.query(
+        `SELECT DISTINCT ON (p.id) p.id::text AS id, p.created_at,
+                (SELECT u.name FROM drm.users u WHERE u.id = p.created_by) AS sales_person,
+                btrim(m.legacy_id) AS pro_id, ppi.invoice_number, ppi.created_at AS inv_created
+           FROM drm.projects p
+           LEFT JOIN migration_meta.migration_legacy_ids m
+             ON m.modern_table = 'projects' AND m.modern_id = p.id::text
+           LEFT JOIN drm.product_posting_invoices ppi ON ppi.id = p.invoice_id
+          WHERE p.id = ANY($1::uuid[])
+          ORDER BY p.id, m.legacy_id`,
+        [ids],
+    );
+    const proIds = Array.from(new Set(base.rows.map((r: any) => String(r.pro_id || "")).filter(Boolean))).sort();
+    const legacy = proIds.length
+        ? await withPpLegacyCache(`pp-queue-invoice:${proIds.join(",")}`, DEFAULT_TTL_MS, async () => {
+            const { rows } = await pool.query(
+                `WITH pr AS MATERIALIZED (
+                   SELECT DISTINCT ON (btrim(cp.pro_id)) btrim(cp.pro_id) AS pro, btrim(cp.com_id) AS com,
+                          lower(btrim(cp.project)) AS proj, btrim(cp.create_data) AS created
+                     FROM legacy_archive.webxl_create_project cp
+                    WHERE cp._source_table = 'webxl_create_project' AND btrim(cp.pro_id) = ANY($1::text[])
+                    ORDER BY btrim(cp.pro_id), cp._legacy_pk::bigint DESC
+                 ), inv AS MATERIALIZED (
+                   SELECT btrim(i.com_id) AS com, btrim(i.invoice_id) AS invoice_id, btrim(i.create_date) AS inv_date,
+                          lower(btrim(it.item)) AS item, it.detail, btrim(it.unit_price) AS unit_price, btrim(it.qty) AS qty
+                     FROM legacy_archive.webxl_invoice i
+                     JOIN legacy_archive.webxl_invoice_item it
+                       ON btrim(it.invoice_id) = btrim(i.invoice_id) AND it._source_table = 'webxl_invoice_item'
+                    WHERE i._source_table = 'webxl_invoice' AND btrim(i.com_id) IN (SELECT com FROM pr)
+                 )
+                 SELECT pr.pro, m.invoice_id, m.inv_date,
+                        coalesce(
+                          substring(m.detail from '(?i)posting\\s*([0-9]+)')::int,
+                          CASE WHEN m.unit_price ~ '^[0-9]+([.][0-9]+)?$' AND m.qty ~ '^[0-9]+$'
+                               THEN round(m.unit_price::numeric * m.qty::numeric)::int END,
+                          CASE WHEN m.qty ~ '^[0-9]+$' THEN m.qty::int END
+                        ) AS product_qty
+                   FROM pr
+                   LEFT JOIN LATERAL (
+                     SELECT inv.* FROM inv
+                      WHERE inv.com = pr.com AND inv.item = pr.proj
+                      ORDER BY (inv.inv_date <= pr.created) DESC, inv.inv_date DESC
+                      LIMIT 1
+                   ) m ON true`,
+                [proIds],
+            );
+            return rows;
+        })
+        : [];
+    const byPro = new Map<string, any>(legacy.map((r: any) => [String(r.pro), r]));
+    for (const r of base.rows as any[]) {
+        const l = r.pro_id ? byPro.get(String(r.pro_id)) : undefined;
+        out.set(String(r.id), {
+            createdAt: r.created_at ? new Date(r.created_at).toISOString() : null,
+            invoiceNumber: r.invoice_number || l?.invoice_id || null,
+            invoiceDate: r.inv_created ? new Date(r.inv_created).toISOString() : (l?.inv_date || null),
+            productQty: l?.product_qty != null ? Number(l.product_qty) : null,
+            salesPerson: r.sales_person || null,
+        });
+    }
+    return out;
+}
+
 // GET /api/product-posting/manager/queue
 router.get("/manager/queue", async (req: any, res: any) => {
     try {
@@ -647,21 +802,38 @@ router.get("/manager/queue", async (req: any, res: any) => {
                     NULLIF(p.project_number, '')
                 ) as project_number, p.department_type as department_type,
                 i.project_name as invoice_project_name,
+                p.created_at as project_created_at,
+                (SELECT u.name FROM drm.users u WHERE u.id = p.created_by) as sales_person,
+                ot.open_tasks, ot.due_at, ot.assignee_names,
                 COALESCE((
-                    SELECT json_agg(json_build_object('id', d.id, 'documentUrl', d.document_url)) 
-                    FROM drm.project_documents d 
-                    WHERE d.project_id = w.project_id
+                    SELECT json_agg(json_build_object('id', d.id, 'documentUrl', d.document_url))
+                    FROM (
+                      SELECT d2.id, d2.document_url
+                        FROM drm.project_documents d2
+                       WHERE d2.project_id = w.project_id
+                       ORDER BY d2.created_at DESC NULLS LAST
+                       LIMIT 3
+                    ) d
                 ), '[]'::json) as documents
             FROM drm.product_posting_workflows w
             JOIN drm.projects p ON p.id = w.project_id
             LEFT JOIN drm.customers c ON c.id = p.customer_id
             LEFT JOIN drm.product_posting_invoices i ON i.id = p.invoice_id
+            LEFT JOIN LATERAL (
+                SELECT count(*)::int AS open_tasks, min(t.due_date) AS due_at,
+                       string_agg(DISTINCT u.name, ', ') AS assignee_names
+                  FROM drm.tasks t
+                  LEFT JOIN drm.users u ON u.id = t.assigned_to_user_id
+                 WHERE t.project_id = p.id
+                   AND coalesce(t.is_deleted, false) = false
+                   AND t.status::text <> 'Completed'
+            ) ot ON true
             WHERE ${PRODUCT_POSTING_DEPARTMENT_TYPES_SQL}
             ORDER BY w.updated_at DESC
         `);
 
         // Format data to match frontend expectations
-        const data = rows.map(row => ({
+        const workflowData = rows.map(row => ({
             workflowId: row.workflow_id,
             currentPhase: row.currentPhase || "PENDING_PROJECT",
             phaseLabel: row.currentPhase ? row.currentPhase.replace(/_/g, ' ') : "PENDING PROJECT",
@@ -674,6 +846,10 @@ router.get("/manager/queue", async (req: any, res: any) => {
             overtimeExceededBy: 0, // Calculate this properly if needed based on duration
             documents: row.documents || [],
             invoiceProjectName: row.invoice_project_name,
+            salesPerson: row.sales_person || null,
+            openTasks: Number(row.open_tasks || 0),
+            assigneeName: row.assignee_names || null,
+            dueAt: row.due_at || null,
             project: {
                 id: row.project_id,
                 name: row.project_name,
@@ -683,7 +859,65 @@ router.get("/manager/queue", async (req: any, res: any) => {
             }
         }));
 
-        return res.json({ success: true, data });
+        const [legacyVerify, legacyAssigned, legacyApproved] = await Promise.all([
+            fetchLegacyPpManagerVerificationQueue(),
+            fetchLegacyPpManagerAssignedQueue(),
+            fetchLegacyPpManagerApprovedQueue(),
+        ]);
+        const seenProjectIds = new Set(workflowData.map((d: any) => String(d.project.id)));
+        const addLegacy = (list: any[]) => list.filter((d: any) => {
+            const id = String(d.project.id);
+            if (seenProjectIds.has(id)) return false;
+            seenProjectIds.add(id);
+            return true;
+        });
+        // Order matters: a project with open work is "assigned", not "approved".
+        const merged: any[] = [
+            ...workflowData,
+            ...addLegacy(legacyVerify),
+            ...addLegacy(legacyAssigned),
+            ...addLegacy(legacyApproved),
+        ];
+
+        // Creation date, invoice number and product quantity for each row (best-effort).
+        try {
+            const info = await fetchPpQueueInvoiceInfo(merged.map((d: any) => String(d?.project?.id || "")));
+            for (const d of merged as any[]) {
+                const x = info.get(String(d?.project?.id || ""));
+                if (!x) continue;
+                d.projectCreatedAt = x.createdAt;
+                d.invoiceNumber = x.invoiceNumber;
+                d.invoiceDate = x.invoiceDate;
+                d.productQty = x.productQty;
+                if (!d.salesPerson) d.salesPerson = x.salesPerson;
+            }
+        } catch (infoErr) {
+            console.error("PP manager queue invoice info failed (non-fatal):", infoErr);
+        }
+
+        // Tabs: pending (sales submitted, manager not verified) / approved (verified, no open work) /
+        // assigned (open executive work). Delay = open work due within 3 days or already overdue.
+        const delayCutoff = Date.now() + 3 * 24 * 60 * 60 * 1000;
+        for (const d of merged) {
+            const phase = String(d.currentPhase || "");
+            const hasDocs = Array.isArray(d.documents) && d.documents.some((x: any) => x?.documentUrl);
+            let bucket: "pending" | "approved" | "assigned" | null;
+            if (phase === "LEGACY_VERIFY_DATA") bucket = "pending";
+            else if (phase === "LEGACY_ASSIGNED") bucket = "assigned";
+            else if (phase === "LEGACY_APPROVED") bucket = "approved";
+            else if (Number(d.openTasks || 0) > 0) bucket = "assigned";
+            else if (phase === "RETURNED_FOR_CHANGE") bucket = "pending";
+            else if (PP_PENDING_PHASES.has(phase)) bucket = hasDocs ? "pending" : null;
+            else bucket = "approved";
+            d.bucket = bucket;
+            const due = d.dueAt ? new Date(d.dueAt).getTime() : NaN;
+            d.isDelay = bucket === "assigned" && Number.isFinite(due) && due <= delayCutoff;
+            const sortSrc = d.projectCreatedAt || d.updatedAt;
+            d.sortAt = sortSrc ? new Date(sortSrc).toISOString() : null;
+        }
+        merged.sort((a: any, b: any) => String(b.sortAt || "").localeCompare(String(a.sortAt || "")));
+
+        return res.json({ success: true, data: merged });
     } catch (error) {
         console.error("Error fetching manager queue:", error);
         return res.status(500).json({ error: "Failed to fetch manager queue" });
@@ -790,7 +1024,9 @@ router.post("/projects/:id/assign-task", async (req: any, res: any) => {
 // ---------------------------------------------------------------------------
 
 function isQaManagerRole(req: any): boolean {
-    const role = String(req.user?.activeRoleId || req.user?.roleId || req.user?.role || "").toLowerCase();
+    const role = canonicalRoleKey(
+        String(req.user?.activeRoleId || req.user?.roleId || req.user?.role || ""),
+    );
     return role === "qa_manager" || role === "admin" || role === "super_admin";
 }
 
@@ -863,6 +1099,244 @@ router.get("/qa/queue", async (req: any, res: any) => {
     }
 });
 
+// GET /api/product-posting/qa/changing — projects QA sent back to DD/PP for rework:
+// modern tasks (qaReturn in task_status_history) plus legacy webxl_task_assign rows
+// in QA/manager "changing" state (same signals as old qa_vfy_dash.php).
+router.get("/qa/changing", async (req: any, res: any) => {
+    try {
+        if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+
+        const limit = Math.min(Math.max(parseInt(String(req.query.limit || "50"), 10) || 50, 1), 200);
+        const offset = Math.max(parseInt(String(req.query.offset || "0"), 10) || 0, 0);
+        const search = String(req.query.search || "").trim();
+        const searchLike = search ? `%${search}%` : null;
+
+        const modernParams: unknown[] = [limit, offset];
+        let modernSearchSql = "";
+        if (searchLike) {
+            modernParams.push(searchLike);
+            modernSearchSql = ` AND (
+                COALESCE(c.company_name, inv.company_name, rinv.customer_name, p.name) ILIKE $${modernParams.length}
+                OR COALESCE(au.full_name, au.name, au.username, '') ILIKE $${modernParams.length}
+                OR COALESCE(p.name, t.title, '') ILIKE $${modernParams.length}
+            )`;
+        }
+
+        const modernRes = await pool.query(
+            `
+            SELECT
+                t.id::text AS "taskId",
+                'modern'::text AS source,
+                t.title,
+                t.status,
+                p.id AS "projectId",
+                p.name AS "projectName",
+                p.department_type AS "departmentType",
+                COALESCE(c.company_name, inv.company_name, rinv.customer_name, p.name) AS "companyName",
+                jsonb_build_object(
+                    'id', au.id,
+                    'name', COALESCE(au.full_name, au.name, au.username, 'Unknown')
+                ) AS assignee,
+                COALESCE(t.updated_at, t.sent_to_qa_at) AS "changedAt",
+                (
+                    SELECT (h.notes::jsonb ->> 'reason')
+                      FROM drm.task_status_history h
+                     WHERE h.task_id = t.id
+                       AND h.to_status = 'Blocked'
+                       AND h.notes LIKE '%"qaReturn":true%'
+                     ORDER BY h.changed_at DESC
+                     LIMIT 1
+                ) AS "qaComment",
+                (
+                    SELECT count(*)::int FROM drm.task_status_history h
+                     WHERE h.task_id = t.id AND h.to_status = 'Blocked'
+                       AND h.notes LIKE '%"qaReturn":true%'
+                ) AS "returnCount"
+            FROM drm.tasks t
+            JOIN drm.projects p ON p.id = t.project_id
+            LEFT JOIN drm.customers c ON c.id = p.customer_id
+            LEFT JOIN drm.product_posting_invoices inv ON inv.id = p.invoice_id
+            LEFT JOIN drm.invoices rinv ON rinv.id::text = p.legacy_source_id
+            LEFT JOIN drm.users au ON au.id = t.assigned_to_user_id
+            WHERE COALESCE(t.is_deleted, false) = false
+              AND t.status = 'Blocked'
+              AND t.sent_to_qa_at IS NULL
+              AND EXISTS (
+                    SELECT 1 FROM drm.task_status_history h
+                     WHERE h.task_id = t.id
+                       AND h.to_status = 'Blocked'
+                       AND h.notes LIKE '%"qaReturn":true%'
+              )
+              ${modernSearchSql}
+            ORDER BY COALESCE(t.updated_at, t.sent_to_qa_at) DESC
+            LIMIT $1 OFFSET $2
+            `,
+            modernParams,
+        );
+
+        const legacyLimit = Math.max(0, limit - modernRes.rows.length);
+        const legacyOffset = modernRes.rows.length > 0 ? 0 : offset;
+
+        const legacyParams: unknown[] = [legacyLimit, legacyOffset];
+        let legacySearchSql = "";
+        if (searchLike) {
+            legacyParams.push(searchLike);
+            legacySearchSql = ` AND (
+                COALESCE(c.company_name, inv.company_name, p.name, '') ILIKE $${legacyParams.length}
+                OR COALESCE(u.full_name, u.name, u.username, '') ILIKE $${legacyParams.length}
+                OR COALESCE(p.name, '') ILIKE $${legacyParams.length}
+                OR COALESCE(tl.name, a.soft_task_name, '') ILIKE $${legacyParams.length}
+            )`;
+        }
+
+        const legacyRes = legacyLimit > 0
+            ? await pool.query(
+                `
+                SELECT
+                    ('legacy-assign-' || a._legacy_pk)::text AS "taskId",
+                    'legacy'::text AS source,
+                    coalesce(
+                        nullif(trim(tl.name), ''),
+                        nullif(trim(a.soft_task_name), ''),
+                        'Task ' || coalesce(a.task_id, a._legacy_pk)
+                    ) AS title,
+                    CASE
+                        WHEN trim(coalesce(a.qa_status, '')) = '1'
+                          AND lower(trim(coalesce(a.stauts, ''))) IN ('stop', 'panding', 'pending')
+                        THEN 'Blocked'
+                        ELSE 'Changing'
+                    END AS status,
+                    p.id AS "projectId",
+                    p.name AS "projectName",
+                    p.department_type AS "departmentType",
+                    COALESCE(c.company_name, inv.company_name, p.name) AS "companyName",
+                    jsonb_build_object(
+                        'id', um.modern_id,
+                        'name', COALESCE(u.full_name, u.name, u.username, 'Unknown')
+                    ) AS assignee,
+                    COALESCE(
+                        NULLIF(trim(a.last_update), '')::timestamptz,
+                        NULLIF(trim(a.assign_date), '')::timestamptz,
+                        now()
+                    ) AS "changedAt",
+                    nullif(trim(coalesce(a.qa_com, a.after_qa_changing, '')), '') AS "qaComment",
+                    0::int AS "returnCount"
+                FROM legacy_archive.webxl_task_assign a
+                JOIN migration_meta.migration_legacy_ids pm
+                  ON pm.modern_table = 'projects' AND trim(pm.legacy_id) = trim(a.pro_id)
+                JOIN drm.projects p ON p.id = pm.modern_id::uuid
+                LEFT JOIN drm.customers c ON c.id = p.customer_id
+                LEFT JOIN drm.product_posting_invoices inv ON inv.id = p.invoice_id
+                LEFT JOIN legacy_archive.webxl_tasks_list tl
+                  ON trim(tl._legacy_pk) = trim(a.task_id) OR trim(tl.id) = trim(a.task_id)
+                LEFT JOIN migration_meta.migration_legacy_ids um
+                  ON um.legacy_table = 'webxl_user' AND um.legacy_id = trim(a.user_id)
+                LEFT JOIN drm.users u ON u.id = um.modern_id::uuid
+                WHERE ${LEGACY_ASSIGN_COMPLETED_SQL}
+                  AND (${LEGACY_ASSIGN_CHANGING_SQL})
+                  AND (
+                    nullif(trim(coalesce(a.qa_com, '')), '') IS NOT NULL
+                    OR nullif(trim(coalesce(a.after_qa_changing, '')), '') IS NOT NULL
+                    OR (
+                        trim(coalesce(a.qa_status, '')) = '1'
+                        AND lower(trim(coalesce(a.stauts, ''))) IN ('stop', 'panding', 'pending')
+                    )
+                    OR lower(trim(coalesce(a.mng_status, ''))) IN ('changing', 'change')
+                  )
+                  ${legacySearchSql}
+                ORDER BY COALESCE(
+                    NULLIF(trim(a.last_update), '')::timestamptz,
+                    NULLIF(trim(a.assign_date), '')::timestamptz,
+                    now()
+                ) DESC
+                LIMIT $1 OFFSET $2
+                `,
+                legacyParams,
+            )
+            : { rows: [] as any[] };
+
+        const countSearchParams = searchLike ? [searchLike] : [];
+        const modernCountSearchSql = searchLike
+            ? ` AND (
+                COALESCE(c.company_name, inv.company_name, rinv.customer_name, p.name) ILIKE $1
+                OR COALESCE(au.full_name, au.name, au.username, '') ILIKE $1
+                OR COALESCE(p.name, t.title, '') ILIKE $1
+            )`
+            : "";
+        const legacyCountSearchSql = searchLike
+            ? ` AND (
+                COALESCE(c.company_name, inv.company_name, p.name, '') ILIKE $1
+                OR COALESCE(u.full_name, u.name, u.username, '') ILIKE $1
+                OR COALESCE(p.name, '') ILIKE $1
+                OR COALESCE(tl.name, a.soft_task_name, '') ILIKE $1
+            )`
+            : "";
+
+        const [modernCountRes, legacyCountRes] = await Promise.all([
+            pool.query(
+                `
+                SELECT count(*)::int AS total
+                FROM drm.tasks t
+                JOIN drm.projects p ON p.id = t.project_id
+                LEFT JOIN drm.customers c ON c.id = p.customer_id
+                LEFT JOIN drm.product_posting_invoices inv ON inv.id = p.invoice_id
+                LEFT JOIN drm.invoices rinv ON rinv.id::text = p.legacy_source_id
+                LEFT JOIN drm.users au ON au.id = t.assigned_to_user_id
+                WHERE COALESCE(t.is_deleted, false) = false
+                  AND t.status = 'Blocked'
+                  AND t.sent_to_qa_at IS NULL
+                  AND EXISTS (
+                        SELECT 1 FROM drm.task_status_history h
+                         WHERE h.task_id = t.id
+                           AND h.to_status = 'Blocked'
+                           AND h.notes LIKE '%"qaReturn":true%'
+                  )
+                  ${modernCountSearchSql}
+                `,
+                countSearchParams,
+            ),
+            pool.query(
+                `
+                SELECT count(*)::int AS total
+                FROM legacy_archive.webxl_task_assign a
+                JOIN migration_meta.migration_legacy_ids pm
+                  ON pm.modern_table = 'projects' AND trim(pm.legacy_id) = trim(a.pro_id)
+                JOIN drm.projects p ON p.id = pm.modern_id::uuid
+                LEFT JOIN drm.customers c ON c.id = p.customer_id
+                LEFT JOIN drm.product_posting_invoices inv ON inv.id = p.invoice_id
+                LEFT JOIN legacy_archive.webxl_tasks_list tl
+                  ON trim(tl._legacy_pk) = trim(a.task_id) OR trim(tl.id) = trim(a.task_id)
+                LEFT JOIN migration_meta.migration_legacy_ids um
+                  ON um.legacy_table = 'webxl_user' AND um.legacy_id = trim(a.user_id)
+                LEFT JOIN drm.users u ON u.id = um.modern_id::uuid
+                WHERE ${LEGACY_ASSIGN_COMPLETED_SQL}
+                  AND (${LEGACY_ASSIGN_CHANGING_SQL})
+                  AND (
+                    nullif(trim(coalesce(a.qa_com, '')), '') IS NOT NULL
+                    OR nullif(trim(coalesce(a.after_qa_changing, '')), '') IS NOT NULL
+                    OR (
+                        trim(coalesce(a.qa_status, '')) = '1'
+                        AND lower(trim(coalesce(a.stauts, ''))) IN ('stop', 'panding', 'pending')
+                    )
+                    OR lower(trim(coalesce(a.mng_status, ''))) IN ('changing', 'change')
+                  )
+                  ${legacyCountSearchSql}
+                `,
+                countSearchParams,
+            ),
+        ]);
+
+        const data = [...modernRes.rows, ...legacyRes.rows];
+        const total =
+            (modernCountRes.rows[0]?.total ?? 0) + (legacyCountRes.rows[0]?.total ?? 0);
+
+        res.json({ success: true, data, total });
+    } catch (error) {
+        console.error("Error fetching QA changing projects:", error);
+        res.status(500).json({ error: "Failed to fetch changing projects" });
+    }
+});
+
 // GET /api/product-posting/qa/dashboard-stats?period=X
 router.get("/qa/dashboard-stats", async (req: any, res: any) => {
     try {
@@ -880,7 +1354,9 @@ router.get("/qa/dashboard-stats", async (req: any, res: any) => {
             timeFilter += ` AND COALESCE(t.sent_to_qa_at, t.qa_reviewed_at, t.updated_at) <= $${params.length}`;
         }
 
-        const { rows } = await pool.query(`
+        const [statsRes, legacyChangingRes] = await Promise.all([
+            pool.query(
+                `
             SELECT
                 COUNT(*) FILTER (WHERE t.sent_to_qa_at IS NOT NULL OR t.qa_reviewed_at IS NOT NULL OR EXISTS (SELECT 1 FROM drm.task_status_history h WHERE h.task_id = t.id AND h.to_status = 'Blocked' AND h.notes LIKE '%"qaReturn":true%'))::int as total,
                 COUNT(*) FILTER (WHERE t.sent_to_qa_at IS NOT NULL AND t.qa_reviewed_at IS NULL)::int as pending,
@@ -888,13 +1364,39 @@ router.get("/qa/dashboard-stats", async (req: any, res: any) => {
                 COUNT(*) FILTER (WHERE t.status = 'Blocked' AND t.sent_to_qa_at IS NULL AND EXISTS (SELECT 1 FROM drm.task_status_history h WHERE h.task_id = t.id AND h.to_status = 'Blocked' AND h.notes LIKE '%"qaReturn":true%'))::int as changing
             FROM drm.tasks t
             WHERE coalesce(t.is_deleted, false) = false ${timeFilter}
-        `, params);
+        `,
+                params,
+            ),
+            pool.query(
+                `
+                SELECT count(*)::int AS total
+                FROM legacy_archive.webxl_task_assign a
+                JOIN migration_meta.migration_legacy_ids pm
+                  ON pm.modern_table = 'projects' AND trim(pm.legacy_id) = trim(a.pro_id)
+                JOIN drm.projects p ON p.id = pm.modern_id::uuid
+                WHERE ${LEGACY_ASSIGN_COMPLETED_SQL}
+                  AND (${LEGACY_ASSIGN_CHANGING_SQL})
+                  AND (
+                    nullif(trim(coalesce(a.qa_com, '')), '') IS NOT NULL
+                    OR nullif(trim(coalesce(a.after_qa_changing, '')), '') IS NOT NULL
+                    OR (
+                        trim(coalesce(a.qa_status, '')) = '1'
+                        AND lower(trim(coalesce(a.stauts, ''))) IN ('stop', 'panding', 'pending')
+                    )
+                    OR lower(trim(coalesce(a.mng_status, ''))) IN ('changing', 'change')
+                  )
+                `,
+            ),
+        ]);
+
+        const rows = statsRes.rows;
+        const legacyChanging = legacyChangingRes.rows[0]?.total ?? 0;
 
         res.json({
             total: rows[0]?.total ?? 0,
             pending: rows[0]?.pending ?? 0,
             complete: rows[0]?.complete ?? 0,
-            changing: rows[0]?.changing ?? 0
+            changing: (rows[0]?.changing ?? 0) + legacyChanging,
         });
     } catch (error) {
         console.error("Error fetching QA stats:", error);

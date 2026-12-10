@@ -410,7 +410,10 @@ export default function HodDashboard() {
   // "No meetings scheduled" row. Meetings the HOD schedules with a colleague
   // are recorded as personType "user" (vs reception's client "contact"/
   // "external" visits), so the two lists don't mix.
-  const todayIso = useMemo(() => new Date().toISOString().slice(0, 10), []);
+  const todayIso = useMemo(
+    () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Karachi" }).format(new Date()),
+    [],
+  );
   const todaysMeetingsQuery = useQuery<{ data: any[] }>({
     queryKey: ["hod-todays-meetings", todayIso],
     queryFn: async () => {
@@ -599,10 +602,11 @@ export default function HodDashboard() {
   const withdrawApproveMutation = useMutation({
     mutationFn: async (id: string) => {
       const res = await apiRequest("POST", `/api/hod/verification/withdrawals/${id}/approve`, {});
+      if (!res.ok) { const body: any = await res.json().catch(() => ({})); throw new Error(body?.error || body?.message || "Request failed"); }
       return res.json();
     },
     onSuccess: () => {
-      toast({ title: "Approved", description: "Entry marked as Withdrawn." });
+      toast({ title: "Approved", description: "Withdrawal approved. The GM is returned to the sales person (Rejected)." });
       queryClient.invalidateQueries({ queryKey: ["hod-verification-withdrawals"] });
       queryClient.invalidateQueries({ queryKey: ["/api/gm-pool"] });
     },
@@ -612,6 +616,7 @@ export default function HodDashboard() {
   const withdrawRejectMutation = useMutation({
     mutationFn: async (id: string) => {
       const res = await apiRequest("POST", `/api/hod/verification/withdrawals/${id}/reject`, {});
+      if (!res.ok) { const body: any = await res.json().catch(() => ({})); throw new Error(body?.error || body?.message || "Request failed"); }
       return res.json();
     },
     onSuccess: () => {
@@ -1573,9 +1578,9 @@ export default function HodDashboard() {
                           )}
                           {verificationTab === "gm-withdrawal" && (
                             <>
-                              <TableHead className="font-bold text-slate-700 dark:text-zinc-400">Type</TableHead>
-                              <TableHead className="font-bold text-slate-700 dark:text-zinc-400">Company</TableHead>
                               <TableHead className="font-bold text-slate-700 dark:text-zinc-400">Sale Person</TableHead>
+                              <TableHead className="font-bold text-slate-700 dark:text-zinc-400">Company</TableHead>
+                              <TableHead className="font-bold text-slate-700 dark:text-zinc-400">Type</TableHead>
                               <TableHead className="font-bold text-slate-700 dark:text-zinc-400">Amount</TableHead>
                               <TableHead className="font-bold text-slate-700 dark:text-zinc-400">Currency</TableHead>
                               <TableHead className="font-bold text-slate-700 dark:text-zinc-400">Reason</TableHead>
@@ -1653,6 +1658,11 @@ export default function HodDashboard() {
                                   <span className="inline-block whitespace-nowrap rounded-md bg-slate-100 px-2 py-1 font-mono text-xs font-semibold text-slate-600 dark:bg-zinc-900 dark:text-zinc-300">
                                     {item.company || "-"}
                                   </span>
+                                  {item.gmDeletedNote && (
+                                    <div className="mt-1 max-w-[260px] whitespace-normal rounded bg-amber-50 px-2 py-1 text-[10px] font-semibold text-amber-700 dark:bg-amber-950/40 dark:text-amber-300" title={item.gmDeletedNote}>
+                                      {item.gmDeletedNote}
+                                    </div>
+                                  )}
                                 </TableCell>
                                 <TableCell>{item.createdBy ?? "-"}</TableCell>
                                 <TableCell>{item.confirmedAt ? format(new Date(item.confirmedAt), "dd MMM yyyy") : "-"}</TableCell>
@@ -1668,6 +1678,15 @@ export default function HodDashboard() {
                                       data-testid={`button-view-quotation-${item.id}`}
                                     >
                                       {loadingQuotationId === item.id ? <Loader2 className="h-3 w-3 animate-spin" /> : "View"}
+                                    </Button>
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      className="h-7 text-xs px-3"
+                                      onClick={() => { window.location.href = `/sales/quotation?id=${encodeURIComponent(item.id)}`; }}
+                                      data-testid={`button-edit-quotation-${item.id}`}
+                                    >
+                                      Edit
                                     </Button>
                                     <Button
                                       size="sm"
@@ -2014,9 +2033,9 @@ export default function HodDashboard() {
                             ) : withdrawalsQuery.data?.data && withdrawalsQuery.data.data.length > 0 ? (
                               qaSlice(withdrawalsQuery.data.data).map((entry: any, idx: number) => (
                                 <TableRow key={idx}>
-                                  <TableCell>{getTypeBadge(entry.type)}</TableCell>
+                                  <TableCell className="font-semibold whitespace-nowrap">{entry.salePerson || "-"}</TableCell>
                                   <TableCell className="font-medium text-blue-600">{entry.company || "-"}</TableCell>
-                                  <TableCell>{entry.salePerson || "-"}</TableCell>
+                                  <TableCell>{getTypeBadge(entry.type)}</TableCell>
                                   <TableCell>{entry.amount || "0"}</TableCell>
                                   <TableCell>{entry.amount_type || "-"}</TableCell>
                                   <TableCell className="max-w-[200px] truncate" title={entry.reason || ""}>

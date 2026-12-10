@@ -141,7 +141,7 @@ router.get("/customers", async (req, res) => {
 router.get("/customers/search", async (req, res) => {
   try {
     const q = ((req.query.q as string) || (req.query.search as string) || "").trim();
-    const limit = Math.min(100, Number(req.query.limit) || 10);
+    const limit = Math.min(150, Math.max(1, Number(req.query.limit) || (q ? 30 : 50)));
     const poolOnly = req.query.poolOnly === "true";
     const userId = (req as any).user?.userId;
 
@@ -150,18 +150,26 @@ router.get("/customers/search", async (req, res) => {
 
     console.log(`[Search Debug] Start q="${q}" limit=${limit} poolOnly=${poolOnly}`);
 
-    let customerCondition = q ? or(
-      ilike(customers.companyName, `%${q}%`),
-      ilike(customers.accountName, `%${q}%`),
-      ilike(customers.drmId, `%${q}%`)
-    ) : undefined;
+    const notDeleted = eq(customers.isDeleted, false);
+    let customerCondition = q
+      ? and(
+          notDeleted,
+          or(
+            ilike(customers.companyName, `%${q}%`),
+            ilike(customers.accountName, `%${q}%`),
+            ilike(customers.drmId, `%${q}%`),
+            ilike(customers.crmId, `%${q}%`),
+            sql`cast(${customers.id} as text) ilike ${"%" + q + "%"}`,
+          ),
+        )
+      : notDeleted;
 
     if (poolOnly && userId) {
       const poolCondition = and(
         sql`pool_type IN ('Private', 'GMBV')`,
         sql`coalesce(owner_user_id, created_by) = ${userId}`
       );
-      customerCondition = customerCondition ? and(customerCondition, poolCondition) : poolCondition as any;
+      customerCondition = and(customerCondition, poolCondition);
     }
 
     // 1. Search customers
@@ -298,9 +306,19 @@ router.get("/customers/:id/gm-profile", async (req, res) => {
     // (added additively at the DB level, per this codebase's usual pattern) —
     // raw query rather than the query builder.
     const { rows: lastGmRows } = await pool.query(
-      `SELECT package_type AS "packageType", amount_pkr AS "amountPkr", dollar_rate AS "dollarRate"
+      `SELECT package_type AS "packageType",
+              amount_pkr AS "amountPkr",
+              dollar_rate AS "dollarRate",
+              member_id AS "memberId",
+              order_id AS "orderId",
+              entry_type AS "entryType",
+              alibaba_discount AS "alibabaDiscount",
+              payment_status AS "paymentStatus",
+              customer_dollar AS "customerDollar"
          FROM drm.gm_entries
-        WHERE customer_id = $1 AND coalesce(is_deleted, false) = false
+        WHERE customer_id = $1
+          AND coalesce(is_deleted, false) = false
+          AND lower(coalesce(status::text, '')) NOT IN ('rejected', 'cancelled', 'withdrawn')
         ORDER BY created_at DESC
         LIMIT 1`,
       [id],
@@ -314,6 +332,12 @@ router.get("/customers/:id/gm-profile", async (req, res) => {
             packageName: lastGm.packageType,
             amountPkr: lastGm.amountPkr,
             dollarRate: lastGm.dollarRate,
+            memberId: lastGm.memberId,
+            orderId: lastGm.orderId,
+            entryType: lastGm.entryType,
+            alibabaDiscount: lastGm.alibabaDiscount,
+            paymentStatus: lastGm.paymentStatus,
+            customerDollar: lastGm.customerDollar,
           }
         : null,
     });

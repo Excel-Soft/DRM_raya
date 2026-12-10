@@ -281,6 +281,7 @@ export default function AccountLedger() {
             dollarRate: rate,
             currency: inv.currency,
             pkrTotal: inv.pkrTotal,
+            invoiceNumber: inv.invoiceNumber ?? inv.invoice_number,
         });
         const paidPkr = invoicePaidNativeToPkr(payNative, inv.currency, rate);
         const enteredPkr = Number(watchedPaymentAmount) || 0;

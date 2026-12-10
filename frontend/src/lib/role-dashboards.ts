@@ -35,8 +35,44 @@ export const ROLE_HOME_PATH: Record<string, string> = {
   complaint_manager: "/dashboard/complaint-manager",
 };
 
-/** Exact paths that are a role's home dashboard (My Complaints widget only here). */
-const ROLE_DASHBOARD_PATHS = new Set(Object.values(ROLE_HOME_PATH));
+/**
+ * Exact paths of the real dashboard pages — where each role's sidebar
+ * "Dashboard" link goes (app-sidebar ROLE_SIDEBAR_DASHBOARDS, "/" for admin and
+ * roles without their own). The My Complaints widget is shown only here, at the
+ * end of the page. ROLE_HOME_PATH is not used for this: it also contains work
+ * pages such as /admin (Admin settings) and /product-posting.
+ */
+const ROLE_DASHBOARD_PATHS = new Set<string>([
+  "/",
+  "/dashboard",
+  "/dashboard/super-hod",
+  "/dashboard/hod",
+  "/dashboard/sales-manager",
+  "/dashboard/sales-assistant-manager",
+  "/dashboard/sales-executive",
+  "/dashboard/account-manager",
+  "/dashboard/service-manager",
+  "/dashboard/service-assistant-manager",
+  "/dashboard/service-executive",
+  "/dashboard/developer",
+  "/dashboard/dd-manager",
+  "/dashboard/dd-executive",
+  "/dashboard/reception",
+  "/dashboard/software-manager",
+  "/dashboard/software-executive",
+  "/dashboard/lead-manager",
+  "/dashboard/lead-executive",
+  "/dashboard/marketing-manager",
+  "/dashboard/it-manager",
+  "/dashboard/it-executive",
+  "/dashboard/seo-smm",
+  "/dashboard/seo-smm-executive",
+  "/dashboard/complaint-manager",
+  "/qa/manager",
+  "/verification/manager",
+  "/product-posting/manager",
+  "/product-posting/executive",
+]);
 
 export function isRoleDashboardPath(path: string): boolean {
   const p = (path.split("?")[0] || "/").replace(/\/+$/, "") || "/";

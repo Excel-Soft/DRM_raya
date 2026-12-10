@@ -1,10 +1,11 @@
-import { useState, useRef } from "react";
+import { useState, useRef, useEffect, useMemo } from "react";
 import { isSupportModuleEnabled } from "@/lib/feature-flags";
 import { Link } from "wouter";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { apiRequest } from "@/lib/queryClient";
+import { apiRequest, apiRequestJson } from "@/lib/queryClient";
+import { cn } from "@/lib/utils";
 import {
-    Users, Target, ArrowRightLeft, ChevronRight, PlusCircle, ChevronLeft, ChevronDown
+    Users, Target, ArrowRightLeft, ChevronRight, PlusCircle, ChevronLeft, ChevronDown, ChevronUp
 } from "lucide-react";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
@@ -21,6 +22,112 @@ import { PromotionBannerWidget } from "@/components/promotion-banner-widget";
 
 // Removing static mock data and using dynamic queries
 
+type CustomerSearchResult = {
+    id: string;
+    companyName: string;
+    accountName?: string;
+    drmId?: string | null;
+    ownerRole?: string | null;
+};
+
+type StaffSearchResult = {
+    id: string;
+    fullName: string;
+    role: string;
+};
+
+function formatRoleLabel(role: string) {
+    return String(role || "")
+        .replace(/_/g, " ")
+        .replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+function SearchCombobox<T>({
+    placeholder,
+    selectedLabel,
+    searchValue,
+    onSearchChange,
+    isLoading,
+    options,
+    getOptionKey,
+    renderOption,
+    onSelect,
+    emptyText,
+}: {
+    placeholder: string;
+    selectedLabel: string | null;
+    searchValue: string;
+    onSearchChange: (value: string) => void;
+    isLoading: boolean;
+    options: T[];
+    getOptionKey: (option: T) => string;
+    renderOption: (option: T) => React.ReactNode;
+    onSelect: (option: T) => void;
+    emptyText: string;
+}) {
+    const [isOpen, setIsOpen] = useState(false);
+    const ref = useRef<HTMLDivElement>(null);
+
+    useEffect(() => {
+        function handleClickOutside(event: MouseEvent) {
+            if (ref.current && !ref.current.contains(event.target as Node)) {
+                setIsOpen(false);
+            }
+        }
+        document.addEventListener("mousedown", handleClickOutside);
+        return () => document.removeEventListener("mousedown", handleClickOutside);
+    }, []);
+
+    return (
+        <div className="relative w-full" ref={ref}>
+            <div
+                className="flex h-10 w-full cursor-pointer items-center justify-between rounded-md border border-slate-200 bg-white px-3 py-2 text-[13px] dark:bg-zinc-900 dark:border-zinc-800"
+                onClick={() => setIsOpen((v) => !v)}
+            >
+                <span className={cn("truncate text-slate-500 dark:text-zinc-400", selectedLabel && "text-slate-800 dark:text-zinc-100")}>
+                    {selectedLabel || placeholder}
+                </span>
+                {isOpen ? <ChevronUp className="h-4 w-4 text-muted-foreground shrink-0" /> : <ChevronDown className="h-4 w-4 text-muted-foreground shrink-0" />}
+            </div>
+
+            {isOpen && (
+                <div className="absolute left-0 z-30 mt-1 w-full rounded-md border border-slate-200 bg-white shadow-lg dark:bg-zinc-900 dark:border-zinc-800">
+                    <div className="p-2 border-b border-slate-100 dark:border-zinc-800">
+                        <input
+                            autoFocus
+                            type="text"
+                            placeholder="Search by company name or DRM id..."
+                            value={searchValue}
+                            onChange={(e) => onSearchChange(e.target.value)}
+                            onClick={(e) => e.stopPropagation()}
+                            className="w-full rounded-md border border-slate-200 px-2 py-1.5 text-[12px] outline-none focus:border-[#059669] bg-transparent dark:border-zinc-800"
+                        />
+                    </div>
+                    <div className="max-h-52 overflow-y-auto py-1">
+                        {isLoading ? (
+                            <div className="px-3 py-2 text-[12px] text-muted-foreground">Loading...</div>
+                        ) : options.length === 0 ? (
+                            <div className="px-3 py-2 text-[12px] text-muted-foreground">{emptyText}</div>
+                        ) : (
+                            options.map((option) => (
+                                <div
+                                    key={getOptionKey(option)}
+                                    onClick={() => { onSelect(option); setIsOpen(false); }}
+                                    className="cursor-pointer px-3 py-2 text-[12px] transition-colors hover:bg-[#059669] hover:text-white"
+                                >
+                                    {renderOption(option)}
+                                </div>
+                            ))
+                        )}
+                    </div>
+                </div>
+            )}
+        </div>
+    );
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 export default function ReceptionDashboard() {
     const { toast } = useToast();
     const [activeMeetingTab, setActiveMeetingTab] = useState("in-process");
@@ -34,8 +141,22 @@ export default function ReceptionDashboard() {
     const [lastMeetingId, setLastMeetingId] = useState<string | null>(null);
     const fileInputRef = useRef<HTMLInputElement>(null);
 
-    const [selectedCompany, setSelectedCompany] = useState<string>("");
-    const [selectedPerson, setSelectedPerson] = useState<string>("");
+    const [selectedCustomer, setSelectedCustomer] = useState<CustomerSearchResult | null>(null);
+    const [selectedStaff, setSelectedStaff] = useState<StaffSearchResult | null>(null);
+    const [companySearch, setCompanySearch] = useState("");
+    const [debouncedCompanySearch, setDebouncedCompanySearch] = useState("");
+    const [staffSearch, setStaffSearch] = useState("");
+    const [debouncedStaffSearch, setDebouncedStaffSearch] = useState("");
+
+    useEffect(() => {
+        const t = window.setTimeout(() => setDebouncedCompanySearch(companySearch), 300);
+        return () => window.clearTimeout(t);
+    }, [companySearch]);
+
+    useEffect(() => {
+        const t = window.setTimeout(() => setDebouncedStaffSearch(staffSearch), 300);
+        return () => window.clearTimeout(t);
+    }, [staffSearch]);
     const [selectedService, setSelectedService] = useState<string>("");
     const [topSellingFilter, setTopSellingFilter] = useState<string>("ld");
     const [expectedClientFilter, setExpectedClientFilter] = useState<string>("expected");
@@ -82,6 +203,15 @@ export default function ReceptionDashboard() {
 
     const queryClient = useQueryClient();
 
+    const refreshReceptionMeetingViews = () => {
+        queryClient.invalidateQueries({ queryKey: ["/api/reception/meetings"] });
+        queryClient.invalidateQueries({ queryKey: ["/api/reception/stats"] });
+        queryClient.invalidateQueries({
+            predicate: (q) =>
+                typeof q.queryKey[0] === "string" && q.queryKey[0].startsWith("/api/reception/"),
+        });
+    };
+
     const { data: statsData } = useQuery({
         queryKey: ['/api/reception/stats', topSellingFilter],
         queryFn: async () => {
@@ -102,11 +232,21 @@ export default function ReceptionDashboard() {
         loginTime: "00:00"
     };
 
+    const pktToday = useMemo(
+        () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Karachi" }).format(new Date()),
+        [],
+    );
+
     const { data: meetingsData } = useQuery({
-        queryKey: ['/api/reception/meetings', { limit: 5000 }],
+        queryKey: ["/api/reception/meetings", "dashboard", pktToday],
         queryFn: async () => {
-            const res = await apiRequest("GET", "/api/reception/meetings?limit=5000");
-            return await res.json();
+            const [inProgRes, endedRes] = await Promise.all([
+                apiRequest("GET", `/api/reception/meetings?status=in_progress&date=${pktToday}&limit=500`),
+                apiRequest("GET", `/api/reception/meetings?status=ended&date=${pktToday}&limit=500`),
+            ]);
+            const inProg = await inProgRes.json();
+            const ended = await endedRes.json();
+            return { data: [...(inProg?.data ?? []), ...(ended?.data ?? [])] };
         },
     });
 
@@ -121,16 +261,34 @@ export default function ReceptionDashboard() {
         },
     });
 
-    const { data: customersData } = useQuery({
-        queryKey: ['/api/customers?pageSize=1000'],
+    const customerSearchQuery = useQuery<CustomerSearchResult[]>({
+        queryKey: ["/api/customers/search", debouncedCompanySearch],
+        queryFn: async () => {
+            const res = await apiRequestJson<{ customers: CustomerSearchResult[] }>(
+                "GET",
+                `/api/customers/search?q=${encodeURIComponent(debouncedCompanySearch)}&limit=120`,
+            );
+            return res.customers ?? [];
+        },
     });
 
-    const { data: usersData } = useQuery({
-        queryKey: ['/api/users'],
-    });
-
-    const { data: rolesData } = useQuery({
-        queryKey: ['/api/settings/roles'],
+    const staffSearchQuery = useQuery<StaffSearchResult[]>({
+        queryKey: ["/api/users", "reception-meeting-staff", debouncedStaffSearch],
+        queryFn: async () => {
+            const params = new URLSearchParams();
+            if (debouncedStaffSearch.trim()) params.set("search", debouncedStaffSearch.trim());
+            params.set("limit", "120");
+            const res = await apiRequestJson<{
+                users: Array<{ id: string; fullName?: string; name?: string; role?: string; isDeactive?: boolean }>;
+            }>("GET", `/api/users?${params.toString()}`);
+            return (res.users ?? [])
+                .filter((u) => !u.isDeactive)
+                .map((u) => ({
+                    id: u.id,
+                    fullName: u.fullName || u.name || "Unknown",
+                    role: u.role || "",
+                }));
+        },
     });
 
     const meetingsList = (meetingsData as any)?.data || [];
@@ -200,7 +358,7 @@ export default function ReceptionDashboard() {
             await apiRequest("PATCH", `/api/reception/meetings/${id}/start`);
         },
         onSuccess: () => {
-            queryClient.invalidateQueries({ queryKey: ['/api/reception/meetings'] });
+            refreshReceptionMeetingViews();
             toast({ title: "Status Updated", description: `Meeting moved to In Process.` });
         }
     });
@@ -210,7 +368,7 @@ export default function ReceptionDashboard() {
             await apiRequest("PATCH", `/api/reception/meetings/${id}/end`);
         },
         onSuccess: () => {
-            queryClient.invalidateQueries({ queryKey: ['/api/reception/meetings'] });
+            refreshReceptionMeetingViews();
             toast({ title: "Meeting Ended", description: `Meeting has ended.` });
         }
     });
@@ -221,10 +379,12 @@ export default function ReceptionDashboard() {
             return await res.json();
         },
         onSuccess: (response: any) => {
-            queryClient.invalidateQueries({ queryKey: ['/api/reception/meetings'] });
+            refreshReceptionMeetingViews();
             toast({ title: "Meeting Created", description: `Meeting added to the Expected Client list.` });
-            setSelectedCompany("");
-            setSelectedPerson("");
+            setSelectedCustomer(null);
+            setSelectedStaff(null);
+            setCompanySearch("");
+            setStaffSearch("");
             setSelectedService("");
             setLastMeetingId(response?.data?.id ?? null);
         }
@@ -242,7 +402,7 @@ export default function ReceptionDashboard() {
             return await res.json();
         },
         onSuccess: () => {
-            queryClient.invalidateQueries({ queryKey: ['/api/reception/meetings'] });
+            refreshReceptionMeetingViews();
             toast({ title: "Success", description: "Meeting document securely uploaded." });
             setMeetingFile(null);
             setIsMeetingModalOpen(false);
@@ -270,8 +430,7 @@ export default function ReceptionDashboard() {
             return meetingId;
         },
         onSuccess: () => {
-            queryClient.invalidateQueries({ queryKey: ["/api/reception/meetings"] });
-            queryClient.invalidateQueries({ queryKey: [clientPanelPath] });
+            refreshReceptionMeetingViews();
             toast({ title: "Status Updated", description: "Meeting moved to In Process." });
         },
         onError: (error: any) => {
@@ -308,19 +467,26 @@ export default function ReceptionDashboard() {
     };
 
     const handleCreateMeeting = () => {
-        if (!selectedCompany || !selectedPerson || !selectedService) {
-            toast({ title: "Error", description: "Please completely fill the form to create a meeting.", variant: "destructive" });
+        if (!selectedCustomer || !selectedStaff || !selectedService) {
+            toast({ title: "Error", description: "Please select company, staff person, and meeting type.", variant: "destructive" });
             return;
         }
 
-        const companyRecord = (customersData as any)?.customers?.find((c: any) => c.id === selectedCompany);
-        const companyLabel = companyRecord?.companyName || companyRecord?.accountName || "";
-
-        createMeetingMutation.mutate({
-            companyId: selectedCompany,
-            personName: companyLabel ? `${companyLabel} - ${selectedPerson}` : selectedPerson,
+        const companyLabel = selectedCustomer.companyName || selectedCustomer.accountName || "";
+        const payload: Record<string, string> = {
+            personType: "user",
+            userId: selectedStaff.id,
+            personName: selectedStaff.fullName,
             meetingType: selectedService,
-        });
+        };
+        if (UUID_RE.test(selectedCustomer.id)) {
+            payload.companyId = selectedCustomer.id;
+        }
+        if (companyLabel) {
+            payload.personName = `${companyLabel} — ${selectedStaff.fullName}`;
+        }
+
+        createMeetingMutation.mutate(payload as any);
 
         window.scrollTo({ top: 0, behavior: 'smooth' });
     };
@@ -729,33 +895,48 @@ export default function ReceptionDashboard() {
                         </div>
 
                         <div className="space-y-4 mb-6">
-                            <Select value={selectedCompany} onValueChange={setSelectedCompany}>
-                                <SelectTrigger className="w-full h-10 text-[13px] text-slate-500 border-slate-200 bg-white shadow-none dark:bg-zinc-900 dark:text-zinc-400 dark:border-zinc-800">
-                                    <SelectValue placeholder="Search Company Through Id/Name" />
-                                </SelectTrigger>
-                                <SelectContent className="max-h-[300px]">
-                                    {(customersData as any)?.customers?.map((c: any) => (
-                                        <SelectItem key={c.id} value={c.id}>
-                                            {c.companyName || c.accountName || c.id}
-                                        </SelectItem>
-                                    ))}
-                                </SelectContent>
-                            </Select>
-                            <Select value={selectedPerson} onValueChange={setSelectedPerson}>
-                                <SelectTrigger className="w-full h-10 text-[13px] text-slate-500 border-slate-200 bg-white shadow-none dark:bg-zinc-900 dark:text-zinc-400 dark:border-zinc-800">
-                                    <SelectValue placeholder="Select Role / Department" />
-                                </SelectTrigger>
-                                <SelectContent className="max-h-[300px]">
-                                    {(rolesData as any)?.map((r: any) => {
-                                        const displayName = r.name.replace(/_/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase());
-                                        return (
-                                            <SelectItem key={r.id} value={displayName}>
-                                                {displayName}
-                                            </SelectItem>
-                                        );
-                                    })}
-                                </SelectContent>
-                            </Select>
+                            <SearchCombobox
+                                placeholder="Search Company Through Id/Name"
+                                selectedLabel={
+                                    selectedCustomer
+                                        ? `${selectedCustomer.companyName || selectedCustomer.accountName}${selectedCustomer.drmId ? ` (#${selectedCustomer.drmId})` : ""}`
+                                        : null
+                                }
+                                searchValue={companySearch}
+                                onSearchChange={(v) => { setCompanySearch(v); setSelectedCustomer(null); }}
+                                isLoading={customerSearchQuery.isLoading}
+                                options={customerSearchQuery.data ?? []}
+                                getOptionKey={(c) => c.id}
+                                renderOption={(c) => (
+                                    <div className="flex flex-col gap-0.5">
+                                        <span className="font-semibold">{c.companyName || c.accountName}</span>
+                                        {c.drmId ? <span className="text-[11px] opacity-80">ID: {c.drmId}</span> : null}
+                                    </div>
+                                )}
+                                onSelect={(c) => { setSelectedCustomer(c); setCompanySearch(""); }}
+                                emptyText="No companies found — try another name or DRM id"
+                            />
+                            <SearchCombobox
+                                placeholder="Select person (staff) for meeting"
+                                selectedLabel={
+                                    selectedStaff
+                                        ? `${selectedStaff.fullName} — ${formatRoleLabel(selectedStaff.role)}`
+                                        : null
+                                }
+                                searchValue={staffSearch}
+                                onSearchChange={(v) => { setStaffSearch(v); setSelectedStaff(null); }}
+                                isLoading={staffSearchQuery.isLoading}
+                                options={staffSearchQuery.data ?? []}
+                                getOptionKey={(u) => u.id}
+                                renderOption={(u) => (
+                                    <div className="flex items-center justify-between gap-2">
+                                        <span className="font-medium">{u.fullName}</span>
+                                        <span className="text-[11px] opacity-80 whitespace-nowrap">{formatRoleLabel(u.role)}</span>
+                                    </div>
+                                )}
+                                onSelect={(u) => { setSelectedStaff(u); setStaffSearch(""); }}
+                                emptyText="No staff found"
+                            />
                         </div>
 
                         <div className="grid grid-cols-2 lg:grid-cols-3 gap-x-2 gap-y-3 mb-6">

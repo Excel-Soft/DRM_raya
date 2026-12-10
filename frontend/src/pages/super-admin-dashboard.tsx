@@ -30,6 +30,18 @@ import {
     CommandItem,
     CommandList,
 } from "@/components/ui/command";
+import { canonicalRoleKey } from "@/lib/legacy-role-keys";
+
+/** Super-admin picker label (no legacy "[L25]" suffix). */
+function rolePickerLabel(name: string): string {
+    return String(name ?? "")
+        .replace(/\s*\[L\d+\]\s*$/i, "")
+        .trim();
+}
+
+function rolePickerKey(name: string): string {
+    return canonicalRoleKey(name);
+}
 
 interface User {
     id: string;
@@ -92,17 +104,22 @@ function RoleMultiSelect({
         if (!q) return roles;
         return roles.filter(
             (r) =>
-                r.name.toLowerCase().includes(q) ||
+                rolePickerLabel(r.name).toLowerCase().includes(q) ||
                 (r.description || "").toLowerCase().includes(q),
         );
     }, [roles, search]);
 
-    const toggleRole = (roleName: string, checked: boolean) => {
+    const toggleRole = (roleKey: string, checked: boolean) => {
         if (checked) {
-            if (!value.includes(roleName)) onChange([...value, roleName]);
+            if (!value.includes(roleKey)) onChange([...value, roleKey]);
         } else {
-            onChange(value.filter((r) => r !== roleName));
+            onChange(value.filter((r) => r !== roleKey));
         }
+    };
+
+    const badgeLabel = (roleKey: string) => {
+        const match = roles.find((r) => rolePickerKey(r.name) === roleKey);
+        return match ? rolePickerLabel(match.name) : roleKey.replace(/_/g, " ");
     };
 
     return (
@@ -117,7 +134,7 @@ function RoleMultiSelect({
                 ) : (
                     value.map((r) => (
                         <Badge key={r} variant="secondary" className="text-[10px] uppercase">
-                            {r.replace(/_/g, " ")}
+                            {badgeLabel(r)}
                         </Badge>
                     ))
                 )}
@@ -135,20 +152,23 @@ function RoleMultiSelect({
                         <CommandList className={maxHeightClass}>
                             <CommandEmpty>No role found.</CommandEmpty>
                             <CommandGroup>
-                                {filtered.map((r) => (
+                                {filtered.map((r) => {
+                                    const key = rolePickerKey(r.name);
+                                    return (
                                     <CommandItem
                                         key={r.id}
-                                        value={r.name}
-                                        onSelect={() => toggleRole(r.name, !value.includes(r.name))}
+                                        value={rolePickerLabel(r.name)}
+                                        onSelect={() => toggleRole(key, !value.includes(key))}
                                         className="flex items-center gap-2 cursor-pointer"
                                     >
                                         <Checkbox
-                                            checked={value.includes(r.name)}
-                                            onCheckedChange={(checked) => toggleRole(r.name, !!checked)}
+                                            checked={value.includes(key)}
+                                            onCheckedChange={(checked) => toggleRole(key, !!checked)}
                                         />
-                                        <span className="text-[11px] uppercase">{r.name.replace(/_/g, " ")}</span>
+                                        <span className="text-[11px] uppercase">{rolePickerLabel(r.name)}</span>
                                     </CommandItem>
-                                ))}
+                                    );
+                                })}
                             </CommandGroup>
                         </CommandList>
                     </Command>
@@ -191,13 +211,13 @@ export default function SuperAdminDashboard() {
             setEditUserRoles([]);
             return;
         }
-        setEditUserRoles(
+        const raw =
             editingUser.roles?.length
-                ? [...editingUser.roles]
+                ? editingUser.roles
                 : editingUser.role
                   ? [editingUser.role]
-                  : [],
-        );
+                  : [];
+        setEditUserRoles([...new Set(raw.map((r) => canonicalRoleKey(r)).filter(Boolean))]);
     }, [editingUser]);
 
     const needsRoles = activeTab === "overview" || activeTab === "users" || isAddDialogOpen || !!editingUser;
@@ -729,7 +749,7 @@ export default function SuperAdminDashboard() {
                                         <TableHeader className="bg-muted/50"><TableRow><TableHead>System Name</TableHead><TableHead>Description</TableHead><TableHead className="text-right">Actions</TableHead></TableRow></TableHeader>
                                         <TableBody>
                                             {roles?.map(role => (
-                                                <TableRow key={role.id}><TableCell><code className="text-xs bg-muted px-1 rounded">{role.name}</code></TableCell><TableCell className="text-sm text-muted-foreground">{role.description || "N/A"}</TableCell><TableCell className="text-right"><Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => setEditingRole(role)}><Pencil className="h-4 w-4" /></Button></TableCell></TableRow>
+                                                <TableRow key={role.id}><TableCell><code className="text-xs bg-muted px-1 rounded">{rolePickerLabel(role.name)}</code></TableCell><TableCell className="text-sm text-muted-foreground">{role.description || "N/A"}</TableCell><TableCell className="text-right"><Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => setEditingRole(role)}><Pencil className="h-4 w-4" /></Button></TableCell></TableRow>
                                             ))}
                                         </TableBody>
                                     </Table>

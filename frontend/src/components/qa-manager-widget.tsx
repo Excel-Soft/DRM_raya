@@ -91,30 +91,28 @@ function SideLink({ label, href }: { label: string; href: string }) {
     );
 }
 
+const PK_TZ = "Asia/Karachi";
+
+function calendarDayInPk(isoOrDate: string | Date | null | undefined): string {
+    if (!isoOrDate) return "";
+    const d = typeof isoOrDate === "string" ? new Date(isoOrDate) : isoOrDate;
+    if (isNaN(d.getTime())) return "";
+    return d.toLocaleDateString("en-CA", { timeZone: PK_TZ });
+}
+
 const isTodayProject = (row: any) => {
-    // 1. Check raw date if available
-    const rawDate = row.raw?.qaReviewedAt || row.raw?.executiveSubmittedAt || row.raw?.updatedAt || row.raw?.createdAt;
-    if (rawDate) {
-        const d = new Date(rawDate);
-        if (!isNaN(d.getTime())) {
-            const today = new Date();
-            return d.getDate() === today.getDate() &&
-                   d.getMonth() === today.getMonth() &&
-                   d.getFullYear() === today.getFullYear();
-        }
+    const sentAt = row.raw?.executiveSubmittedAt || row.raw?.qaReviewedAt || row.raw?.updatedAt || row.raw?.createdAt;
+    const taskDay = calendarDayInPk(sentAt);
+    if (taskDay) {
+        return taskDay === calendarDayInPk(new Date());
     }
-    
-    // 2. Check time string
+
+    // 2. Check time string (yyyy-mm-dd only — do not treat clock times as "today")
     if (typeof row.time === "string") {
         const t = row.time.trim();
         if (t === "N/A") return false;
         
-        // Check local yyyy-mm-dd
-        const today = new Date();
-        const yyyy = today.getFullYear();
-        const mm = String(today.getMonth() + 1).padStart(2, '0');
-        const dd = String(today.getDate()).padStart(2, '0');
-        const localTodayStr = `${yyyy}-${mm}-${dd}`;
+        const localTodayStr = calendarDayInPk(new Date());
         
         if (t === localTodayStr) {
             return true;
@@ -131,10 +129,6 @@ const isTodayProject = (row: any) => {
             return false;
         }
         
-        // If it contains a colon (time format like 10:57 AM), it represents today's time
-        if (t.includes(":")) {
-            return true;
-        }
     }
     
     return false;
@@ -143,8 +137,10 @@ const isTodayProject = (row: any) => {
 // ── Main Component ─────────────────────────────────────────────────────────────
 export function QAManagerWidget() {
     const [, setLocation] = useLocation();
-    const [projectTab, setProjectTab] = useState<"today" | "pending" | "complete">("today");
-    const [sellingPeriod, setSellingPeriod] = useState("LD");
+    // Default "pending" — most QA work is tasks sent on earlier days still awaiting review;
+    // "Today" only shows items sent to QA today (PK).
+    const [projectTab, setProjectTab] = useState<"today" | "pending" | "complete">("pending");
+    const [sellingPeriod, setSellingPeriod] = useState("ALL");
     const [entriesCount, setEntriesCount] = useState("10");
     const [searchQuery, setSearchQuery] = useState("");
     // In-session only: rows hidden right after a QA action so the table stays
@@ -200,7 +196,8 @@ export function QAManagerWidget() {
     // pms-routes.ts's period convention spells "this week" as "WC", not the
     // "WK" this widget's own dropdown uses — remap so the real endpoint gets
     // a value it understands.
-    const statsPeriod = sellingPeriod === "WK" ? "WC" : sellingPeriod;
+    const statsPeriod =
+        sellingPeriod === "WK" ? "WC" : sellingPeriod === "ALL" ? "" : sellingPeriod;
 
     const { data: pmsStats } = useQuery({
         queryKey: ["/api/pms/stats", statsPeriod],
@@ -232,9 +229,21 @@ export function QAManagerWidget() {
     const { data: qaStatsData } = useQuery({
         queryKey: ["/api/product-posting/qa/dashboard-stats", statsPeriod],
         queryFn: async () => {
-            const res = await apiRequest("GET", `/api/product-posting/qa/dashboard-stats?period=${statsPeriod}`);
+            const q = statsPeriod ? `?period=${encodeURIComponent(statsPeriod)}` : "";
+            const res = await apiRequest("GET", `/api/product-posting/qa/dashboard-stats${q}`);
             return res.json();
         }
+    });
+
+    const changingLimit = Math.min(Math.max(parseInt(entriesCount, 10) || 10, 1), 200);
+    const { data: changingProjectsRes, isLoading: isLoadingChanging } = useQuery({
+        queryKey: ["/api/product-posting/qa/changing", changingLimit, searchQuery],
+        queryFn: async () => {
+            const params = new URLSearchParams({ limit: String(changingLimit) });
+            if (searchQuery.trim()) params.set("search", searchQuery.trim());
+            const res = await apiRequest("GET", `/api/product-posting/qa/changing?${params}`);
+            return res.json();
+        },
     });
 
     const { data: projectsData } = useQuery({
@@ -321,6 +330,8 @@ export function QAManagerWidget() {
             // refetch below is the real source of truth for both outcomes —
             // no client-side hiding needed.
             queryClient.invalidateQueries({ queryKey: ["/api/product-posting/qa/queue"] });
+            queryClient.invalidateQueries({ queryKey: ["/api/product-posting/qa/changing"] });
+            queryClient.invalidateQueries({ queryKey: ["/api/product-posting/qa/dashboard-stats"] });
             queryClient.invalidateQueries({ queryKey: ["/api/product-posting/verification/queue"] });
             queryClient.invalidateQueries({ queryKey: ["/api/tasks/my-executions"] });
             setIsStatusDialogOpen(false);
@@ -364,30 +375,34 @@ export function QAManagerWidget() {
         raw: p,
     })).filter((p: any) => !hiddenProjectKeys.includes(getProjectKey(p))) || [];
 
-    const changingProjectsData = queueRows.filter((p: any) => p.returnCount > 0).map((p: any, idx: number) => ({
-        no: idx + 1,
-        company: p.companyName || "N/A",
-        tasker: p.assignee?.name || "Posting Executive",
-        project: p.name || p.title,
-        qty: p.qty != null && Number(p.qty) > 0 ? String(p.qty) : "-",
-        invoiceNumber: p.invoiceNumber ? `#${p.invoiceNumber}` : "-",
-        status: p.phaseLabel || p.status,
-        time: p.updatedAt 
-            ? new Date(p.updatedAt).toLocaleTimeString('en-PK', { timeZone: 'Asia/Karachi', hour: '2-digit', minute: '2-digit', hour12: true }) 
-            : "N/A",
-        vmComment: p.vmComment || "",
-        id: p.taskId,
-        links: extractProvidedLinks(p),
-        raw: p,
-    })).filter((p: any) => !hiddenProjectKeys.includes(getProjectKey(p))) || [];
+    const changingProjectsData: (ProjectRow & { legacyReadOnly?: boolean })[] =
+        ((changingProjectsRes as any)?.data || []).map((p: any, idx: number) => ({
+            no: idx + 1,
+            company: p.companyName || "N/A",
+            tasker: p.assignee?.name || "Posting Executive",
+            project: p.projectName || p.title || "N/A",
+            qty: "-",
+            invoiceNumber: "-",
+            status: p.status === "Blocked" ? "Changing" : (p.status || "Changing"),
+            time: p.changedAt
+                ? new Date(p.changedAt).toLocaleString("en-PK", {
+                    timeZone: "Asia/Karachi",
+                    day: "2-digit",
+                    month: "short",
+                    year: "numeric",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                    hour12: true,
+                })
+                : "N/A",
+            vmComment: p.qaComment || "",
+            id: p.taskId,
+            links: [] as string[],
+            legacyReadOnly: p.source === "legacy",
+            raw: { ...p, projectId: p.projectId },
+        }));
 
-    const filteredChangingProjects = changingProjectsData
-        .filter((p: any) =>
-            p.company.toLowerCase().includes(searchQuery.toLowerCase()) ||
-            p.project.toLowerCase().includes(searchQuery.toLowerCase()) ||
-            p.tasker.toLowerCase().includes(searchQuery.toLowerCase())
-        )
-        .slice(0, parseInt(entriesCount));
+    const filteredChangingProjects = changingProjectsData;
 
     // Per-Link Verification data/actions — grouped summary + a "View Links"
     // modal fetching that task's full link list (shared with the manager's
@@ -460,8 +475,7 @@ export function QAManagerWidget() {
         .filter(isTodayProject)
         .map((row: any, idx: number) => ({ ...row, no: idx + 1 }));
 
-    const pendingProjects = allProjectsMapped
-        .filter((row: any) => !isTodayProject(row))
+  const pendingProjects = allProjectsMapped
         .map((row: any, idx: number) => ({ ...row, no: idx + 1 }));
 
     const completedProjects = ((completedQaData as any)?.data || []).map((p: any, idx: number) => ({
@@ -499,8 +513,9 @@ export function QAManagerWidget() {
                                     <SelectValue />
                                 </SelectTrigger>
                                 <SelectContent>
-                                    <SelectItem value="LD">LD</SelectItem>
+                                    <SelectItem value="ALL">All</SelectItem>
                                     <SelectItem value="TD">TD</SelectItem>
+                                    <SelectItem value="LD">LD</SelectItem>
                                     <SelectItem value="WK">WK</SelectItem>
                                 </SelectContent>
                             </Select>
@@ -795,14 +810,20 @@ export function QAManagerWidget() {
                                 </tr>
                             </thead>
                             <tbody>
-                                {filteredChangingProjects.length === 0 ? (
+                                {isLoadingChanging ? (
+                                    <tr>
+                                        <td colSpan={8} className="px-4 py-8 text-center text-gray-400">
+                                            Loading changing projects…
+                                        </td>
+                                    </tr>
+                                ) : filteredChangingProjects.length === 0 ? (
                                     <tr>
                                         <td colSpan={8} className="px-4 py-8 text-center text-gray-400">
                                             No matching records found.
                                         </td>
                                     </tr>
                                 ) : (
-                                    filteredChangingProjects.map((row: ProjectRow) => (
+                                    filteredChangingProjects.map((row: ProjectRow & { legacyReadOnly?: boolean }) => (
                                         <tr key={row.no} className="border-b hover:bg-gray-50 transition-colors dark:hover:bg-zinc-800">
                                             <td className="px-4 py-3 text-gray-500 dark:text-zinc-400">{row.no}</td>
                                             <td className="px-4 py-3 font-medium text-gray-800 uppercase dark:text-zinc-100">{row.company}</td>
@@ -818,12 +839,16 @@ export function QAManagerWidget() {
                                             </td>
                                             <td className="px-4 py-3 text-gray-500 font-medium dark:text-zinc-400">{row.time}</td>
                                             <td className="px-4 py-3 text-center">
-                                                <button
-                                                    onClick={() => openStatusDialog(row)}
-                                                    className="text-[#00a65a] hover:bg-emerald-50 p-1 rounded-full transition-colors dark:text-zinc-400"
-                                                >
-                                                    <ChevronRight className="h-5 w-5" />
-                                                </button>
+                                                {row.legacyReadOnly ? (
+                                                    <span className="text-[11px] text-gray-400 font-medium">Legacy</span>
+                                                ) : (
+                                                    <button
+                                                        onClick={() => openStatusDialog(row)}
+                                                        className="text-[#00a65a] hover:bg-emerald-50 p-1 rounded-full transition-colors dark:text-zinc-400"
+                                                    >
+                                                        <ChevronRight className="h-5 w-5" />
+                                                    </button>
+                                                )}
                                             </td>
                                         </tr>
                                     ))

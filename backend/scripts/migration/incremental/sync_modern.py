@@ -676,6 +676,36 @@ COMMIT;
 """
 
 
+def purge_pre_migration_app_data_sql(run: str) -> str:
+    """New-app-only customers, DD/PP projects, and product_posting_* rows (see purge-pre-migration-app-data.sql)."""
+    sql_path = Path(__file__).resolve().parents[1] / "purge-pre-migration-app-data.sql"
+    return sql_path.read_text(encoding="utf-8")
+
+
+def purge_pre_migration_invoices_sql(run: str) -> str:
+    """New-app test invoices (INV-00001 …) created before legacy go-live. They are not in
+    migration_legacy_ids and clutter Account -> Create Project after Old Data Import."""
+    return f"""
+SET lock_timeout = '15s';
+BEGIN;
+CREATE TEMP TABLE purge_inv ON COMMIT DROP AS
+  SELECT i.id, i.invoice_number
+    FROM drm.invoices i
+   WHERE i.invoice_number ~ '^INV-[0-9]+$'
+     AND NOT EXISTS (
+       SELECT 1 FROM migration_meta.migration_legacy_ids m
+        WHERE m.modern_table = 'invoices' AND m.modern_id = i.id::text
+     );
+DELETE FROM drm.invoices i USING purge_inv p WHERE i.id = p.id;
+SELECT json_build_object(
+  'purgedPreMigrationInvoices', (SELECT count(*)::int FROM purge_inv),
+  'purgedSample', COALESCE((SELECT json_agg(invoice_number ORDER BY invoice_number)
+                              FROM (SELECT invoice_number FROM purge_inv LIMIT 15) s), '[]'::json)
+);
+COMMIT;
+"""
+
+
 def invoice_items_sql(run: str) -> str:
     """invoices.items is built from webxl_invoice_item rows: rebuild it for every invoice whose items
     this import added/changed. "Before" = the item rows as they were before this import."""
@@ -1028,6 +1058,10 @@ def _extra_plan() -> list[tuple[str, dict]]:
 
 def run_sync(run: str, psql_file: Callable[[str], str], progress: Callable[[str], None], work: Path) -> list[dict]:
     out = []
+    progress("Updating new system: removing pre-migration test invoices (INV-*)")
+    out.append(_last_json(psql_file(_write(work, "purge_pre_migration_invoices.sql", purge_pre_migration_invoices_sql(run)))))
+    progress("Updating new system: removing pre-migration test companies / DD·PP projects")
+    out.append(_last_json(psql_file(_write(work, "purge_pre_migration_app_data.sql", purge_pre_migration_app_data_sql(run)))))
     progress("Updating new system: users (linking by e-mail)")
     out.append(_last_json(psql_file(_write(work, "sync_user_links.sql", users_link_sql(run)))))
     progress("Updating new system: Users")

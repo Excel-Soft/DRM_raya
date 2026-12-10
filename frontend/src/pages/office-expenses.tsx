@@ -174,6 +174,12 @@ const SearchableSelect = ({ options, value, onChange, placeholder = "Select..." 
   );
 };
 
+// Bill/Invoice upload limits. Files travel as data: URIs inside the JSON body (server limit
+// 50MB; base64 adds ~33%), so the combined size is capped at 35MB.
+const MAX_EXPENSE_FILES = 15;
+const MAX_EXPENSE_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_EXPENSE_TOTAL_BYTES = 35 * 1024 * 1024;
+
 // Uploaded expense files are stored as data: URIs (no server-side upload for
 // this page), but Chrome (and other Chromium browsers) blocks top-level
 // navigation straight to a data: URL — clicking <a href="data:..."
@@ -1092,17 +1098,43 @@ export default function OfficeExpenses() {
                     type="file" 
                     className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
                     value=""
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (file) {
+                    multiple
+                    disabled={(formData.files?.length || 0) >= MAX_EXPENSE_FILES}
+                    onChange={async (e) => {
+                      const picked = Array.from(e.target.files || []);
+                      if (!picked.length) return;
+                      const existing = formData.files || [];
+                      const room = MAX_EXPENSE_FILES - existing.length;
+                      const allowedExt = /\.(jpe?g|png|gif|bmp|webp|pdf|xlsx?)$/i;
+                      const problems: string[] = [];
+                      let totalBytes = existing.reduce((sum, f) => sum + Math.round(((f.url?.length || 0) * 3) / 4), 0);
+                      const accepted: File[] = [];
+                      for (const f of picked) {
+                        if (accepted.length >= room) { problems.push(`Only ${MAX_EXPENSE_FILES} files allowed — extra files skipped.`); break; }
+                        if (!allowedExt.test(f.name)) { problems.push(`${f.name}: file type not allowed`); continue; }
+                        if (f.size > MAX_EXPENSE_FILE_BYTES) { problems.push(`${f.name}: larger than 10MB`); continue; }
+                        if (totalBytes + f.size > MAX_EXPENSE_TOTAL_BYTES) { problems.push(`${f.name}: all files together can be up to 35MB`); continue; }
+                        totalBytes += f.size;
+                        accepted.push(f);
+                      }
+                      if (problems.length) {
+                        toast({ title: "Some files were not added", description: Array.from(new Set(problems)).slice(0, 4).join("\n"), variant: "destructive" });
+                      }
+                      if (!accepted.length) return;
+                      const read = (f: File) => new Promise<{ name: string; url: string }>((resolve, reject) => {
                         const reader = new FileReader();
-                        reader.onloadend = () => {
-                          setFormData(prev => ({ 
-                            ...prev, 
-                            files: [...(prev.files || []), { name: file.name, url: reader.result as string }] 
-                          }));
-                        };
-                        reader.readAsDataURL(file);
+                        reader.onloadend = () => resolve({ name: f.name, url: reader.result as string });
+                        reader.onerror = () => reject(reader.error);
+                        reader.readAsDataURL(f);
+                      });
+                      try {
+                        const added = await Promise.all(accepted.map(read));
+                        setFormData(prev => ({
+                          ...prev,
+                          files: [...(prev.files || []), ...added].slice(0, MAX_EXPENSE_FILES),
+                        }));
+                      } catch {
+                        toast({ title: "Could not read file", description: "Please try again.", variant: "destructive" });
                       }
                     }}
                     accept=".jpg,.jpeg,.png,.gif,.bmp,.webp,.pdf,.xls,.xlsx"
@@ -1110,16 +1142,15 @@ export default function OfficeExpenses() {
                   <div className="bg-[#f4f6f9] border border-r-0 border-gray-300 text-gray-600 px-4 py-2 text-[13px] rounded-l shrink-0 h-10 flex items-center pointer-events-none">
                     Choose File
                   </div>
-                  <div className="border border-gray-300 px-3 py-2 text-[13px] text-gray-500 flex-1 h-10 flex items-center bg-white dark:bg-zinc-900 truncate pointer-events-none">
-                    Click to add a file
-                  </div>
-                  <div className="bg-[#2bc185] hover:bg-[#25a873] flex items-center justify-center w-12 rounded-r shrink-0 h-10 border border-[#2bc185] pointer-events-none">
-                    <Plus className="w-5 h-5 text-white" />
+                  <div className="border border-gray-300 rounded-r px-3 py-2 text-[13px] text-gray-500 flex-1 h-10 flex items-center bg-white dark:bg-zinc-900 truncate pointer-events-none">
+                    {(formData.files?.length || 0) >= MAX_EXPENSE_FILES
+                      ? `Maximum ${MAX_EXPENSE_FILES} files added`
+                      : `Click to select one or more files (${formData.files?.length || 0}/${MAX_EXPENSE_FILES})`}
                   </div>
                 </div>
                 <div className="text-[12px] text-[#f26e6e] mt-1.5 leading-[1.3]">
                   Allowed file types: .jpg, .jpeg, .png, .gif, .bmp, .webp, .pdf, .xls, .xlsx<br />
-                  You can upload Files upto 10MBs.
+                  You can select multiple files at once: up to 15 files, 10MB each, 35MB in total.
                 </div>
               </div>
 

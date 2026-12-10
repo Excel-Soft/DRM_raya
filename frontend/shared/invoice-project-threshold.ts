@@ -13,6 +13,11 @@ export function meetsInvoiceProjectThreshold(paidPkr: number, totalPkr: number):
   return paid + 1e-6 >= invoiceMinimumProjectPkr(totalPkr);
 }
 
+/** Migrated webxl_invoice rows: invoice_number LEG-* — `total`/`grand_total` is already PKR. */
+export function isLegacyImportedInvoiceNumber(invoiceNumber?: string | null): boolean {
+  return /^LEG-/i.test(String(invoiceNumber ?? "").trim());
+}
+
 export function resolveInvoiceTotalPkr(input: {
   pkrTotal?: number | string | null;
   amountPkr?: number | string | null;
@@ -20,6 +25,7 @@ export function resolveInvoiceTotalPkr(input: {
   total?: number | string | null;
   dollarRate?: number | string | null;
   currency?: string | null;
+  invoiceNumber?: string | null;
 }): number {
   if (input.pkrTotal !== null && input.pkrTotal !== undefined && input.pkrTotal !== "") {
     return Math.max(0, Math.round(Number(input.pkrTotal)));
@@ -27,11 +33,14 @@ export function resolveInvoiceTotalPkr(input: {
   if (input.amountPkr !== null && input.amountPkr !== undefined && input.amountPkr !== "") {
     return Math.max(0, Math.round(Number(input.amountPkr)));
   }
-  const rate = Number(input.dollarRate) || 280;
   const nativeTotal = Number(input.grandTotal ?? input.total ?? 0);
-  if (String(input.currency || "").toUpperCase() === "PKR") {
+  if (
+    isLegacyImportedInvoiceNumber(input.invoiceNumber)
+    || String(input.currency || "").toUpperCase() === "PKR"
+  ) {
     return Math.max(0, Math.round(nativeTotal));
   }
+  const rate = Number(input.dollarRate) || 280;
   return Math.max(0, Math.round(nativeTotal * rate));
 }
 

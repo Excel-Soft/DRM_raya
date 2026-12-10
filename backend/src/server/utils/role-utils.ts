@@ -4,12 +4,19 @@
 // unchanged.
 export { ROLES, type RoleKey } from "@shared/roles";
 import { ROLES, type RoleKey } from "@shared/roles";
-import { canonicalRoleKey } from "@shared/legacy-role-keys";
+import { canonicalRoleKey, LEGACY_ROLE_KEYS } from "@shared/legacy-role-keys";
+
+/** Canonical keys from ROLES + legacy L-map — must not pass through fuzzy rules below. */
+const KNOWN_ROLE_KEYS = new Set<string>([
+  ...Object.values(ROLES),
+  ...Object.values(LEGACY_ROLE_KEYS),
+]);
 
 export function normalizeRole(role: string): RoleKey {
   if (!role) return ROLES.SALES_EXECUTIVE;
   role = canonicalRoleKey(role);
   if (!role) return ROLES.SALES_EXECUTIVE;
+  if (KNOWN_ROLE_KEYS.has(role)) return role as RoleKey;
 
   // Unify separators (spaces AND hyphens) so hyphenated and spaced variants
   // normalize identically (e.g. "super-hod" -> "super_hod"), and collapse the
@@ -36,12 +43,16 @@ export function normalizeRole(role: string): RoleKey {
   if (normalized.includes("sales") && normalized.includes("manager") && !normalized.includes("assistant")) return ROLES.SALES_MANAGER;
   if (normalized === "manager") return ROLES.SALES_MANAGER; // Map generic manager to sales manager
 
-  if (normalized.includes("assistant")) return ROLES.SALES_ASSISTANT_MANAGER;
   if (normalized.includes("dd")) {
     if (normalized.includes("exec")) return ROLES.DD_EXECUTIVE;
+    if (normalized.includes("assistant")) return "dd_assistant_manager" as RoleKey;
     if (normalized.includes("manager")) return ROLES.DD_MANAGER;
     return ROLES.DD_MANAGER; // Default for dd if neither found
   }
+  if (normalized.includes("service") && normalized.includes("assistant")) {
+    return ROLES.SERVICE_ASSISTANT_MANAGER;
+  }
+  if (normalized.includes("assistant")) return ROLES.SALES_ASSISTANT_MANAGER;
   if (normalized.includes("account")) return ROLES.ACCOUNT_MANAGER;
   if (normalized.includes("developer") || normalized.includes("dev")) return ROLES.DEVELOPER;
   if (normalized.includes("product") && normalized.includes("exec")) return ROLES.PRODUCT_POSTING_EXECUTIVE;
@@ -146,6 +157,12 @@ export function isManagerialRole(role?: string | null): boolean {
   if (n.toLowerCase().includes("exec")) return false;
 
   return managerTerms.some(term => n.toLowerCase().includes(term));
+}
+
+/** Check Duplication lead distribution to another user (not Private Pool ownership). */
+export function canDistributeLeadsToOtherUsers(role?: string | null): boolean {
+  const n = normalizeRole(role || "");
+  return n === ROLES.ADMIN || n === "super_admin" || n === ROLES.LEAD_MANAGER;
 }
 
 // A Lead Executive's job is to feed the pipeline for a Lead Manager to

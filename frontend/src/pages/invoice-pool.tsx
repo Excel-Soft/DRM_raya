@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
 import { Card, CardContent } from "@/components/ui/card";
@@ -11,6 +11,9 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 export default function InvoicePool() {
   const [activeTab, setActiveTab] = useState("Approved");
   const [selectedInvoiceId, setSelectedInvoiceId] = useState<string | null>(null);
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
+  const [company, setCompany] = useState("");
 
   const { data: invoices = [], isLoading } = useQuery<any[]>({
     queryKey: ["/api/sales/invoice-pool"],
@@ -63,18 +66,54 @@ export default function InvoicePool() {
   const isHodApprovedStatus = (s: string) => s === "APPROVED";
   const isPendingHodStatus = (s: string) => s === "PENDING_HOD" || s === "PENDING" || s === "PENDING_ACCOUNT";
 
+  // Pakistan calendar date of an invoice, 'YYYY-MM-DD' (for the date range filter).
+  const pkDate = (v: any): string => {
+    if (!v) return "";
+    const d = new Date(v);
+    if (isNaN(d.getTime())) return "";
+    return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Karachi" }).format(d);
+  };
+  const companyKey = (v: any) => String(v || "").trim().toLowerCase();
+
+  // Companies in the pool (within the selected dates), with invoice counts.
+  const companyList = useMemo(() => {
+    const map = new Map<string, { name: string; count: number }>();
+    for (const inv of invoices) {
+      const d = pkDate(inv.createdAt);
+      if (fromDate && (!d || d < fromDate)) continue;
+      if (toDate && (!d || d > toDate)) continue;
+      const name = String(inv.client || "").trim();
+      if (!name) continue;
+      const k = companyKey(name);
+      const row = map.get(k);
+      if (row) row.count += 1;
+      else map.set(k, { name, count: 1 });
+    }
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
+  }, [invoices, fromDate, toDate]);
+
+  // Date range + company filters apply to every tab (and its count).
+  const scopedInvoices = invoices.filter((inv) => {
+    const d = pkDate(inv.createdAt);
+    if (fromDate && (!d || d < fromDate)) return false;
+    if (toDate && (!d || d > toDate)) return false;
+    if (company && companyKey(inv.client) !== companyKey(company)) return false;
+    return true;
+  });
+  const filtersActive = !!(fromDate || toDate || company);
+
   const getTabCounts = () => {
     return {
-      Approved: invoices.filter(i => isHodApprovedStatus(i.finalStatus?.toUpperCase() || "")).length,
-      Pending: invoices.filter(i => isPendingHodStatus(i.finalStatus?.toUpperCase() || "")).length,
-      Rejected: invoices.filter(i => {
+      Approved: scopedInvoices.filter(i => isHodApprovedStatus(i.finalStatus?.toUpperCase() || "")).length,
+      Pending: scopedInvoices.filter(i => isPendingHodStatus(i.finalStatus?.toUpperCase() || "")).length,
+      Rejected: scopedInvoices.filter(i => {
         const s = i.finalStatus?.toUpperCase() || "";
         return s === "REJECTED";
       }).length,
     };
   };
 
-  const filteredInvoices = invoices.filter(i => {
+  const filteredInvoices = scopedInvoices.filter(i => {
     const s = i.finalStatus?.toUpperCase() || "";
     if (activeTab === "Approved") return isHodApprovedStatus(s);
     if (activeTab === "Pending") return isPendingHodStatus(s);
@@ -290,6 +329,63 @@ export default function InvoicePool() {
           </div>
         </div>
 
+        <div className="flex flex-wrap items-end gap-3 px-4 py-3 border-b border-slate-200 dark:border-zinc-800">
+          <div className="flex flex-col gap-1">
+            <label className="text-[11px] font-semibold uppercase text-slate-500 dark:text-zinc-400">From</label>
+            <input
+              type="date"
+              value={fromDate}
+              max={toDate || undefined}
+              onChange={(e) => setFromDate(e.target.value)}
+              className="h-9 rounded-md border border-slate-300 bg-transparent px-2 text-sm dark:border-zinc-700 dark:text-zinc-200"
+              data-testid="invoice-pool-from"
+            />
+          </div>
+          <div className="flex flex-col gap-1">
+            <label className="text-[11px] font-semibold uppercase text-slate-500 dark:text-zinc-400">To</label>
+            <input
+              type="date"
+              value={toDate}
+              min={fromDate || undefined}
+              onChange={(e) => setToDate(e.target.value)}
+              className="h-9 rounded-md border border-slate-300 bg-transparent px-2 text-sm dark:border-zinc-700 dark:text-zinc-200"
+              data-testid="invoice-pool-to"
+            />
+          </div>
+          <div className="flex flex-col gap-1 min-w-[260px] flex-1 max-w-[420px]">
+            <label className="text-[11px] font-semibold uppercase text-slate-500 dark:text-zinc-400">
+              Company ({companyList.length})
+            </label>
+            <input
+              list="invoice-pool-companies"
+              value={company}
+              onChange={(e) => setCompany(e.target.value)}
+              placeholder="All companies — type to search"
+              className="h-9 rounded-md border border-slate-300 bg-transparent px-2 text-sm dark:border-zinc-700 dark:text-zinc-200"
+              data-testid="invoice-pool-company"
+            />
+            <datalist id="invoice-pool-companies">
+              {companyList.map((c) => (
+                <option key={c.name} value={c.name}>{`${c.count} invoice${c.count === 1 ? "" : "s"}`}</option>
+              ))}
+            </datalist>
+          </div>
+          {filtersActive && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-9"
+              onClick={() => { setFromDate(""); setToDate(""); setCompany(""); }}
+            >
+              Clear
+            </Button>
+          )}
+          <div className="ml-auto text-sm text-slate-500 dark:text-zinc-400">
+            Showing <span className="font-semibold text-slate-700 dark:text-zinc-200">{filteredInvoices.length}</span> {activeTab.toLowerCase()} invoice{filteredInvoices.length === 1 ? "" : "s"}
+            {" "}· Total <span className="font-semibold text-slate-700 dark:text-zinc-200">Rs. {filteredInvoices.reduce((sum, i) => sum + Number(i.grandTotal || 0), 0).toLocaleString()}</span>
+          </div>
+        </div>
+
         <CardContent className="p-0">
           <Table>
             <TableHeader className="bg-slate-50/50 dark:bg-zinc-900/50">
@@ -297,6 +393,7 @@ export default function InvoicePool() {
                 <TableHead className="font-bold text-slate-600 dark:text-zinc-300">Invoice ID</TableHead>
                 <TableHead className="font-bold text-slate-600 dark:text-zinc-300">Client</TableHead>
                 <TableHead className="font-bold text-slate-600 dark:text-zinc-300">Service Title</TableHead>
+                <TableHead className="font-bold text-slate-600 dark:text-zinc-300">Date</TableHead>
                 <TableHead className="font-bold text-slate-600 dark:text-zinc-300">Grand Total</TableHead>
                 <TableHead className="font-bold text-slate-600 dark:text-zinc-300">HOD Status</TableHead>
                 <TableHead className="font-bold text-slate-600 dark:text-zinc-300">Account Status</TableHead>
@@ -307,14 +404,14 @@ export default function InvoicePool() {
             <TableBody>
               {isLoading ? (
                 <TableRow>
-                  <TableCell colSpan={8} className="h-24 text-center text-slate-500">
+                  <TableCell colSpan={9} className="h-24 text-center text-slate-500">
                     Loading invoices...
                   </TableCell>
                 </TableRow>
               ) : filteredInvoices.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={8} className="h-24 text-center text-slate-500">
-                    No {activeTab.toLowerCase()} invoices found.
+                  <TableCell colSpan={9} className="h-24 text-center text-slate-500">
+                    No {activeTab.toLowerCase()} invoices found{filtersActive ? " for the selected filters" : ""}.
                   </TableCell>
                 </TableRow>
               ) : (
@@ -328,6 +425,9 @@ export default function InvoicePool() {
                     </TableCell>
                     <TableCell className="text-slate-600 dark:text-zinc-400 truncate max-w-[200px]" title={invoice.serviceTitle}>
                       {invoice.serviceTitle || "-"}
+                    </TableCell>
+                    <TableCell className="text-slate-600 dark:text-zinc-400 whitespace-nowrap">
+                      {pkDate(invoice.createdAt) || "-"}
                     </TableCell>
                     <TableCell className="font-semibold text-slate-700 dark:text-zinc-300">
                       Rs. {Number(invoice.grandTotal || 0).toLocaleString()}

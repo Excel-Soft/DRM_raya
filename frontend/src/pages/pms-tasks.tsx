@@ -239,6 +239,25 @@ export default function PmsTasks() {
         onError: (err: any) => toast({ title: "Timer Error", description: err.message, variant: "destructive" })
     });
 
+    // Old-DRM task the executive never finished: move it once into the new flow (old links + time
+    // carried over), then start its timer like any other task.
+    const activateLegacyMutation = useMutation({
+        mutationFn: async (legacyTaskId: string) => {
+            return apiRequestJson<{ taskId: string }>("POST", `/api/pms/legacy-tasks/${legacyTaskId}/activate`, {});
+        },
+        onSuccess: (data: any, legacyTaskId: string) => {
+            invalidateTaskData();
+            const newId = data?.taskId;
+            const running = displayTasks.find((t: any) => t.timerStartedAt && t.id !== legacyTaskId);
+            if (newId && !running) {
+                startTimerMutation.mutate(newId);
+            } else {
+                toast({ title: "Old task moved to the new system", description: "Ab is task ka timer, docs aur complete normal tareeqe se chalenge." });
+            }
+        },
+        onError: (err: any) => toast({ title: "Could not start old task", description: err.message, variant: "destructive" })
+    });
+
     const stopTimerMutation = useMutation({
         mutationFn: async (taskId: string) => {
             return apiRequestJson("POST", `/api/tasks/${taskId}/timers/stop`);
@@ -923,7 +942,20 @@ export default function PmsTasks() {
                                                     {canExecuteTasks && (
                                                         <TableCell className="px-6 py-5 text-center">
                                                             {isLegacyTask ? (
-                                                                <span className="text-[10px] text-slate-400">Read-only</span>
+                                                                task.status !== 'Completed' && task.status !== 'READY_FOR_QA'
+                                                                    && String(task.assignedToUserId || '') === String((userData as any)?.id || '-') ? (
+                                                                    <button
+                                                                        onClick={() => activateLegacyMutation.mutate(task.id)}
+                                                                        disabled={activateLegacyMutation.isPending || startTimerMutation.isPending}
+                                                                        title="Start this old DRM task in the new system (old links and time are kept)"
+                                                                        className="inline-flex items-center gap-1 bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-full font-bold text-[11px] shadow-sm disabled:opacity-50"
+                                                                    >
+                                                                        <PlayCircle className="h-4 w-4" />
+                                                                        {activateLegacyMutation.isPending && activateLegacyMutation.variables === task.id ? 'Starting…' : 'Start'}
+                                                                    </button>
+                                                                ) : (
+                                                                    <span className="text-[10px] text-slate-400">Read-only</span>
+                                                                )
                                                             ) : (
                                                             <div className="flex items-center justify-center gap-2 relative">
                                                                 {task.status !== 'READY_FOR_QA' && task.status !== 'Completed' && (

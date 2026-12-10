@@ -5,15 +5,14 @@
  * server/routes.ts so the API is never public.
  *
  * Access control (enforced on the backend, never trusted from the client):
- *   - admin / super_admin / super_hod  -> all users
- *   - hod / manager roles              -> their department (plus self)
- *   - executive / other roles          -> self only (view only, cannot decide)
+ *   - admin / super_admin / super_hod / hod / account_manager -> all users (company-wide view)
+ *   - department managers (PP, D&D, SEO, IT, Software, etc.) -> their role-based team
+ *   - other managerial / executive roles -> department or self per penalty-permission rules
  * Cross-user access returns 403. Approve/Hold/Reject requires a managerial role.
  */
 import type { Express, Request, Response } from "express";
-import { pool } from "../db";
 import { normalizeRole, isManagerialRole } from "../utils/role-utils";
-import { DEPARTMENT_TEAM_ROLES, listDepartmentTeamIds } from "../middleware/penalty-permission";
+import { getAllowedEmployeeIds } from "../middleware/penalty-permission";
 import {
   fetchUsers,
   fetchUserById,
@@ -39,41 +38,9 @@ function getActiveRole(req: Request): string {
 }
 
 async function getAllowedUserIds(req: Request): Promise<string[] | null> {
-  const myId = getUserId(req);
-  if (!myId) return [];
-  const activeRole = getActiveRole(req);
-  if (FULL_ACCESS_ROLES.includes(activeRole)) return null;
-
-  // Department managers (PP / D&D / SEO-SMM / IT / Software): their role-based team, the same team
-  // as Add Penalty / Task System / Link Report (users.department is often empty or a sales value).
-  const teamRoles = DEPARTMENT_TEAM_ROLES[activeRole];
-  if (teamRoles) {
-    try {
-      return Array.from(new Set([String(myId), ...(await listDepartmentTeamIds(teamRoles))]));
-    } catch {
-      return [String(myId)];
-    }
-  }
-
-  // HOD + manager roles scoped to their OWN department (plus self).
-  if (activeRole === "hod" || isManagerialRole(activeRole)) {
-    try {
-      const me = await pool.query(`select department from drm.users where id::text = $1::text limit 1`, [myId]);
-      const dept = me.rows[0]?.department ?? null;
-      if (!dept) return [String(myId)];
-      const { rows } = await pool.query(
-        `select id from drm.users where department = $1 or id::text = $2::text`,
-        [dept, myId],
-      );
-      const ids = rows.map((r) => String(r.id));
-      ids.push(String(myId));
-      return Array.from(new Set(ids));
-    } catch {
-      return [String(myId)];
-    }
-  }
-  // executive / default: self only
-  return [String(myId)];
+  // Same row scope as Add Penalty / penalties list — admin & account manager see all;
+  // PP/D&D/etc. managers see their posting/dep team, not the whole company.
+  return getAllowedEmployeeIds(req, "view");
 }
 
 async function canView(req: Request, targetUserId: string): Promise<boolean> {
@@ -85,6 +52,13 @@ async function canView(req: Request, targetUserId: string): Promise<boolean> {
 function canDecide(req: Request): boolean {
   const role = getActiveRole(req);
   return FULL_ACCESS_ROLES.includes(role) || role === "hod" || isManagerialRole(role);
+}
+
+/** Inclusive calendar-month span (e.g. 2024-12-01 → 2026-12-01 = 24, not ~24.33 via 30-day buckets). */
+function calendarMonthsSpan(from: Date, to: Date): number {
+  let months = (to.getFullYear() - from.getFullYear()) * 12 + (to.getMonth() - from.getMonth());
+  if (to.getDate() < from.getDate()) months -= 1;
+  return months;
 }
 
 function parseDateRange(req: Request, res: Response): { from: Date; to: Date } | null {
@@ -107,7 +81,7 @@ function parseDateRange(req: Request, res: Response): { from: Date; to: Date } |
   // 24-month cap unless admin/super_admin/super_hod
   const exempt = FULL_ACCESS_ROLES.includes(getActiveRole(req));
   if (!exempt) {
-    const months = (to.getTime() - from.getTime()) / (30 * 86_400_000);
+    const months = calendarMonthsSpan(from, to);
     if (months > MAX_RANGE_MONTHS) {
       res.status(400).json({ error: "BadRequest", message: `Date range cannot exceed ${MAX_RANGE_MONTHS} months` });
       return null;

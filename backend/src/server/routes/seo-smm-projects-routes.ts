@@ -4,6 +4,7 @@ import { requireRole } from "../middleware/auth.middleware";
 import { AuditLogService } from "./services/audit-log.service";
 import { changeTaskStatus } from "./services/pms-transition.service";
 import { sqlDepartmentFamilyIn } from "@shared/project-department-variants";
+import { DEFAULT_TTL_MS, withPpLegacyCache } from "./services/pp-legacy-cache";
 
 const SEO_DEPT_SQL = sqlDepartmentFamilyIn("p.department_type", "seo_smm");
 
@@ -93,6 +94,256 @@ router.get("/projects", requireRole(...SEO_SMM_ROLES), async (req: Request, res:
   } catch (error) {
     console.error("Error fetching SEO/SMM projects:", error);
     res.status(500).json({ error: "Failed to fetch projects" });
+  }
+});
+
+/** Parse legacy MySQL datetime text (rejects 0000-00-00). */
+const LEGACY_TS = (col: string) =>
+  `case when btrim(${col}) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}' and btrim(${col}) not like '0000-%' then btrim(${col})::timestamptz end`;
+
+type SeoLegacyState = {
+  proId: string;
+  status: string | null;
+  magVerify: string | null;
+  verifiedAt: string | null;
+  proUpdate: string | null;
+  openAssignees: string | null;
+  openDueAt: string | null;
+  openActivityAt: string | null;
+  openCount: number;
+};
+
+// Old-DRM state for SEO/SMM projects imported from legacy_archive (read-only):
+// latest webxl_project_status row (status / mag_verify) and the open
+// webxl_task_assign rows (latest per project x user, active in the last 90
+// days — same "open" rule as pp-manager-legacy-queue.service.ts). Only ~40
+// projects, cached for DEFAULT_TTL_MS.
+async function fetchSeoSmmLegacyState(): Promise<Map<string, SeoLegacyState>> {
+  const rows = await withPpLegacyCache("seo-smm-legacy-state", DEFAULT_TTL_MS, async () => {
+    const r = await pool.query(`
+      with sp as materialized (
+        select p.id::text as project_id, btrim(m.legacy_id) as pro_id
+          from drm.projects p
+          join migration_meta.migration_legacy_ids m
+            on m.modern_table = 'projects' and m.modern_id = p.id::text
+         where coalesce(p.is_deleted, false) = false
+           and ${SEO_DEPT_SQL}
+      ),
+      lp as materialized (
+        select distinct on (btrim(ps.pro_id))
+               btrim(ps.pro_id) as pro_id,
+               btrim(ps.status) as status,
+               btrim(coalesce(ps.mag_verify, '')) as mv,
+               ${LEGACY_TS("ps.vfy_date")} as vfy_at,
+               ${LEGACY_TS("ps.pro_update")} as pro_update
+          from legacy_archive.webxl_project_status ps
+         where ps._source_table = 'webxl_project_status'
+           and btrim(ps.pro_id) = any(array(select pro_id from sp))
+         order by btrim(ps.pro_id), ps._legacy_pk::bigint desc nulls last
+      ),
+      la as materialized (
+        select distinct on (btrim(ta.pro_id), btrim(ta.user_id))
+               btrim(ta.pro_id) as pro_id,
+               btrim(ta.user_id) as user_id,
+               lower(btrim(coalesce(ta.stauts, ''))) as status,
+               btrim(coalesce(ta.fy_status, '')) as fy,
+               btrim(coalesce(ta.qa_status, '')) as qa,
+               ${LEGACY_TS("ta.soft_task_due_date")} as due_at,
+               coalesce(${LEGACY_TS("ta.last_update")}, ${LEGACY_TS("ta.assign_date")}) as activity_at
+          from legacy_archive.webxl_task_assign ta
+         where btrim(ta.pro_id) = any(array(select pro_id from sp))
+         order by btrim(ta.pro_id), btrim(ta.user_id), ta._legacy_pk::bigint desc nulls last
+      ),
+      oa as (
+        select la.pro_id,
+               string_agg(distinct coalesce(nullif(btrim(u.full_name), ''), u.name, u.username, wu.name, 'Unknown'), ', ') as names,
+               min(la.due_at) as due_at,
+               max(la.activity_at) as activity_at,
+               count(*)::int as n
+          from la
+          left join migration_meta.migration_legacy_ids um
+            on um.legacy_table = 'webxl_user' and um.legacy_id = la.user_id
+          left join drm.users u on u.id = um.modern_id::uuid
+          left join legacy_archive.webxl_user wu on wu.user_id = la.user_id
+         where la.fy <> '1'
+           and la.status not in ('end', 'completed', 'done', 'finish', 'finished', 'closed')
+           and not (la.status in ('stop', 'panding', 'pending') and la.qa = '1')
+           and coalesce(la.activity_at, la.due_at) >= now() - interval '90 days'
+         group by la.pro_id
+      )
+      select sp.project_id, sp.pro_id, lp.status, lp.mv, lp.vfy_at, lp.pro_update,
+             oa.names, oa.due_at, oa.activity_at, coalesce(oa.n, 0)::int as open_n
+        from sp
+        left join lp on lp.pro_id = sp.pro_id
+        left join oa on oa.pro_id = sp.pro_id
+    `);
+    return r.rows;
+  });
+  const map = new Map<string, SeoLegacyState>();
+  for (const row of rows as any[]) {
+    map.set(String(row.project_id), {
+      proId: row.pro_id,
+      status: row.status ?? null,
+      magVerify: row.mv ?? null,
+      verifiedAt: row.vfy_at ? new Date(row.vfy_at).toISOString() : null,
+      proUpdate: row.pro_update ? new Date(row.pro_update).toISOString() : null,
+      openAssignees: row.names ?? null,
+      openDueAt: row.due_at ? new Date(row.due_at).toISOString() : null,
+      openActivityAt: row.activity_at ? new Date(row.activity_at).toISOString() : null,
+      openCount: Number(row.open_n || 0),
+    });
+  }
+  return map;
+}
+
+const LEGACY_VERIFIED = new Set(["1", "yes"]);
+const LEGACY_APPROVED_WINDOW_MS = 90 * 24 * 60 * 60 * 1000;
+
+// GET /api/seo-smm/projects/queue — the manager dashboard's 4-tab project
+// section (Pending Approvals / Delay / Approved / Assigned), same shape as
+// /api/product-posting/manager/queue: one row per SEO/SMM project with
+// `bucket` ("pending" | "approved" | "assigned") and `isDelay`.
+//   pending  = latest sales-uploaded document status PENDING (old DRM: latest
+//              project status 'verify Data' and mag_verify <> 1)
+//   assigned = at least one open (non-Completed) task (old DRM: open
+//              webxl_task_assign rows on a manager-verified project)
+//   approved = latest document APPROVED and no task created since approval
+//              (old DRM: mag_verify = 1, verified in the last 90 days, no work)
+//   delay    = assigned and earliest open due date <= now + 3 days
+// Rows keep the field names of GET /projects so the existing verify/assign
+// modal works unchanged. Sorted newest project first.
+router.get("/projects/queue", requireRole(...SEO_SMM_ROLES), async (_req: Request, res: Response) => {
+  try {
+    const { rows } = await pool.query(`
+      select
+        p.id as "projectId",
+        p.name as project,
+        coalesce(c.company_name, 'Unknown') as company,
+        p.created_at as "projectCreatedAt",
+        p.updated_at as "updatedAt",
+        coalesce(nullif(btrim(su.full_name), ''), su.name, su.username) as "salesPerson",
+        pd.id as "documentId",
+        pd.document_url as "documentUrl",
+        pd.status as "documentStatus",
+        pd.created_at as "uploadedAt",
+        pdet.package_name as "packageName",
+        pdet.minisite_url as "minisiteUrl",
+        pdet.phone as "phone",
+        pdet.mobile as "mobile",
+        pdet.address as "address",
+        pdet.reference as "reference",
+        pdet.categories as "categories",
+        pdet.detail_notes as "detailNotes",
+        lt.id as "taskId",
+        lt.title as "taskTitle",
+        lt.status as "taskStatus",
+        lt.due_date as "taskDueDate",
+        lt.timer_started_at as "taskTimerStartedAt",
+        coalesce(ot.open_tasks, 0)::int as "openTasks",
+        coalesce(ot.total_tasks, 0)::int as "totalTasks",
+        ot.due_at as "dueAt",
+        ot.assignee_names as "assigneeName"
+      from drm.projects p
+      left join drm.customers c on c.id = p.customer_id
+      left join drm.users su on su.id = p.created_by
+      left join lateral (
+        select * from drm.project_documents pd2
+         where pd2.project_id = p.id
+         order by pd2.created_at desc
+         limit 1
+      ) pd on true
+      left join lateral (
+        select * from drm.project_details pdet2
+         where pdet2.project_id = p.id
+         order by pdet2.updated_at desc nulls last
+         limit 1
+      ) pdet on true
+      left join lateral (
+        -- Latest task of the current approval cycle (see GET /projects).
+        select * from drm.tasks t2
+         where t2.project_id = p.id and coalesce(t2.is_deleted, false) = false
+           and pd.id is not null and t2.created_at >= pd.updated_at
+         order by t2.created_at desc
+         limit 1
+      ) lt on true
+      left join lateral (
+        select count(*) filter (where t.status::text not in ('Completed', 'Cancelled'))::int as open_tasks,
+               count(*)::int as total_tasks,
+               min(t.due_date) filter (where t.status::text not in ('Completed', 'Cancelled')) as due_at,
+               string_agg(distinct coalesce(nullif(btrim(u.full_name), ''), u.name, u.username), ', ')
+                 filter (where t.status::text not in ('Completed', 'Cancelled')) as assignee_names
+          from drm.tasks t
+          left join drm.users u on u.id = t.assigned_to_user_id
+         where t.project_id = p.id and coalesce(t.is_deleted, false) = false
+      ) ot on true
+      where coalesce(p.is_deleted, false) = false
+        and ${SEO_DEPT_SQL}
+    `);
+
+    let legacy = new Map<string, SeoLegacyState>();
+    try {
+      legacy = await fetchSeoSmmLegacyState();
+    } catch (legacyErr) {
+      console.error("SEO/SMM legacy queue state failed (non-fatal):", legacyErr);
+    }
+
+    const now = Date.now();
+    const delayCutoff = now + 3 * 24 * 60 * 60 * 1000;
+    const out: any[] = [];
+    for (const r of rows as any[]) {
+      const lg = legacy.get(String(r.projectId));
+      let bucket: "pending" | "approved" | "assigned" | null = null;
+      let legacyReadOnly = false;
+      let dueAt: string | null = r.dueAt ? new Date(r.dueAt).toISOString() : null;
+      let assigneeName: string | null = r.assigneeName || null;
+      let activityAt: string | null = null;
+
+      if (Number(r.openTasks) > 0) {
+        bucket = "assigned";
+      } else if (r.documentId) {
+        if (r.documentStatus === "PENDING") bucket = "pending";
+        else if (r.documentStatus === "APPROVED" && !r.taskId) bucket = "approved";
+      } else if (lg) {
+        const verified = LEGACY_VERIFIED.has(String(lg.magVerify || "").toLowerCase());
+        legacyReadOnly = true;
+        if (verified && lg.openCount > 0) {
+          bucket = "assigned";
+          dueAt = lg.openDueAt;
+          assigneeName = lg.openAssignees;
+          activityAt = lg.openActivityAt;
+        } else if (lg.status === "verify Data" && !verified) {
+          bucket = "pending";
+          activityAt = lg.proUpdate;
+        } else if (verified && Number(r.totalTasks) === 0) {
+          const vAt = lg.verifiedAt || lg.proUpdate;
+          if (vAt && now - new Date(vAt).getTime() <= LEGACY_APPROVED_WINDOW_MS) {
+            bucket = "approved";
+            activityAt = vAt;
+          }
+        }
+      }
+      if (!bucket) continue;
+
+      const due = dueAt ? new Date(dueAt).getTime() : NaN;
+      const sortSrc = r.projectCreatedAt || activityAt || r.updatedAt;
+      out.push({
+        ...r,
+        dueAt,
+        assigneeName,
+        bucket,
+        isDelay: bucket === "assigned" && Number.isFinite(due) && due <= delayCutoff,
+        legacyReadOnly,
+        legacyProjectNumber: lg?.proId ?? null,
+        legacyStatus: lg?.status ?? null,
+        lastActivityAt: activityAt || r.uploadedAt || r.updatedAt || null,
+        sortAt: sortSrc ? new Date(sortSrc).toISOString() : null,
+      });
+    }
+    out.sort((a, b) => String(b.sortAt || "").localeCompare(String(a.sortAt || "")));
+    res.json({ success: true, data: out });
+  } catch (error) {
+    console.error("Error fetching SEO/SMM project queue:", error);
+    res.status(500).json({ error: "Failed to fetch project queue" });
   }
 });
 

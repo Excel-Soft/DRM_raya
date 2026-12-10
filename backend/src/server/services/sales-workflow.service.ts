@@ -78,7 +78,9 @@ export async function validateQuotationItemsForCustomer(
   customerId: string | null | undefined,
   productIds: string[],
   repUserId: string,
-  opts?: { forQuotationId?: string | null },
+  // allowWithoutFollowup: old-DRM quotations being edited (they were made before the
+  // follow-up rule existed) — a line with no follow-up is accepted without a link.
+  opts?: { forQuotationId?: string | null; allowWithoutFollowup?: boolean },
 ): Promise<
   | { ok: true; items: QuotationItemEligibility[]; downstreamKind: DownstreamKind }
   | { ok: false; code: string; message: string; details?: unknown }
@@ -150,6 +152,13 @@ export async function validateQuotationItemsForCustomer(
           const en = normalizeProductLabel(e.subserviceName);
           return pn.startsWith(en) || en.startsWith(pn);
         });
+    }
+    if (!match && opts?.allowWithoutFollowup) {
+      const slice: DownstreamKind = isGmCatalogProductName(productName) ? "gm" : "invoice";
+      if (slice === "gm") gmCount++;
+      else invoiceCount++;
+      items.push({ productId, productName, followupId: null, followupDetailId: null, downstreamSlice: slice });
+      continue;
     }
     if (!match) {
       return {
@@ -304,6 +313,59 @@ export async function revalidateStoredQuotationEligibility(
   return { ok: true };
 }
 
+/**
+ * Duplicate-quotation guard (same customer + same service). Blocks when another quotation
+ * for that service on that customer is still open (not rejected, not used, made in the last
+ * 60 days), or was turned
+ * into an invoice / GM within the last DUPLICATE_QUOTATION_DAYS days — whoever made it.
+ * Old-DRM quotations store the product *name* in product_id, so they match by name too.
+ */
+export const DUPLICATE_QUOTATION_DAYS = 30;
+export async function findDuplicateQuotationForService(
+  client: PoolClient,
+  customerId: string | null | undefined,
+  productId: string,
+  excludeQuotationId?: string | null,
+): Promise<{ id: string; company: string | null; productName: string; converted: boolean; invoiceNumber: string | null } | null> {
+  if (!customerId || !UUID_RE.test(String(customerId)) || !productId) return null;
+  const res = await client.query(
+    `with p as (
+       select coalesce(
+         (select name from drm.service_subservices where id::text = $2),
+         (select name from drm.services where id::text = $2),
+         $2) as name
+     )
+     select q.id::text, q.company, p.name as product_name,
+            (q.converted_invoice_id is not null or q.converted_gm_id is not null or q.converted_at is not null) as converted,
+            (select i.invoice_number from drm.invoices i where i.id::text = q.converted_invoice_id::text limit 1) as invoice_number
+       from quotations q
+       join quotation_items qi on qi.quotation_id = q.id
+       cross join p
+      where q.customer_id::text = $1::text
+        and (qi.product_id = $2 or lower(btrim(qi.product_id)) = lower(btrim(p.name)))
+        and lower(coalesce(q.hod_status, '')) <> 'rejected'
+        and ($3::text is null or q.id::text <> $3::text)
+        and (
+          -- still open: only recent ones (old-DRM quotations left "Pending" for months are stale)
+          ((q.converted_invoice_id is null and q.converted_gm_id is null and q.converted_at is null)
+            and q.created_at >= now() - interval '60 days')
+          or coalesce(q.converted_at, q.updated_at) >= now() - ($4::int * interval '1 day')
+        )
+      order by q.created_at desc
+      limit 1`,
+    [String(customerId), String(productId), excludeQuotationId ?? null, DUPLICATE_QUOTATION_DAYS],
+  );
+  const r = res.rows[0];
+  if (!r) return null;
+  return { id: r.id, company: r.company, productName: r.product_name, converted: !!r.converted, invoiceNumber: r.invoice_number ?? null };
+}
+
+export function duplicateQuotationMessage(d: { productName: string; converted: boolean; invoiceNumber: string | null }): string {
+  return d.converted
+    ? `"${d.productName}" for this customer was already invoiced${d.invoiceNumber ? ` (${d.invoiceNumber})` : ""} in the last ${DUPLICATE_QUOTATION_DAYS} days. A duplicate quotation is not allowed.`
+    : `An open quotation for "${d.productName}" already exists on this customer. Use that quotation instead of making a duplicate.`;
+}
+
 export async function assertQuotationForInvoiceCreate(
   client: PoolClient,
   quotationId: string,
@@ -317,6 +379,15 @@ export async function assertQuotationForInvoiceCreate(
   }
   if (q.hod_status !== "approved") {
     return { ok: false, code: "NOT_APPROVED", message: "Quotation is not HOD-approved" };
+  }
+  {
+    // Same customer + same service already invoiced / quoted (e.g. an old-DRM quotation and a
+    // new one for the same "product posting") -> no second invoice.
+    const items = await client.query(`select product_id from quotation_items where quotation_id = $1`, [quotationId]);
+    for (const it of items.rows) {
+      const dup = await findDuplicateQuotationForService(client, q.customer_id, String(it.product_id || ""), quotationId);
+      if (dup) return { ok: false, code: "DUPLICATE_QUOTATION_PRODUCT", message: duplicateQuotationMessage(dup) };
+    }
   }
   if (q.converted_invoice_id || q.converted_gm_id) {
     return { ok: false, code: "ALREADY_CONSUMED", message: "Quotation has already been used" };

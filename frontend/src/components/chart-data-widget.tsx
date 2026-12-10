@@ -41,7 +41,7 @@ export function ChartDataWidget({ period }: { period?: string }) {
         }
     });
 
-    const rows = chartData?.data || [];
+    const rows = Array.isArray(chartData?.data) ? chartData.data : [];
     const total = chartData?.total || 0;
     const limit = parseInt(entries, 10);
     const startIdx = total > 0 ? (page - 1) * limit + 1 : 0;

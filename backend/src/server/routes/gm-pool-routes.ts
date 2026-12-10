@@ -33,6 +33,11 @@ import { companyHasBlockingTempGm } from "../services/temp-gm-guards";
 import { transitionWorkflowStatus } from "./services/workflow-status.service.js";
 import { ApiError } from "../utils/api-error";
 import {
+  assertCanCreateServiceRenewalGm,
+  canBypassActiveGmForServiceRenewal,
+  isServiceRenewalWorkflowRole,
+} from "../utils/service-renewal-gm";
+import {
   WORKFLOW_ENTITY_TYPES,
   GM_WORKFLOW_STAGES,
   GM_LOAN_ADMIN_GATE_STATES,
@@ -529,8 +534,16 @@ export function registerGmPoolRoutes(app: Express) {
     dollarRate: z.coerce.number().optional(),
     pkr: z.coerce.number().optional(),
     package: z.string().optional(),
+    entryType: z.string().optional(),
+    memberId: z.string().optional(),
+    orderId: z.string().optional(),
+    abDiscount: z.coerce.number().optional(),
+    extraDiscount: z.coerce.number().optional(),
+    extraPkrDiscount: z.coerce.number().optional(),
+    extraDiscountHod: z.coerce.number().optional(),
     notes: z.string().optional(),
     paymentStatus: z.string().optional(),
+    accountType: z.string().optional(),
   }).strict();
 
   const updateSchema = z.object({
@@ -571,6 +584,12 @@ export function registerGmPoolRoutes(app: Express) {
       // re-sends that same entry's own Member Id/Order Id/Company — exclude it
       // from these checks or an entry would permanently "collide with itself".
       const excludeId = typeof req.query.excludeId === "string" && req.query.excludeId.trim() ? req.query.excludeId.trim() : "";
+      const customerId =
+        typeof req.query.customerId === "string" && req.query.customerId.trim()
+          ? req.query.customerId.trim()
+          : "";
+      const entryType =
+        typeof req.query.entryType === "string" ? req.query.entryType.trim() : "";
 
       let memberIdExists = false;
       let orderIdExists = false;
@@ -582,7 +601,11 @@ export function registerGmPoolRoutes(app: Express) {
       const activeStatusClause = `lower(coalesce(status::text, '')) NOT IN ('rejected', 'cancelled', 'withdrawn')`;
       const excludeIdClause = excludeId ? ` AND id <> $2` : "";
 
-      if (memberId) {
+      const renewalBypass =
+        customerId &&
+        (await canBypassActiveGmForServiceRenewal(req, customerId, entryType || "Renewal"));
+
+      if (memberId && !renewalBypass) {
         const params = excludeId ? [memberId, excludeId] : [memberId];
         const check = await pool.query(
           `SELECT id FROM drm.gm_entries
@@ -594,7 +617,7 @@ export function registerGmPoolRoutes(app: Express) {
         memberIdExists = check.rows.length > 0;
       }
 
-      if (orderId) {
+      if (orderId && !renewalBypass) {
         const params = excludeId ? [orderId, excludeId] : [orderId];
         const check = await pool.query(
           `SELECT id FROM drm.gm_entries
@@ -632,6 +655,13 @@ export function registerGmPoolRoutes(app: Express) {
           params
         );
         companyExists = check.rows.length > 0;
+        if (
+          companyExists &&
+          customerId &&
+          (await canBypassActiveGmForServiceRenewal(req, customerId, entryType || "Renewal"))
+        ) {
+          companyExists = false;
+        }
       }
 
       return res.json({ memberIdExists, orderIdExists, companyExists });
@@ -976,6 +1006,35 @@ export function registerGmPoolRoutes(app: Express) {
         }
       }
 
+      if (isServiceRenewalWorkflowRole(actingRole)) {
+        const renewalCustomerId = parsed.companyId ?? null;
+        if (!renewalCustomerId) {
+          return res.status(400).json({
+            error: "CUSTOMER_REQUIRED",
+            code: "CUSTOMER_REQUIRED",
+            message: "Select the customer from the service pool for RC renewal GM.",
+          });
+        }
+        try {
+          await assertCanCreateServiceRenewalGm(req, renewalCustomerId, parsed.type);
+        } catch (renewalErr) {
+          if (renewalErr instanceof ApiError) {
+            return res.status(renewalErr.status).json({
+              error: renewalErr.code,
+              code: renewalErr.code,
+              message: renewalErr.message,
+            });
+          }
+          throw renewalErr;
+        }
+        if (canonicalGmType !== GM_TYPES.FULL) {
+          return res.status(400).json({
+            error: "Service renewal GM must be a full payment GM (not loan or installment).",
+            code: "INVALID_GM_TYPE",
+          });
+        }
+      }
+
       const loanCheck = checkLoanGmEnabled(gmConfig, canonicalGmType);
       if (!loanCheck.ok) {
         return res.status(400).json({ error: loanCheck.message, code: loanCheck.code });
@@ -1023,12 +1082,19 @@ export function registerGmPoolRoutes(app: Express) {
         );
         const userRoleStr = ((req.user as any)?.role || "").toLowerCase();
         const isPrivileged = ["admin", "super_admin", "sales_manager"].includes(userRoleStr);
-        if (existingGmCheck.rows.length > 0 && !isPrivileged) {
+        const renewalBypass =
+          parsed.companyId &&
+          (await canBypassActiveGmForServiceRenewal(req, parsed.companyId, parsed.type));
+        if (existingGmCheck.rows.length > 0 && !isPrivileged && !renewalBypass) {
           throw new ApiError(400, "DUPLICATE_COMPANY", "Company already exists. Duplicate GM entries are not allowed.");
         }
       }
 
-      if (parsed.memberId && !req.body.allowDuplicate) {
+      const renewalReuseBypass =
+        parsed.companyId &&
+        (await canBypassActiveGmForServiceRenewal(req, parsed.companyId, parsed.type));
+
+      if (parsed.memberId && !req.body.allowDuplicate && !renewalReuseBypass) {
         const existingMemberCheck = await pool.query(
           `SELECT id FROM drm.gm_entries 
             WHERE lower(trim(member_id)) = lower(trim($1)) 
@@ -1041,7 +1107,7 @@ export function registerGmPoolRoutes(app: Express) {
         }
       }
 
-      if (parsed.orderId && !req.body.allowDuplicate) {
+      if (parsed.orderId && !req.body.allowDuplicate && !renewalReuseBypass) {
         const existingOrderCheck = await pool.query(
           `SELECT id FROM drm.gm_entries 
             WHERE lower(trim(order_id)) = lower(trim($1)) 
@@ -1224,7 +1290,10 @@ export function registerGmPoolRoutes(app: Express) {
           LIMIT 1`,
         [finalCustomerId, parsed.companyName]
       );
-      if ((duplicateCheck.rowCount ?? 0) > 0) {
+      const renewalDupBypass =
+        finalCustomerId &&
+        (await canBypassActiveGmForServiceRenewal(req, finalCustomerId, parsed.type));
+      if ((duplicateCheck.rowCount ?? 0) > 0 && !renewalDupBypass) {
         return res.status(400).json({ error: "Validation Error: A GM entry already exists for this customer or company." });
       }
 
@@ -1367,6 +1436,7 @@ export function registerGmPoolRoutes(app: Express) {
       // the main `status` column is left as 'Withdrawn' until Sales fixes whatever
       // the withdrawal reason called out and resubmits, same as the rejection case.
       let isResubmission = false;
+      let resubmitAfterWithdrawal = false;
       let resubmitCompanyName: string | null = null;
       let resubmitSalesPersonId: string | null = null;
 
@@ -1377,7 +1447,8 @@ export function registerGmPoolRoutes(app: Express) {
         );
         const entry = entryCheck.rows[0];
         const currentStatus = entry?.approval_status ?? null;
-        const isWithdrawnResubmission = entry?.withdrawal_status === "approved" && entry?.status === "Withdrawn";
+        const isWithdrawnResubmission = entry?.withdrawal_status === "approved" && (entry?.status === "Withdrawn" || currentStatus === "rejected_by_hod");
+        resubmitAfterWithdrawal = isWithdrawnResubmission;
         isResubmission = currentStatus === "rejected_by_hod" || isWithdrawnResubmission;
         resubmitCompanyName = entry?.company_name ?? null;
         resubmitSalesPersonId = entry?.sales_person_id ?? entry?.created_by ?? null;
@@ -1495,6 +1566,8 @@ export function registerGmPoolRoutes(app: Express) {
         fields.push(`hod_comment = NULL`);
         fields.push(`hod_approved_at = NULL`);
         fields.push(`hod_approved_by = NULL`);
+        // A withdrawn GM changed after approval must be checked by the GM account again.
+        if (resubmitAfterWithdrawal) fields.push(`account_manager_status = 'pending'`);
       }
 
       if (fields.length === 0) {
@@ -2156,16 +2229,34 @@ export function registerGmPoolRoutes(app: Express) {
       if (updates.dollarRate !== undefined) { fields.push(`dollar_rate = $${paramIdx++}`); values.push(updates.dollarRate); }
       if (updates.pkr !== undefined) { fields.push(`amount_pkr = $${paramIdx++}`); values.push(updates.pkr); }
       if (updates.package !== undefined) { fields.push(`package_type = $${paramIdx++}`); values.push(updates.package); }
+      if (updates.entryType !== undefined) { fields.push(`entry_type = $${paramIdx++}`); values.push(updates.entryType); }
+      if (updates.memberId !== undefined) { fields.push(`member_id = $${paramIdx++}`); values.push(updates.memberId); }
+      if (updates.orderId !== undefined) { fields.push(`order_id = $${paramIdx++}`); values.push(updates.orderId); }
+      if (updates.abDiscount !== undefined) { fields.push(`alibaba_discount_usd = $${paramIdx++}`); values.push(updates.abDiscount); }
+      if (updates.extraDiscount !== undefined) { fields.push(`extra_discount_usd = $${paramIdx++}`); values.push(updates.extraDiscount); }
+      if (updates.extraPkrDiscount !== undefined) { fields.push(`extra_discount_pkr = $${paramIdx++}`); values.push(updates.extraPkrDiscount); }
+      if (updates.extraDiscountHod !== undefined) { fields.push(`extra_discount_hod = $${paramIdx++}`); values.push(updates.extraDiscountHod); }
       if (updates.notes !== undefined) { fields.push(`notes = $${paramIdx++}`); values.push(updates.notes); }
       if (updates.paymentStatus !== undefined) { fields.push(`payment_status = $${paramIdx++}`); values.push(updates.paymentStatus); }
       if (fields.length === 0) return res.json({ success: true, message: "No changes applied" });
       fields.push("updated_at = NOW()");
       values.push(id);
       const result = await pool.query(
-        `UPDATE drm.gm_entries SET ${fields.join(", ")} WHERE id = $${paramIdx} AND approval_status = 'pending_super_hod' RETURNING *`,
+        `UPDATE drm.gm_entries SET ${fields.join(", ")}
+          WHERE id = $${paramIdx}
+            AND COALESCE(is_deleted, false) = false
+            AND (
+              approval_status = 'pending_super_hod'
+              OR update_request_status = 'pending_super_hod'
+            )
+          RETURNING *`,
         values
       );
-      if (!result.rowCount) return res.status(404).json({ error: "GM entry not found or not in Super HOD pending status" });
+      if (!result.rowCount) {
+        return res.status(404).json({
+          error: "GM entry not found or not awaiting Super HOD review (approval or update request)",
+        });
+      }
       res.json({ success: true, message: "Entry updated by Super HOD", data: result.rows[0] });
     } catch (err) {
       res.status(500).json({ error: "Failed to update GM entry" });
@@ -2336,11 +2427,12 @@ export function registerGmPoolRoutes(app: Express) {
       const result = await client.query(
         `UPDATE drm.gm_entries
          SET withdrawal_status = 'approved',
-             status = 'Withdrawn',
+             -- gm_entry_status has no 'Withdrawn' value; withdrawal_status marks it.
+             -- account_manager_status is kept (delete allowed only while not account-approved).
+             status = 'Rejected',
              approval_status = 'rejected_by_hod',
              hod_status = 'Rejected',
              final_status = 'rejected',
-             account_manager_status = 'pending',
              super_hod_status = NULL,
              hod_approved_at = NULL,
              hod_approved_by = NULL,
@@ -2410,7 +2502,10 @@ export function registerGmPoolRoutes(app: Express) {
       const result = await pool.query(
         `SELECT id, drm_id, company_name, member_id, order_id, status,
                 withdrawal_reason, withdrawal_requested_at, withdrawal_requested_by,
-                created_at
+                created_at, amount_usd, account_manager_status,
+                COALESCE(NULLIF(btrim(sales_person_name), ''),
+                         (SELECT u.name FROM drm.users u WHERE u.id = drm.gm_entries.sales_person_id),
+                         (SELECT u.name FROM drm.users u WHERE u.id = drm.gm_entries.created_by)) AS sales_person_name
          FROM drm.gm_entries
          WHERE withdrawal_status = 'pending_hod' AND is_deleted = false${pendingWithdrawalsScope}
          ORDER BY withdrawal_requested_at ASC`,
@@ -2428,7 +2523,7 @@ export function registerGmPoolRoutes(app: Express) {
       const { id } = req.params;
       const result = await pool.query(
         `UPDATE drm.gm_entries
-         SET status = 'Withdrawn',
+         SET status = 'Pending',
              approval_status = 'pending_hod',
              hod_status = 'Pending',
              account_manager_status = 'pending',
@@ -2493,6 +2588,33 @@ export function registerGmPoolRoutes(app: Express) {
     }
   });
 
+  // GET /gm-pool/:id/delete-preview — what deleting this GM will also remove/reset,
+  // shown in the confirm prompt before the user deletes.
+  router.get("/gm-pool/:id/delete-preview", requireGmSalesActionPermission(GM_SALES_ACTION_KEYS.GM_DELETE), async (req, res) => {
+    try {
+      if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+      const { id } = req.params;
+      const { rows: [r] } = await pool.query(
+        `SELECT
+           (SELECT count(*) FROM drm.product_posting_invoices ppi WHERE ppi.gm_id = $1::text)::int AS invoices,
+           (SELECT count(*) FROM drm.projects p
+             WHERE coalesce(p.is_deleted, false) = false
+               AND (p.gm_id = $1::text OR p.invoice_id IN (SELECT ppi.id FROM drm.product_posting_invoices ppi WHERE ppi.gm_id = $1::text)))::int AS projects,
+           (SELECT string_agg(coalesce(q.company, 'Quotation'), ', ') FROM drm.quotations q
+             WHERE q.converted_gm_id = $1::text OR q.id = (SELECT quotation_id FROM drm.gm_entries WHERE id = $1)
+                OR q.id::text IN (
+                 SELECT mq.modern_id FROM migration_meta.migration_legacy_ids mg
+                   JOIN legacy_archive.webxl_verify_gm v ON v._source_table = 'webxl_verify_gm' AND v._legacy_pk = mg.legacy_id
+                   JOIN migration_meta.migration_legacy_ids mq ON mq.modern_table = 'quotations' AND mq.legacy_id = btrim(v.used_quo_id::text)
+                  WHERE mg.modern_table = 'gm_entries' AND mg.modern_id = $1::text)) AS quotations`,
+        [id]
+      );
+      return res.json({ invoices: r?.invoices ?? 0, projects: r?.projects ?? 0, quotation: r?.quotations ?? null });
+    } catch (err) {
+      return res.status(500).json({ error: "Failed to load delete preview" });
+    }
+  });
+
   router.delete("/gm-pool/:id", requireGmSalesActionPermission(GM_SALES_ACTION_KEYS.GM_DELETE, { auditUnauthorizedAttempt: true }), async (req, res) => {
     const client = await pool.connect();
     try {
@@ -2502,7 +2624,8 @@ export function registerGmPoolRoutes(app: Express) {
       await client.query("BEGIN");
 
       const checkRes = await client.query(
-        `SELECT approval_status, hod_status, hod_approved_at, final_status, status, created_by
+        `SELECT approval_status, hod_status, hod_approved_at, final_status, status, created_by,
+                withdrawal_status, account_manager_status
          FROM drm.gm_entries WHERE id = $1 AND coalesce(is_deleted, false) = false FOR UPDATE`,
         [id]
       );
@@ -2536,6 +2659,15 @@ export function registerGmPoolRoutes(app: Express) {
         await client.query("ROLLBACK");
         return res.status(403).json({ error: "HOD approved GM entries cannot be deleted." });
       }
+      // After an approved withdrawal the entry may be deleted only while the GM account
+      // has it Pending or Rejected — never once the account approved it.
+      if (
+        String(gmRow.withdrawal_status || "").toLowerCase() === "approved" &&
+        String(gmRow.account_manager_status || "").toLowerCase() === "approved"
+      ) {
+        await client.query("ROLLBACK");
+        return res.status(403).json({ error: "This GM is already approved by the GM account and cannot be deleted." });
+      }
 
       const role = normalizeRole((req.user as any).activeRoleId || req.user.roleId || "");
       const isOrgWide = role === ROLES.ADMIN || role === ROLES.SUPER_HOD;
@@ -2548,9 +2680,39 @@ export function registerGmPoolRoutes(app: Express) {
       // hard-deleted here. drm.projects.invoice_id has no live FK to this table
       // (declared in schema.ts/migrations but never applied to this DB — verified
       // against pg_constraint), so this cannot throw a FK violation.
+      // Projects auto-created from this GM (directly or via its product-posting
+      // invoices) are soft-deleted, then the invoices removed.
+      const projRes = await client.query(
+        `UPDATE drm.projects SET is_deleted = true, updated_at = NOW()
+          WHERE coalesce(is_deleted, false) = false
+            AND (gm_id = $1::text
+                 OR invoice_id IN (SELECT ppi.id FROM drm.product_posting_invoices ppi WHERE ppi.gm_id = $1::text))
+          RETURNING id`,
+        [id]
+      );
       const invRes = await client.query(
         `DELETE FROM drm.product_posting_invoices WHERE gm_id = $1 RETURNING id`,
         [id]
+      );
+      // The quotation this GM consumed becomes un-used again and goes back to the HOD
+      // queue (pending, with a note) so the HOD can edit and re-approve it.
+      const actorName = String((req.user as any)?.name || (req.user as any)?.fullName || (req.user as any)?.username || "").trim();
+      const quoteRes = await client.query(
+        `UPDATE drm.quotations q
+            SET converted_gm_id = NULL, converted_at = NULL,
+                hod_status = NULL, hod_reviewed_by = NULL, hod_reviewed_at = NULL,
+                hod_comment = $2, confirmed_at = coalesce(confirmed_at, NOW()), updated_at = NOW()
+          WHERE q.converted_gm_id = $1::text
+             OR ((q.id = (SELECT quotation_id FROM drm.gm_entries WHERE id = $1)
+                  -- old-DRM GM: its quotation is webxl_verify_gm.used_quo_id
+                  OR q.id::text IN (
+                       SELECT mq.modern_id FROM migration_meta.migration_legacy_ids mg
+                         JOIN legacy_archive.webxl_verify_gm v ON v._source_table = 'webxl_verify_gm' AND v._legacy_pk = mg.legacy_id
+                         JOIN migration_meta.migration_legacy_ids mq ON mq.modern_table = 'quotations' AND mq.legacy_id = btrim(v.used_quo_id::text)
+                        WHERE mg.modern_table = 'gm_entries' AND mg.modern_id = $1::text))
+                 AND q.converted_gm_id IS NULL AND q.converted_invoice_id IS NULL)
+          RETURNING q.id`,
+        [id, `GM deleted on ${new Date().toISOString().slice(0, 10)}${actorName ? ` by ${actorName}` : ""} - quotation un-used, please review/edit and approve again`]
       );
 
       const result = await client.query(
@@ -2565,7 +2727,13 @@ export function registerGmPoolRoutes(app: Express) {
       }
 
       await client.query("COMMIT");
-      return res.json({ success: true, message: "Entry deleted", invoicesDeleted: invRes.rowCount });
+      return res.json({
+        success: true,
+        message: "Entry deleted",
+        invoicesDeleted: invRes.rowCount,
+        projectsDeleted: projRes.rowCount,
+        quotationsReleased: quoteRes.rowCount,
+      });
     } catch (err) {
       try { await client.query("ROLLBACK"); } catch {}
       return res.status(500).json({ error: "Failed to delete entry" });

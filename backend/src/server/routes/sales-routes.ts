@@ -22,9 +22,16 @@ import { customers, targetSystemDailyTargets, targetSystemUserTargets, users, se
 import crypto from "crypto";
 import { ensureBvReportsSchema } from "../repositories/bv-reports.repository";
 import { generateDrmId, resolveOrCreateCanonicalDrmId } from "../utils/drm-id-utils";
-import { isLeadPoolOrgWideViewer, isManagerialRole, normalizeRole, resolveActingRole, ROLES, shouldSkipLeadAutoOwnership } from "../utils/role-utils";
-import { assertCanEditCustomer } from "../utils/ownership";
-import { closedServicesForCustomer } from "../services/public-pool-followup.service";
+import { canDistributeLeadsToOtherUsers, isLeadPoolOrgWideViewer, isManagerialRole, normalizeRole, resolveActingRole, ROLES, shouldSkipLeadAutoOwnership } from "../utils/role-utils";
+import { assertCanEditCustomer, getRequestRole, getRequestUserId, hasFullAccess, userIdsEqual } from "../utils/ownership";
+import {
+  assertServiceRenewalWorkflowAccess,
+  canBypassFollowupExclusivityLock,
+} from "../utils/service-renewal-gm";
+import {
+  normServiceName,
+  serviceLocksForCustomer,
+} from "../services/public-pool-followup.service";
 import { sendError, ApiError } from "../utils/api-error";
 import { recordAssignment, getAssignmentHistory } from "../utils/assignment-history";
 import { getDepartmentFilterUserIds } from "./dashboard-routes";
@@ -201,6 +208,35 @@ function appendLeadPoolSelfOwnerScope(
   conditions.push(
     `(c.owner_user_id = ${p} OR (c.owner_user_id IS NULL AND c.created_by = ${p}))`,
   );
+}
+
+/**
+ * Service-department Private Pool, as in the old DRM (webxl_company.assignId = user):
+ * the user's own Private/GMBV leads, plus migrated companies that still have no
+ * owner in the new system (most were moved to pool_type 'Service' from the old
+ * service pool) but whose old DRM assignId is this user. Read-only scope — no
+ * customer row is changed.
+ */
+function appendServicePrivatePoolScope(
+  conditions: string[],
+  addParam: (value: any) => string,
+  userId: string,
+): void {
+  const p = addParam(userId);
+  conditions.push(`(
+    ((c.pool_type = 'Private' OR c.pool_type = 'GMBV')
+      AND (c.owner_user_id = ${p} OR (c.owner_user_id IS NULL AND c.created_by = ${p})))
+    OR (c.owner_user_id IS NULL AND c.id IN (
+      SELECT cm.modern_id::uuid
+        FROM legacy_archive.webxl_company w
+        JOIN migration_meta.migration_legacy_ids cm
+          ON cm.entity_type = 'customer' AND cm.legacy_table = 'webxl_company' AND cm.legacy_id = btrim(w.id::text)
+       WHERE btrim(w."assignId"::text) = (
+         SELECT um.legacy_id FROM migration_meta.migration_legacy_ids um
+          WHERE um.entity_type = 'user' AND um.legacy_table = 'webxl_user' AND um.modern_id = ${p}::text
+          LIMIT 1)
+    ))
+  )`);
 }
 
 function resolveTracingLegacyServiceId(mainService: string): string | null {
@@ -628,6 +664,10 @@ async function buildLeadPoolList(
       }
       break;
     case "private":
+      if (!orgWide && normalizeRole(roleId || "").includes("service")) {
+        appendServicePrivatePoolScope(conditions, addParam, userId);
+        break;
+      }
       conditions.push("(c.pool_type = 'Private' OR c.pool_type = 'GMBV')");
       if (!orgWide) {
         appendLeadPoolSelfOwnerScope(conditions, addParam, userId);
@@ -2792,8 +2832,9 @@ export function registerSalesRoutes(app: Express) {
       // columns are NOT NULL, so an empty value is stored as '' (phone_normalized
       // stays NULL, which the unique phone index ignores).
       if (!companyVal || !accountVal || !emailVal || !(mobileVal || phoneVal)) {
-        return res.status(400).json({ success: false, message: "Company name, person name, email and mobile number are required" });
+        return res.status(400).json({ success: false, message: "Company name, account holder name, email and mobile number are required" });
       }
+      const contactForPhoneCol = phoneVal || mobileVal || "";
 
       // Enforce allowed countries
       const allowedCountries = ["Pakistan", "USA", "UAE"];
@@ -2807,7 +2848,7 @@ export function registerSalesRoutes(app: Express) {
 
       // Normalize phone (digits only)
       const normalizePhone = (p: string) => p.replace(/\D/g, "");
-      const phoneNormalized = phoneVal ? normalizePhone(phoneVal) || null : null;
+      const phoneNormalized = contactForPhoneCol ? normalizePhone(contactForPhoneCol) || null : null;
       const mobileNormalized = mobileVal ? normalizePhone(mobileVal) : null;
 
       // Uniqueness checks. This used to be up to 8 separate sequential
@@ -2885,7 +2926,7 @@ export function registerSalesRoutes(app: Express) {
           rcLink: req.body.rcLink || null,
           email: emailVal,
           emails: emailsList,
-          phone: phoneVal || "",
+          phone: contactForPhoneCol,
           phoneNormalized,
           accountName: accountVal,
           ntn: ntn?.trim() || null,
@@ -2937,7 +2978,7 @@ export function registerSalesRoutes(app: Express) {
             rcLink: req.body.rcLink || null,
             email: emailVal,
             emails: emailsList,
-            phone: phoneVal || "",
+            phone: contactForPhoneCol,
             phoneNormalized,
             accountName: accountVal,
             ntn: ntn?.trim() || null,
@@ -3061,6 +3102,10 @@ export function registerSalesRoutes(app: Express) {
           }
           break;
         case "private":
+          if (!orgWide && activeRole.includes("service")) {
+            appendServicePrivatePoolScope(conditions, addParam, req.user.userId);
+            break;
+          }
           conditions.push("(c.pool_type = 'Private' OR c.pool_type = 'GMBV')");
           if (!orgWide) {
             appendLeadPoolSelfOwnerScope(conditions, addParam, req.user.userId);
@@ -3135,9 +3180,19 @@ export function registerSalesRoutes(app: Express) {
          group by legacy_sid
       `;
 
+      // Service department Private Pool (old DRM): main-service tabs count the
+      // follow-up service entries the user added (webxl_follow_up_services.added_by).
+      const ownServiceCounts = poolParam === "private" && !orgWide && activeRole.includes("service");
+      const ownServiceQuery = `
+        select trim(l.legacy_service_id) as legacy_sid, count(*)::int as total
+          from drm.follow_up_service_lines l
+         where l.added_by = $1::uuid
+           and trim(coalesce(l.legacy_service_id, '')) in ('316','317','318','319','332')
+         group by 1
+      `;
       const [gradeResult, serviceResult] = await Promise.all([
         pool.query(gradeQuery, params),
-        pool.query(serviceQuery, params),
+        ownServiceCounts ? pool.query(ownServiceQuery, [req.user.userId]) : pool.query(serviceQuery, params),
       ]);
 
       const counts: Record<string, number> = { ...(gradeResult.rows[0] || {}) };
@@ -3189,8 +3244,12 @@ export function registerSalesRoutes(app: Express) {
         return `$${params.length}`;
       };
 
+      // Service department Private Pool (old DRM): the tabs list the follow-up
+      // service entries the user added, same as tracing/summary counts them.
+      const ownServiceLines = poolParam === "private" && !orgWide && activeRole.includes("service");
       switch (poolParam) {
         case "private":
+          if (ownServiceLines) break;
           conditions.push("(c.pool_type = 'Private' OR c.pool_type = 'GMBV')");
           if (!orgWide) {
             appendLeadPoolSelfOwnerScope(conditions, addParam, req.user.userId);
@@ -3226,6 +3285,10 @@ export function registerSalesRoutes(app: Express) {
       if (legacyId) {
         params.push(legacyId);
         lineParts[0] = `trim(coalesce(l.legacy_service_id, '')) = $${params.length}`;
+      }
+      if (ownServiceLines) {
+        params.push(req.user.userId);
+        lineParts.push(`l.added_by = $${params.length}::uuid`);
       }
       if (gradeRaw && gradeRaw.toLowerCase() !== "all") {
         params.push(gradeRaw.toLowerCase());
@@ -3691,9 +3754,60 @@ export function registerSalesRoutes(app: Express) {
 
       const isPrivileged = isManagerialRole(((req.user as any).activeRoleId || req.user.roleId));
       if (!isPrivileged) {
+        const viewerId = getRequestUserId(req);
         const owner = data.followup.assigned_to ?? data.followup.created_by;
-        if (owner && owner !== req.user.userId) {
+        let allowed = owner && viewerId && userIdsEqual(owner, viewerId);
+        if (!allowed) {
+          try {
+            await assertServiceRenewalWorkflowAccess(req, customerId);
+            allowed = true;
+          } catch {
+            /* keep false */
+          }
+        }
+        if (!allowed) {
           return res.status(403).json({ error: "Forbidden" });
+        }
+      }
+
+      // Most follow-ups keep their services only in drm.follow_up_service_lines (old-DRM
+      // style rows: service_type = sub-service name). When the new-style tables are empty,
+      // map those lines onto the catalog so the "Follow The Customer" modal can pre-check
+      // the services (and grade / purpose / method / comment) of the previous follow-up.
+      if (!(data.services || []).length && !(data.subServices || []).length && !(data.subServiceDetails || []).length) {
+        const lines = await pool.query(
+          `SELECT DISTINCT ON (l.id)
+                  ss.id::text AS id, ss.code, ss.name, ss.service_id::text AS service_id,
+                  svc.code AS service_code, svc.name AS service_name,
+                  -- stored as labels ("New Sell", "In-meeting"); the modal's selects use codes (NEW_SELL, IN_MEETING)
+                  nullif(btrim(upper(regexp_replace(btrim(coalesce(l.purpose, '')), '[^A-Za-z0-9]+', '_', 'g')), '_'), '') AS purpose, l.service_grade AS grade,
+                  nullif(btrim(upper(regexp_replace(btrim(coalesce(l.method, '')), '[^A-Za-z0-9]+', '_', 'g')), '_'), '') AS method,
+                  nullif(btrim(upper(regexp_replace(btrim(coalesce(l.service_comment, '')), '[^A-Za-z0-9]+', '_', 'g')), '_'), '') AS comment, l.note,
+                  CASE WHEN btrim(coalesce(l.talk_time, '')) ~ '^[0-9]+$' THEN btrim(l.talk_time)::int END AS talk_time_minutes,
+                  coalesce(l.legacy_created_at, l.created_at) AS activity_at
+             FROM drm.follow_up_service_lines l
+             JOIN drm.service_subservices ss
+               ON lower(btrim(regexp_replace(ss.name, '\\s*package\\s*$', '', 'i')))
+                = lower(btrim(regexp_replace(l.service_type, '\\s*package\\s*$', '', 'i')))
+             JOIN drm.services svc ON svc.id = ss.service_id
+            WHERE l.follow_up_id = $1 AND l.service_type IS NOT NULL
+            ORDER BY l.id, (ss.code LIKE 'FUP\\_%') DESC, ss.code`,
+          [followupId],
+        );
+        if (lines.rows.length) {
+          const svcSeen = new Map<string, any>();
+          for (const r of lines.rows) {
+            if (!svcSeen.has(r.service_id)) svcSeen.set(r.service_id, { id: r.service_id, code: r.service_code, name: r.service_name });
+          }
+          data.services = Array.from(svcSeen.values());
+          data.subServices = lines.rows.map((r: any) => ({
+            id: r.id, code: r.code, name: r.name, service_id: r.service_id, service_code: r.service_code,
+          }));
+          data.subServiceDetails = lines.rows.map((r: any) => ({
+            subservice_id: r.id, service_id: r.service_id, service_code: r.service_code, subservice_code: r.code,
+            purpose: r.purpose, grade: r.grade, method: r.method, comment: r.comment, note: r.note,
+            talk_time_minutes: r.talk_time_minutes ?? null, activity_at: r.activity_at, attachments: [],
+          }));
         }
       }
 
@@ -3708,7 +3822,12 @@ export function registerSalesRoutes(app: Express) {
             customerId: data.followup.customer_id,
             notes: data.followup.notes,
             method: data.followup.method,
-            reservationType: data.followup.reservation_type,
+            // Old rows often hold the purpose here ("New Sell", "Inform", "Choose..."). Only hand back a
+            // valid reservation code, otherwise the prefilled modal fails with INVALID_RESERVATION.
+            reservationType: (() => {
+              const r = normalizeCode(String(data.followup.reservation_type ?? ""));
+              return r && allowedReservations.has(r as any) ? r : null;
+            })(),
             talkTimeSeconds: Number(data.followup.talk_time_seconds ?? 0),
             dueAt: data.followup.due_at,
             dateTime: data.followup.date_time,
@@ -3745,8 +3864,18 @@ export function registerSalesRoutes(app: Express) {
       if (!existing) return res.status(404).json({ error: "Followup not found" });
       const isPrivileged = isManagerialRole(((req.user as any).activeRoleId || req.user.roleId));
       if (!isPrivileged) {
+        const viewerId = getRequestUserId(req);
         const owner = existing.assigned_to ?? existing.created_by;
-        if (owner && owner !== req.user.userId) {
+        let allowed = owner && viewerId && userIdsEqual(owner, viewerId);
+        if (!allowed) {
+          try {
+            await assertServiceRenewalWorkflowAccess(req, customerId);
+            allowed = true;
+          } catch {
+            /* keep false */
+          }
+        }
+        if (!allowed) {
           return res.status(403).json({ error: "Forbidden" });
         }
       }
@@ -4072,39 +4201,15 @@ export function registerSalesRoutes(app: Express) {
         talkTimeSeconds: req.body.talk_time_seconds ?? req.body.talkTimeSeconds,
       });
 
-      // Stage 8: a follow-up may only be logged on a lead/customer the caller owns
-      // (managers: their team; admin/super_admin: any). Throws 403/404.
-      // 2026-11-30: anyone may also follow up a SERVICE that is open in the Public
-      // Pool (Follow up) — no follow-up on it for 60 days and no quotation/invoice
-      // in 60 days. The company stays with its owner (never re-assigned here).
+      // 2026-12-10 (user decision): anyone may follow up ANY company on ANY service.
+      // The only limit is the per-service 60-day lock enforced further down
+      // (serviceLocksForCustomer): a service another person followed up / quoted /
+      // invoiced in the last 60 days stays theirs. The company stays with its owner.
+      // assertCanEditCustomer is kept only for its 404 (customer must exist).
       try {
         await assertCanEditCustomer(req, parsed.customerId, "customer");
       } catch (ownErr) {
         if (!(ownErr instanceof ApiError) || ownErr.status !== 403) throw ownErr;
-        const ids = new Set<string>([
-          ...(parsed.subServiceIds ?? []),
-          ...((parsed.subServiceDetails ?? []).map((d: any) => d.subServiceId).filter(Boolean) as string[]),
-        ]);
-        const codes = new Set<string>([
-          ...Object.values(parsed.subServices ?? {}).flat(),
-          ...((parsed.subServiceDetails ?? []).map((d: any) => d.subServiceCode).filter(Boolean) as string[]),
-        ]);
-        const { rows: subRows } = ids.size || codes.size
-          ? await pool.query(
-              `SELECT DISTINCT name FROM drm.service_subservices WHERE id::text = ANY($1::text[]) OR code = ANY($2::text[])`,
-              [[...ids], [...codes]],
-            )
-          : { rows: [] as any[] };
-        const names = subRows.map((r: any) => String(r.name));
-        if (!names.length) throw ownErr; // no service selected -> owner rule applies
-        const closed = await closedServicesForCustomer(parsed.customerId, names);
-        if (closed.length) {
-          throw new ApiError(
-            403,
-            "FORBIDDEN",
-            `This company belongs to another sales person and these services are not open for follow-up yet (followed up / quoted in the last 60 days): ${closed.join(", ")}`,
-          );
-        }
       }
 
       const reservationNormalized = parsed.reservationType ? normalizeCode(parsed.reservationType) : undefined;
@@ -4263,26 +4368,27 @@ export function registerSalesRoutes(app: Express) {
         // follow-up endpoint has its own narrower AI-Services-only lock.
         const lockedSubIds = new Set<string>();
         const lockedDetails: Array<{ subServiceId: string; name: string; reason: string }> = [];
-        if (subServiceIds.length) {
-          const lockRes = await client.query(
-            `select distinct on (d.subservice_id) d.subservice_id, f.created_by, u.name
-               from drm.followup_subservice_details d
-               join drm.follow_ups f on f.id = d.followup_id
-               left join drm.users u on u.id = f.created_by
-              where f.customer_id = $1 and d.subservice_id = any($2::uuid[])
-                and d.created_at >= now() - interval '60 days'
-              order by d.subservice_id, d.created_at desc`,
-            [parsed.customerId, subServiceIds],
-          );
+        const bypassExclusivity =
+          hasFullAccess(getRequestRole(req)) || (await canBypassFollowupExclusivityLock(req, parsed.customerId));
+        const viewerUserId = getRequestUserId(req);
+        if (subServiceIds.length && !bypassExclusivity) {
+          // Old-DRM follow-ups, new follow-ups, quotations and direct invoices of the
+          // last 60 days all count (services/public-pool-followup.service.ts).
           const subMetaById = new Map(subServices.map((s) => [s.id, s]));
-          for (const row of lockRes.rows as Array<{ subservice_id: string; created_by: string; name: string | null }>) {
-            if (row.created_by === req.user.userId) continue;
-            lockedSubIds.add(row.subservice_id);
-            const meta = subMetaById.get(row.subservice_id);
+          const locks = await serviceLocksForCustomer(
+            parsed.customerId,
+            subServiceIds.map((id) => String(subMetaById.get(id)?.name || "")).filter(Boolean),
+          );
+          for (const id of subServiceIds) {
+            const meta = subMetaById.get(id);
+            const lock = meta?.name ? locks.get(normServiceName(String(meta.name))) : undefined;
+            if (!lock) continue;
+            if (viewerUserId && userIdsEqual(lock.userId, viewerUserId)) continue;
+            lockedSubIds.add(id);
             lockedDetails.push({
-              subServiceId: row.subservice_id,
-              name: meta?.name || row.subservice_id,
-              reason: `locked by ${row.name || "another user"} until 60 days after their follow-up`,
+              subServiceId: id,
+              name: meta?.name || id,
+              reason: "locked — another user is working on this service (60 days)",
             });
           }
         }
@@ -4443,23 +4549,23 @@ export function registerSalesRoutes(app: Express) {
   app.get("/api/sales/customers/:id/service-locks", async (req, res) => {
     try {
       if (!req.user) return res.status(401).json({ error: "Not authenticated" });
-      const result = await pool.query(
-        `select distinct on (d.subservice_id) d.subservice_id, f.created_by, u.name, d.created_at
-           from drm.followup_subservice_details d
-           join drm.follow_ups f on f.id = d.followup_id
-           left join drm.users u on u.id = f.created_by
-          where f.customer_id = $1
-            and d.created_at >= now() - interval '60 days'
-          order by d.subservice_id, d.created_at desc`,
-        [req.params.id],
-      );
+      const customerId = req.params.id;
+      if (hasFullAccess(getRequestRole(req)) || (await canBypassFollowupExclusivityLock(req, customerId))) {
+        return res.json({ locks: [] });
+      }
+      const viewerUserId = getRequestUserId(req);
+      const subs = await pool.query(`select id::text as id, name from drm.service_subservices`);
+      const locks = await serviceLocksForCustomer(customerId, subs.rows.map((r: any) => String(r.name)));
       res.json({
-        locks: result.rows.map((r: any) => ({
-          subServiceId: r.subservice_id,
-          lockedByUserId: r.created_by,
-          lockedByName: r.name || "another user",
-          lockedUntil: new Date(new Date(r.created_at).getTime() + 60 * 24 * 60 * 60 * 1000).toISOString(),
-        })),
+        locks: subs.rows
+          .map((r: any) => ({ id: String(r.id), lock: locks.get(normServiceName(String(r.name))) }))
+          .filter((x) => x.lock && !(viewerUserId && userIdsEqual(x.lock.userId, viewerUserId)))
+          .map((x) => ({
+            subServiceId: x.id,
+            lockedByUserId: x.lock!.userId,
+            lockedByName: "another user",
+            lockedUntil: x.lock!.until.toISOString(),
+          })),
       });
     } catch (err) {
       console.error("Error fetching service locks", err);
@@ -4900,13 +5006,16 @@ export function registerSalesRoutes(app: Express) {
         return res.status(401).json({ error: "Not authenticated" });
       }
 
-      // Validate required fields
       const { companyName, accountName, email, phone, region, grade } = req.body;
+      const mobileVal = req.body.mobile?.toString?.().trim();
+      const phoneVal = phone?.toString?.().trim();
+      const contactForPhoneCol = phoneVal || mobileVal || "";
 
-      if (!companyName || !accountName || !email || !phone || !region || !grade) {
+      if (!companyName?.trim() || !accountName?.trim() || !email?.trim() || !contactForPhoneCol) {
         return res.status(400).json({
           error: "Missing required fields",
-          required: ["companyName", "accountName", "email", "phone", "region", "grade"]
+          message: "Company name, account holder name, email and mobile number are required",
+          required: ["companyName", "accountName", "email", "mobile or phone"],
         });
       }
 
@@ -4914,18 +5023,18 @@ export function registerSalesRoutes(app: Express) {
       const drmId = await resolveOrCreateCanonicalDrmId(pool, {
         companyName,
         email,
-        phone,
+        phone: contactForPhoneCol,
         country: req.body.country,
       });
 
       // Create the customer
       const customer = await customersRepository.create({
-        companyName,
-        accountName,
-        email,
-        phone,
-        region,
-        grade,
+        companyName: companyName.trim(),
+        accountName: accountName.trim(),
+        email: email.trim(),
+        phone: contactForPhoneCol,
+        region: (region ?? "").toString().trim(),
+        grade: grade || "C",
         status: req.body.status || "New",
         ntn: req.body.ntn,
         lastNote: req.body.comment,
@@ -5253,8 +5362,8 @@ export function registerSalesRoutes(app: Express) {
       // user is a managerial action. Guard against privilege escalation.
       if (toUserId !== req.user.userId) {
         const requesterRole = ((req.user as any).activeRoleId || req.user.roleId) as string | undefined;
-        if (!isManagerialRole(requesterRole)) {
-          return res.status(403).json({ error: "Only managers can assign leads to other users." });
+        if (!canDistributeLeadsToOtherUsers(requesterRole)) {
+          return res.status(403).json({ error: "Only Admin or Lead Manager can assign leads to other users." });
         }
       }
       const reason =

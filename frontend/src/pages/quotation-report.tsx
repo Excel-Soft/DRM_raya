@@ -25,6 +25,7 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "
 import { apiRequest, apiRequestJson } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { QuotationDocumentDialog } from "@/components/invoice/QuotationDocumentDialog";
+import { TableRowsSkeleton } from "@/components/skeletons";
 
 /**
  * Rebuild of a legacy PHP admin report (quotation_report.php, gated
@@ -33,26 +34,26 @@ import { QuotationDocumentDialog } from "@/components/invoice/QuotationDocumentD
  * queue that drops a row the moment it's decided), this is a browsable
  * date-ranged history of every quotation regardless of status.
  *
- * The legacy page let the HOD pick any of Pending/Approved/Rejected from a
- * plain <select> and posted it straight to the DB. Our real workflow is
- * more guarded (POST /api/quotations/:id/hod-approve and .../hod-reject —
- * confirmed_at is required first, an approved quotation can't be
- * re-rejected, rejecting needs a reason), so instead of a free status
- * dropdown this reuses those same existing, already-validated endpoints via
- * explicit Approve/Reject actions. "isLocked" from the backend mirrors the
- * legacy is_locked (already approved, or already converted to an Invoice/GM).
+ * Like the legacy page, the HOD sets Pending / Approved / Rejected from a
+ * dropdown (POST /api/reports/quotation-report/:id/status). It is locked
+ * ("isLocked") once the quotation is used for an active Invoice/GM. Approve
+ * re-runs the follow-up eligibility check; Rejected asks for a reason.
  */
 
 const STATUS_OPTIONS = ["Pending", "Approved", "Rejected"];
 
-function todayMinus(days: number): string {
-  const d = new Date();
-  d.setDate(d.getDate() - days);
-  return d.toISOString().slice(0, 10);
+// Local YYYY-MM-DD (toISOString() is UTC and showed the 1st of the month as the 30th/31st).
+function ymdLocal(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
+// Old DRM default: current month, first to last day.
 function firstDayOfMonth(): string {
   const d = new Date();
-  return new Date(d.getFullYear(), d.getMonth(), 1).toISOString().slice(0, 10);
+  return ymdLocal(new Date(d.getFullYear(), d.getMonth(), 1));
+}
+function lastDayOfMonth(): string {
+  const d = new Date();
+  return ymdLocal(new Date(d.getFullYear(), d.getMonth() + 1, 0));
 }
 function fmtDate(v: string | null): string {
   if (!v) return "-";
@@ -66,6 +67,7 @@ function fmtMoney(n: number): string {
 interface QuotationReportRow {
   no: number;
   id: string;
+  displayId?: string;
   date: string;
   companyName: string;
   services: string;
@@ -76,29 +78,12 @@ interface QuotationReportRow {
   isLocked: boolean;
 }
 
-function StatusBadge({ row }: { row: QuotationReportRow }) {
-  if (row.hodStatus === "approved") {
-    return <span className="text-emerald-600 font-semibold text-[12px]">Approved</span>;
-  }
-  if (row.hodStatus === "rejected") {
-    return (
-      <span className="text-rose-600 font-semibold text-[12px]" title={row.hodComment ?? undefined}>
-        Rejected
-      </span>
-    );
-  }
-  if (!row.confirmed) {
-    return <span className="text-gray-400 font-medium text-[12px]">Awaiting Confirmation</span>;
-  }
-  return <span className="text-amber-600 font-semibold text-[12px]">Pending</span>;
-}
-
 export default function QuotationReport() {
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const [, setLocation] = useLocation();
   const [startDate, setStartDate] = useState(firstDayOfMonth());
-  const [endDate, setEndDate] = useState(todayMinus(0));
+  const [endDate, setEndDate] = useState(lastDayOfMonth());
   const [status, setStatus] = useState<string>("");
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
@@ -128,12 +113,27 @@ export default function QuotationReport() {
     queryClient.invalidateQueries({ queryKey: ["/api/reports/quotation-report"] });
   }
 
-  async function approve(row: QuotationReportRow) {
+  async function postStatus(row: QuotationReportRow, status: "Pending" | "Approved" | "Rejected", reason?: string) {
+    const res = await apiRequest("POST", `/api/reports/quotation-report/${row.id}/status`, { status, reason });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({})))?.message || "Failed to update status");
+  }
+
+  function currentStatus(row: QuotationReportRow): "Pending" | "Approved" | "Rejected" {
+    if (row.hodStatus === "approved") return "Approved";
+    if (row.hodStatus === "rejected") return "Rejected";
+    return "Pending";
+  }
+
+  // Old DRM status dropdown: any of Pending / Approved / Rejected until the quotation is
+  // used for an invoice / GM. Rejected asks for a reason (dialog below).
+  async function changeStatus(row: QuotationReportRow, next: "Pending" | "Approved" | "Rejected") {
+    if (next === currentStatus(row) && (next !== "Pending" || row.confirmed)) return;
+    if (next === "Rejected") { setRejectRow(row); setRejectReason(""); return; }
+    if (!window.confirm(`Set quotation for ${row.companyName} to ${next}?`)) return;
     setActingId(row.id);
     try {
-      const res = await apiRequest("POST", `/api/quotations/${row.id}/hod-approve`);
-      if (!res.ok) throw new Error((await res.json().catch(() => ({})))?.message || "Failed to approve quotation");
-      toast({ title: "Quotation approved" });
+      await postStatus(row, next);
+      toast({ title: `Quotation set to ${next}` });
       refresh();
     } catch (e: any) {
       toast({ title: "Error", description: e.message, variant: "destructive" });
@@ -149,8 +149,7 @@ export default function QuotationReport() {
     }
     setActingId(rejectRow.id);
     try {
-      const res = await apiRequest("POST", `/api/quotations/${rejectRow.id}/hod-reject`, { reason: rejectReason.trim() });
-      if (!res.ok) throw new Error((await res.json().catch(() => ({})))?.message || "Failed to reject quotation");
+      await postStatus(rejectRow, "Rejected", rejectReason.trim());
       toast({ title: "Quotation rejected", variant: "destructive" });
       setRejectRow(null);
       setRejectReason("");
@@ -192,7 +191,7 @@ export default function QuotationReport() {
           </div>
 
           <div className="mb-3 max-w-[260px]">
-            <Input placeholder="Search company..." value={search} onChange={(e) => { setSearch(e.target.value); setPage(1); }} />
+            <Input placeholder="Search company or Quotation ID (6578, LEG-006578, QUO-00012)..." value={search} onChange={(e) => { setSearch(e.target.value); setPage(1); }} />
           </div>
 
           <div className="overflow-x-auto">
@@ -212,24 +211,35 @@ export default function QuotationReport() {
                 {!applied ? (
                   <TableRow><TableCell colSpan={7} className="text-center py-8 text-gray-500">Please select filter to see the data</TableCell></TableRow>
                 ) : isLoading ? (
-                  <TableRow><TableCell colSpan={7} className="text-center py-8 text-gray-500">Loading...</TableCell></TableRow>
+                  <TableRowsSkeleton rows={8} cols={7} />
                 ) : isError ? (
                   <TableRow><TableCell colSpan={7} className="text-center py-8 text-rose-600">Failed to load report.</TableCell></TableRow>
                 ) : rows.length === 0 ? (
                   <TableRow><TableCell colSpan={7} className="text-center py-8 text-gray-500">No quotations found</TableCell></TableRow>
                 ) : (
                   rows.map((r) => {
-                    const canDecide = r.confirmed && !r.isLocked && r.hodStatus !== "approved";
                     const busy = actingId === r.id;
                     return (
                       <TableRow key={r.id}>
-                        <TableCell className="font-mono text-[11px]" title={r.id}>{r.id.slice(0, 8)}</TableCell>
+                        <TableCell className="font-mono text-xs whitespace-nowrap" title={r.id}>{r.displayId || r.id.slice(0, 8)}</TableCell>
                         <TableCell className="whitespace-nowrap">{fmtDate(r.date)}</TableCell>
                         <TableCell className="font-medium">{r.companyName}</TableCell>
                         <TableCell className="max-w-[220px] truncate" title={r.services}>{r.services}</TableCell>
                         <TableCell className="whitespace-nowrap">{fmtMoney(r.grandTotal)}</TableCell>
                         <TableCell>
-                          <StatusBadge row={r} />
+                          <select
+                            className="h-8 rounded-md border border-slate-200 bg-white dark:bg-zinc-900 dark:border-zinc-700 px-2 text-[12px] font-semibold disabled:opacity-60 disabled:cursor-not-allowed"
+                            value={currentStatus(r)}
+                            disabled={r.isLocked || busy}
+                            title={r.isLocked ? "Cannot update status. Quotation is already converted to an active Invoice or GM." : undefined}
+                            onChange={(e) => changeStatus(r, e.target.value as "Pending" | "Approved" | "Rejected")}
+                          >
+                            {STATUS_OPTIONS.map((o) => <option key={o} value={o}>{o}</option>)}
+                          </select>
+                          {!r.confirmed && !r.hodStatus && <div className="mt-1 text-[11px] text-gray-400">Awaiting Confirmation</div>}
+                          {r.hodStatus === "rejected" && r.hodComment && (
+                            <div className="text-[11px] text-rose-500 max-w-[200px] truncate" title={r.hodComment}>{r.hodComment}</div>
+                          )}
                         </TableCell>
                         <TableCell>
                           <div className="flex items-center gap-2">
@@ -240,19 +250,6 @@ export default function QuotationReport() {
                             >
                               View
                             </Button>
-                            {canDecide && (
-                              <>
-                                <Button size="sm" disabled={busy} onClick={() => approve(r)}>Approve</Button>
-                                <Button
-                                  variant="destructive"
-                                  size="sm"
-                                  disabled={busy}
-                                  onClick={() => { setRejectRow(r); setRejectReason(""); }}
-                                >
-                                  Reject
-                                </Button>
-                              </>
-                            )}
                           </div>
                         </TableCell>
                       </TableRow>

@@ -75,11 +75,15 @@ export function useServiceExecutiveCreateGates() {
   const alwaysAllowed = ["admin", "super_admin", "administrator", "sales_manager", "account_manager"];
   const isPrivileged = alwaysAllowed.some((r) => roles.has(r));
   const isServiceExecutive = roles.has("service_executive");
-  const gatedServiceExec = isServiceExecutive && !isPrivileged;
+  const isServiceManager = roles.has("service_manager");
+  const gatedServiceDept =
+    (isServiceExecutive || isServiceManager) && !isPrivileged;
   const invoiceBlockedForSalesExec = roles.has("sales_executive") && !isPrivileged;
   return {
-    isServiceExecutive: gatedServiceExec,
-    canCreateGm: !gatedServiceExec || config.serviceExecutiveCanCreateGM,
-    canCreateManualInvoice: (!gatedServiceExec || config.serviceExecutiveCanCreateManualInvoice) && !invoiceBlockedForSalesExec,
+    isServiceExecutive: gatedServiceDept && isServiceExecutive,
+    canCreateGm: !gatedServiceDept || config.serviceExecutiveCanCreateGM,
+    canCreateManualInvoice:
+      (!gatedServiceDept || config.serviceExecutiveCanCreateManualInvoice) &&
+      !invoiceBlockedForSalesExec,
   };
 }

@@ -89,6 +89,17 @@ const itemVariants = {
     visible: { opacity: 1 }
 };
 
+/** API errors/cache sometimes return `{ error }` instead of an array — avoid `.slice` crashes. */
+function ensureArray<T>(value: unknown): T[] {
+    if (Array.isArray(value)) return value;
+    if (value && typeof value === "object") {
+        const rows = (value as { records?: unknown; data?: unknown }).records
+            ?? (value as { data?: unknown }).data;
+        if (Array.isArray(rows)) return rows as T[];
+    }
+    return [];
+}
+
 import { useLocation } from "wouter";
 import { useToast } from "@/hooks/use-toast";
 import { RoleGroupedUserSelect } from "@/components/role-grouped-user-select";
@@ -102,7 +113,7 @@ export default function DDManagerDashboard() {
     const [activeTab, setActiveTab] = useState("waiting");
     const [projectQueueSearch, setProjectQueueSearch] = useState("");
     const [storageSync, setStorageSync] = useState(0);
-    const [hubPeriod, setHubPeriod] = useState("TD");
+    const [hubPeriod, setHubPeriod] = useState("OverAll");
     const [queuePage, setQueuePage] = useState(1);
     const [queuePageSize, setQueuePageSize] = useState(10);
     const [perfPage, setPerfPage] = useState(1);
@@ -206,8 +217,11 @@ export default function DDManagerDashboard() {
         queryKey: ["/api/dd-manager/user-performance"],
         queryFn: async () => {
             const res = await apiRequest("GET", "/api/dd-manager/user-performance");
-            return res.json();
+            await throwIfResNotOk(res);
+            const json = await res.json();
+            return ensureArray(json);
         },
+        enabled: !!summaryStats,
         staleTime: 30000,
         refetchOnWindowFocus: false
     }) as any;
@@ -217,7 +231,9 @@ export default function DDManagerDashboard() {
         queryKey: [`/api/dd-manager/tasks/${activeTab}`],
         queryFn: async () => {
             const res = await apiRequest("GET", `/api/dd-manager/tasks/${activeTab}`);
-            return res.json();
+            await throwIfResNotOk(res);
+            const json = await res.json();
+            return ensureArray(json);
         },
         staleTime: 10000,
         refetchOnWindowFocus: false
@@ -230,6 +246,7 @@ export default function DDManagerDashboard() {
             const res = await apiRequest("GET", "/api/dd-manager/my-daily-report");
             return res.json();
         },
+        enabled: !!summaryStats,
         staleTime: 60000,
         refetchOnWindowFocus: false
     }) as any;
@@ -241,9 +258,12 @@ export default function DDManagerDashboard() {
             const res = await apiRequest("GET", "/api/dd-manager/projects");
             return res.json();
         },
+        enabled: !!summaryStats,
         staleTime: 60000,
         refetchOnWindowFocus: false
     }) as any;
+
+    const needsAssignForm = verifyDocModalOpen && selectedDoc?.mode === "assign";
 
     const { data: executivesRes } = useQuery({
         queryKey: ["dd-executives-for-assign"],
@@ -254,6 +274,7 @@ export default function DDManagerDashboard() {
             const all = await apiRequestJson<any>("GET", "/api/users?role=all");
             return filterDdExecutiveUsers(all?.users);
         },
+        enabled: needsAssignForm,
         staleTime: 60_000,
     });
     const executives = executivesRes || [];
@@ -265,7 +286,9 @@ export default function DDManagerDashboard() {
             const res = await apiRequest("GET", "/api/pms/task-templates");
             const data = await res.json();
             return Array.isArray(data) ? data : (data.templates || []);
-        }
+        },
+        enabled: needsAssignForm,
+        staleTime: 120_000,
     });
     const taskTemplates = templatesRes || [];
 
@@ -400,7 +423,7 @@ export default function DDManagerDashboard() {
         );
     };
     // waiting = no task assigned yet; assigned = a task has been given (moves out of Waiting).
-    const activeQueueData = applyQueueSearch((tabTasks as any) || []);
+    const activeQueueData = applyQueueSearch(ensureArray(tabTasks));
     const queueTotalPages = Math.max(1, Math.ceil(activeQueueData.length / queuePageSize));
     const currentQueuePage = Math.min(queuePage, queueTotalPages);
     const pagedQueueData = activeQueueData.slice(
@@ -408,7 +431,7 @@ export default function DDManagerDashboard() {
         currentQueuePage * queuePageSize,
     );
 
-    const dailyReportRows = (projectsList as any)?.map?.((p: any) => {
+    const dailyReportRows = ensureArray<any>(projectsList).map((p: any) => {
         const assignedTime = p.assigned_duration_minutes || 0;
         // Real remaining allotted time: assigned duration minus minutes actually
         // logged against this project's tasks (was previously hardcoded "0 hrs").
@@ -424,9 +447,9 @@ export default function DDManagerDashboard() {
             totalSpent: `${assignedTime} mins`,
             totalSpentColor: assignedTime > 0 ? "emerald" : "slate"
         };
-    }) || [];
+    });
 
-    const dailyActivitiesData = (usersPerformance as any) || [];
+    const dailyActivitiesData = ensureArray(usersPerformance);
 
     const dailyActivitiesTotalPages = Math.max(
         1,
@@ -464,6 +487,7 @@ export default function DDManagerDashboard() {
                                 <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
+                                <SelectItem value="OverAll">OverAll</SelectItem>
                                 <SelectItem value="TD">Today</SelectItem>
                                 <SelectItem value="WC">This Week</SelectItem>
                                 <SelectItem value="MN">This Month</SelectItem>
@@ -604,6 +628,12 @@ export default function DDManagerDashboard() {
                                                         <Activity className="h-3 w-3" />
                                                         {row.project}
                                                     </span>
+                                                    {activeTab === "delay" && row.person ? (
+                                                        <span className="text-[11px] font-semibold text-rose-600 mt-1">
+                                                            {row.person}
+                                                            {row.deadline ? ` • Deadline ${row.deadline}` : ""}
+                                                        </span>
+                                                    ) : null}
                                                 </div>
                                             </TableCell>
                                             <TableCell className="text-[12px] font-bold text-foreground py-6 text-center tabular-nums">{row.qty ?? "—"}</TableCell>
@@ -897,10 +927,11 @@ export default function DDManagerDashboard() {
                                 Activities
                             </CardTitle>
                             <Select value={hubPeriod} onValueChange={setHubPeriod}>
-                                <SelectTrigger className="h-8 w-[72px] text-[12px] font-bold border rounded-md">
+                                <SelectTrigger className="h-8 w-[90px] text-[12px] font-bold border rounded-md">
                                     <SelectValue />
                                 </SelectTrigger>
                                 <SelectContent>
+                                    <SelectItem value="OverAll">OverAll</SelectItem>
                                     <SelectItem value="TD">TD</SelectItem>
                                     <SelectItem value="WC">WC</SelectItem>
                                     <SelectItem value="MN">MN</SelectItem>
@@ -1101,7 +1132,7 @@ export default function DDManagerDashboard() {
                                         <h4 className="text-[16px] font-bold text-gray-800 border-l-4 border-[#00a65a] pl-3 dark:text-zinc-100 dark:border-zinc-800">Project Details :</h4>
                                         <div className="space-y-2.5 pl-4">
                                             {[
-                                                { label: "Product_detail_add", value: projectDetails?.project?.id?.slice(0, 5) || "N/A" },
+                                                { label: "Product_detail_add", value: String(projectDetails?.project?.id ?? "").slice(0, 8) || "N/A" },
                                                 { label: "Company", value: projectDetails?.project?.companyName || selectedDoc?.projectName || "N/A" },
                                                 { label: "Package", value: projectDetails?.packageName || "Basic Plus" },
                                                 { label: "Web_url", value: projectDetails?.minisiteUrl || "N/A" },

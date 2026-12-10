@@ -284,6 +284,7 @@ export default function PublicPoolFollowup() {
           }}
           customerId={followTarget.id}
           companyName={followTarget.name}
+          presetSubServiceName={selectedSubService}
           // 2026-11-30: following up an open service no longer re-assigns the company —
           // it stays with its sales person (claimMutation kept unused for reference).
         />

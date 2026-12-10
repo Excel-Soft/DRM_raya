@@ -183,6 +183,13 @@ type FormState = {
 
 type FormErrors = Partial<Record<keyof FormState, string>> & { general?: string };
 
+function isRcGmEntryType(entryType: string): boolean {
+  const t = (entryType || "").trim().toLowerCase();
+  if (!t) return false;
+  if (t === "0" || t === "1" || t === "renewal") return true;
+  return t.startsWith("rc");
+}
+
 const defaultFormState: FormState = {
   companyId: "",
   companyName: "",
@@ -400,6 +407,10 @@ export default function GmPoolAddGm() {
     if (typeof window === "undefined") return "";
     return new URLSearchParams(window.location.search).get("customerId") || "";
   }, []);
+  const linkedRenewalRc = useMemo(() => {
+    if (typeof window === "undefined") return false;
+    return new URLSearchParams(window.location.search).get("renewalRc") === "1";
+  }, []);
   const [activeQuotationId, setActiveQuotationId] = useState("");
   useEffect(() => {
     if (linkedQuotationId) setActiveQuotationId(linkedQuotationId);
@@ -425,6 +436,10 @@ export default function GmPoolAddGm() {
     label: "",
   });
   const { toast } = useToast();
+
+  const userRole = (sessionStorage.getItem("userRole") || "").toLowerCase().replace(/\s+/g, "_");
+  const isServiceDeptRole = userRole === "service_executive" || userRole === "service_manager";
+  const customerIdForRenewal = companySelection.id || linkedCustomerId;
 
   const { data: approvedGmQuotations } = useQuery<{ success: boolean; data: Array<{ id: string; company: string; customer_id: string; service_names: string }> }>({
     queryKey: ["/api/sales/quotations/approved-for-gm"],
@@ -457,42 +472,31 @@ export default function GmPoolAddGm() {
   // separate from the live search query above).
   const { data: companyProfile } = useQuery<{
     customer: { email?: string; phone?: string; mobile?: string; region?: string; city?: string; address?: string };
-    lastGm: { packageName?: string; amountPkr?: string | number; dollarRate?: string | number } | null;
+    lastGm: {
+      packageName?: string;
+      amountPkr?: string | number;
+      dollarRate?: string | number;
+      memberId?: string | null;
+      orderId?: string | null;
+      entryType?: string | null;
+      alibabaDiscount?: string | number | null;
+      paymentStatus?: string | null;
+      customerDollar?: string | number | null;
+    } | null;
   }>({
-    queryKey: ["customer-gm-profile", companySelection.id],
+    queryKey: ["customer-gm-profile", companySelection.id || linkedCustomerId],
     queryFn: async () => {
-      const res = await fetch(`/api/customers/${companySelection.id}/gm-profile`, {
+      const profileCustomerId = companySelection.id || linkedCustomerId;
+      const res = await fetch(`/api/customers/${profileCustomerId}/gm-profile`, {
         headers: { ...getAuthHeader() },
         credentials: "include",
       });
       if (!res.ok) return { customer: {}, lastGm: null };
       return res.json();
     },
-    enabled: !!companySelection.id,
+    enabled: Boolean(companySelection.id || linkedCustomerId),
     staleTime: 60_000,
   });
-
-  // Prefill the package + PKR amount from the customer's last GM as an
-  // editable suggestion — only when the user hasn't already typed something,
-  // so re-selecting a company never clobbers in-progress input.
-  useEffect(() => {
-    if (!editRow) return;
-    if (!companyProfile?.lastGm) return;
-    const { packageName, amountPkr, dollarRate } = companyProfile.lastGm;
-    setForm((prev) => {
-      if (prev.packageId || prev.pkrAmount || prev.dollarRate) return prev;
-      const matchedPackage = packageName
-        ? packages.find((p) => p.name.toLowerCase() === packageName.toLowerCase())
-        : undefined;
-      return {
-        ...prev,
-        packageId: matchedPackage?.id ?? prev.packageId,
-        pkrAmount: amountPkr != null ? String(amountPkr) : prev.pkrAmount,
-        dollarRate: dollarRate != null ? String(dollarRate) : prev.dollarRate,
-      };
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [companyProfile]);
 
   // Real-time duplicate company check
   const companyNameToValidate = useMemo(() => {
@@ -503,13 +507,45 @@ export default function GmPoolAddGm() {
   const memberIdInput = form.memberId.trim();
   const orderIdInput = form.orderId.trim();
 
+  const { data: renewalEligibilityRes } = useQuery<{
+    data?: { canCreateRcGm?: boolean };
+  }>({
+    queryKey: ["/api/service/customers", customerIdForRenewal, "renewal-eligibility"],
+    queryFn: async () => {
+      const res = await apiRequest(
+        "GET",
+        `/api/service/customers/${customerIdForRenewal}/renewal-eligibility`,
+      );
+      return res.json();
+    },
+    enabled: !!customerIdForRenewal && (linkedRenewalRc || isServiceDeptRole),
+    staleTime: 60_000,
+  });
+  const serviceRenewalRc = renewalEligibilityRes?.data?.canCreateRcGm === true;
+  const serviceRcFromExistingGm =
+    isServiceDeptRole && Boolean(companyProfile?.lastGm?.memberId);
+  const rcRenewalFlow = serviceRenewalRc || serviceRcFromExistingGm || linkedRenewalRc;
+
   const { data: gmDupCheckData } = useQuery<{ memberIdExists?: boolean; orderIdExists?: boolean; companyExists?: boolean }>({
-    queryKey: ["check-gm-duplicates", companyNameToValidate, memberIdInput, orderIdInput, companySelection.id, editRow?.id],
+    queryKey: [
+      "check-gm-duplicates",
+      companyNameToValidate,
+      memberIdInput,
+      orderIdInput,
+      companySelection.id,
+      editRow?.id,
+      form.type,
+      serviceRenewalRc,
+      rcRenewalFlow,
+    ],
     queryFn: async () => {
       const params = new URLSearchParams();
       if (companyNameToValidate) params.set("companyName", companyNameToValidate);
       if (memberIdInput) params.set("memberId", memberIdInput);
       if (orderIdInput) params.set("orderId", orderIdInput);
+      const cid = companySelection.id || linkedCustomerId;
+      if (cid) params.set("customerId", cid);
+      if (form.type) params.set("entryType", form.type);
       // Editing/resubmitting re-sends this same entry's own Member Id/Order Id —
       // exclude it so it doesn't permanently "collide with itself".
       if (editRow?.id) params.set("excludeId", editRow.id);
@@ -549,33 +585,34 @@ export default function GmPoolAddGm() {
     // Editing/resubmitting never changes the company (the field is locked) —
     // this company obviously already exists as a customer, so the check is moot.
     if (editRow) return false;
-    if (gmDupCheckData?.companyExists) return true;
+    if (gmDupCheckData?.companyExists && !rcRenewalFlow) return true;
     if (companySelection.id) return false;
     if (!companyNameToValidate || companyNameToValidate.length < 2) return false;
     if (duplicateCheckData?.hasMatches || (duplicateCheckData?.duplicates && duplicateCheckData.duplicates.length > 0)) {
       return true;
     }
     return false;
-  }, [editRow, companySelection.id, gmDupCheckData?.companyExists, companyNameToValidate, duplicateCheckData]);
+  }, [editRow, companySelection.id, gmDupCheckData?.companyExists, companyNameToValidate, duplicateCheckData, rcRenewalFlow]);
 
   const companyDuplicateMessage = useMemo(() => {
-    if (gmDupCheckData?.companyExists) return "This company already has an active GM entry.";
+    if (gmDupCheckData?.companyExists && !rcRenewalFlow) return "This company already has an active GM entry.";
     if (!companySelection.id) return "A customer with this name already exists — search and select them instead.";
     return "Company already exists.";
-  }, [gmDupCheckData?.companyExists, companySelection.id]);
+  }, [gmDupCheckData?.companyExists, companySelection.id, rcRenewalFlow]);
 
   const isMemberIdDuplicate = useMemo(() => {
+    if (rcRenewalFlow && isRcGmEntryType(form.type)) return false;
     if (!memberIdInput) return false;
     return !!gmDupCheckData?.memberIdExists;
-  }, [memberIdInput, gmDupCheckData?.memberIdExists]);
+  }, [memberIdInput, gmDupCheckData?.memberIdExists, rcRenewalFlow, form.type]);
 
   const isOrderIdDuplicate = useMemo(() => {
+    if (rcRenewalFlow && isRcGmEntryType(form.type)) return false;
     if (!orderIdInput) return false;
     return !!gmDupCheckData?.orderIdExists;
-  }, [orderIdInput, gmDupCheckData?.orderIdExists]);
+  }, [orderIdInput, gmDupCheckData?.orderIdExists, rcRenewalFlow, form.type]);
 
   // ── Role detection ────────────────────────────────────────────────────────
-  const userRole = (sessionStorage.getItem("userRole") || "").toLowerCase().replace(/\s+/g, "_");
   const isSalesExecutive = userRole === "sales_executive";
   const isSuperHod = userRole === "super_hod";
   const isSalesManager = userRole === "sales_manager";
@@ -609,16 +646,66 @@ export default function GmPoolAddGm() {
   // "active"). Without this, a company whose only GM was ever Rejected or
   // Withdrawn could never get a new GM again from this form.
   const hasActiveGmForSelectedCompany = useMemo(() => {
+    if (rcRenewalFlow) return false;
     if (!companySelection.id || !data?.data) return false;
     return data.data.some((row) => {
       const s = (row.status || "").toLowerCase().trim();
       return s !== "rejected" && s !== "cancelled" && s !== "withdrawn";
     });
-  }, [companySelection.id, data?.data]);
+  }, [companySelection.id, data?.data, rcRenewalFlow]);
 
-
+  useEffect(() => {
+    if (!linkedRenewalRc || !linkedCustomerId || companySelection.id) return;
+    let cancelled = false;
+    (async () => {
+      const res = await apiRequest("GET", `/api/sales/leads/${linkedCustomerId}/profile`);
+      if (!res.ok || cancelled) return;
+      const body = await res.json();
+      const name = body?.lead?.companyName || "Customer";
+      setCompanySelection({ id: linkedCustomerId, label: name });
+      setShowForm(true);
+      setForm((prev) => ({ ...prev, type: "Renewal" }));
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [linkedRenewalRc, linkedCustomerId, companySelection.id]);
 
   const packages = packagesData?.packages?.length ? packagesData.packages : fallbackPackages;
+
+  useEffect(() => {
+    if (editRow) return;
+    if (!companyProfile?.lastGm) return;
+    const lastGm = companyProfile.lastGm;
+    // HOD-approved quotation drives PKR / rate / customer $ — not the prior GM row.
+    const amountsFromQuotation = Boolean(activeQuotationId);
+    setForm((prev) => {
+      const matchedPackage = lastGm.packageName
+        ? packages.find((p) => p.name.toLowerCase() === String(lastGm.packageName).toLowerCase())
+        : undefined;
+      return {
+        ...prev,
+        memberId: prev.memberId || (lastGm.memberId ? String(lastGm.memberId) : ""),
+        orderId: prev.orderId || (lastGm.orderId ? String(lastGm.orderId) : ""),
+        type:
+          prev.type === "New" && rcRenewalFlow && lastGm.memberId ? "Renewal" : prev.type,
+        packageId: prev.packageId || matchedPackage?.id || "",
+        pkrAmount: amountsFromQuotation
+          ? prev.pkrAmount
+          : prev.pkrAmount || (lastGm.amountPkr != null ? String(lastGm.amountPkr) : ""),
+        dollarRate: amountsFromQuotation
+          ? prev.dollarRate
+          : prev.dollarRate || (lastGm.dollarRate != null ? String(lastGm.dollarRate) : ""),
+        alibabaDiscount:
+          prev.alibabaDiscount && prev.alibabaDiscount !== "0"
+            ? prev.alibabaDiscount
+            : lastGm.alibabaDiscount != null
+              ? String(lastGm.alibabaDiscount)
+              : prev.alibabaDiscount,
+        paymentStatus: prev.paymentStatus || lastGm.paymentStatus || "",
+      };
+    });
+  }, [companyProfile, editRow, packages, rcRenewalFlow, activeQuotationId]);
 
   const quotationPrefillApplied = useRef<string | null>(null);
 
@@ -644,15 +731,31 @@ export default function GmPoolAddGm() {
     const abFromQuote =
       lineAb > 0 ? lineAb : catalogPrice > 0 && unitPrice > 0 && unitPrice < catalogPrice ? catalogPrice - unitPrice : 0;
 
+    const billing = linkedQuotation.data.gmPrefill as
+      | { pkrAmount?: number | null; dollarRate?: number; customerDollar?: number | null }
+      | undefined;
+    const resolvedPkr =
+      billing?.pkrAmount != null && billing.pkrAmount > 0
+        ? billing.pkrAmount
+        : q.pkrTotal != null && Number(q.pkrTotal) > 0
+          ? Math.round(Number(q.pkrTotal))
+          : null;
+    const resolvedRate =
+      billing?.dollarRate != null && billing.dollarRate > 0
+        ? billing.dollarRate
+        : Number(q.dollarRate) || 0;
+
     quotationPrefillApplied.current = activeQuotationId;
     setForm((prev) => ({
       ...prev,
       packageId: matchedPackage?.id ?? prev.packageId,
-      dollarRate: String(q.dollarRate ?? prev.dollarRate),
-      pkrAmount: q.pkrTotal != null ? String(Math.round(Number(q.pkrTotal))) : prev.pkrAmount,
+      dollarRate: resolvedRate > 0 ? String(resolvedRate) : prev.dollarRate,
+      pkrAmount: resolvedPkr != null ? String(resolvedPkr) : prev.pkrAmount,
       alibabaDiscount: abFromQuote > 0 ? String(abFromQuote) : prev.alibabaDiscount,
+      type:
+        prev.type === "New" && (linkedRenewalRc || isServiceDeptRole) ? "Renewal" : prev.type,
     }));
-  }, [activeQuotationId, linkedCustomerId, linkedQuotation, packages]);
+  }, [activeQuotationId, linkedCustomerId, linkedQuotation, packages, linkedRenewalRc, isServiceDeptRole]);
 
   useEffect(() => {
     quotationPrefillApplied.current = null;
@@ -1024,8 +1127,13 @@ export default function GmPoolAddGm() {
       if (!res.ok) throw new Error((await res.json()).error || "Failed to delete");
       return res.json();
     },
-    onSuccess: () => {
-      toast({ title: "Deleted", description: "Entry permanently deleted." });
+    onSuccess: (data: any) => {
+      const extra = [
+        data?.invoicesDeleted ? `${data.invoicesDeleted} invoice(s) deleted` : "",
+        data?.projectsDeleted ? `${data.projectsDeleted} project(s) removed` : "",
+        data?.quotationsReleased ? "quotation sent back to HOD as pending" : "",
+      ].filter(Boolean).join(", ");
+      toast({ title: "Deleted", description: extra ? `Entry deleted: ${extra}.` : "Entry permanently deleted." });
       setDeleteId(null);
       queryClient.invalidateQueries({ queryKey: ["/api/gm-pool"] });
     },
@@ -1061,6 +1169,19 @@ export default function GmPoolAddGm() {
     enabled: !!deleteId,
   });
   const deleteInvoices = deleteInvoicesData?.invoices ?? [];
+  // What else the delete removes/resets (projects, quotation back to HOD).
+  const { data: deletePreview, isLoading: deletePreviewLoading } = useQuery<{ invoices: number; projects: number; quotation: string | null }>({
+    queryKey: ["gm-pool-delete-preview", deleteId],
+    queryFn: async () => {
+      const res = await fetch(`/api/gm-pool/${deleteId}/delete-preview`, {
+        headers: { ...getAuthHeader() },
+        credentials: "include",
+      });
+      if (!res.ok) return { invoices: 0, projects: 0, quotation: null };
+      return res.json();
+    },
+    enabled: !!deleteId,
+  });
 
   const editMutation = useMutation({
     mutationFn: async (payload: { id: string; body: any }) => {
@@ -2111,7 +2232,7 @@ export default function GmPoolAddGm() {
                                         first decision (plain "HOD Pending") — only reappears once the
                                         HOD has rejected the entry (or via the withdrawn-reset / update-
                                         request-approved flows, which already carried this behavior). */}
-                                    {!isHodApproved && (isRejected || isWithdrawnReset || row.updateRequestStatus === "super_hod_approved") ? (
+                                    {!isHodApproved && (isRejected || isWithdrawnReset || row.updateRequestStatus === "super_hod_approved") && !(row.withdrawalStatus === "approved" && String(row.accountManagerStatus || "").toLowerCase() === "approved") ? (
                                       <ActionIcon
                                         icon={Trash2}
                                         label="Delete Entry"
@@ -2273,6 +2394,20 @@ export default function GmPoolAddGm() {
             </div>
           ) : null}
 
+          {!deletePreviewLoading && deletePreview && (deletePreview.projects > 0 || deletePreview.quotation) && (
+            <div className="rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 space-y-1">
+              {deletePreview.projects > 0 && (
+                <p>Its {deletePreview.projects} auto-created project{deletePreview.projects > 1 ? "s" : ""} will also be removed.</p>
+              )}
+              {deletePreview.quotation && (
+                <p>
+                  Quotation <strong>{deletePreview.quotation}</strong> used for this GM will become un-used and go back to
+                  HOD as <strong>Pending</strong> (with a "GM deleted" note) so HOD can edit and approve it again.
+                </p>
+              )}
+            </div>
+          )}
+
           <DialogFooter className="gap-2">
             <Button variant="outline" onClick={() => setDeleteId(null)} disabled={deleteMutation.isPending}>
               Cancel
@@ -2280,7 +2415,7 @@ export default function GmPoolAddGm() {
             <Button
               variant="destructive"
               onClick={() => deleteId && deleteMutation.mutate(deleteId)}
-              disabled={deleteMutation.isPending || deleteInvoicesLoading}
+              disabled={deleteMutation.isPending || deleteInvoicesLoading || deletePreviewLoading}
             >
               {deleteMutation.isPending ? "Deleting..." : "Delete"}
             </Button>

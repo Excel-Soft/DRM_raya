@@ -104,6 +104,8 @@ export async function listLinkReport(userId: string, startDate: string, endDate:
         AND f.created_at::date <= $3::date
         AND (f.file_url IS NULL OR btrim(f.file_url) = '')
         AND f.description IS NOT NULL AND btrim(f.description) <> ''
+        -- Links posted on test tasks are marked verify_status = 'testing' and are not real work.
+        AND lower(coalesce(f.verify_status, '')) <> 'testing'
 
       UNION ALL
   `;
@@ -166,7 +168,21 @@ export async function listLinkReport(userId: string, startDate: string, endDate:
         AND lr.submitted_at::date >= $2::date
         AND lr.submitted_at::date <= $3::date
     )
-    SELECT * FROM combined ORDER BY link_date ASC
+    ,
+    -- Old DRM is still live: an executive often posts the same link in old DRM (synced into
+    -- link_reports) and in the new task (task_files / evidence links). That is one link, not a
+    -- duplicate, so new-system rows whose URL this user already has in link_reports are skipped.
+    legacy_urls AS MATERIALIZED (
+      SELECT DISTINCT lower(btrim(lr.link_url)) AS u
+      FROM drm.link_reports lr
+      WHERE lr.submitted_by_user_id = $1::uuid
+        AND lr.deleted_at IS NULL
+        AND lr.link_url IS NOT NULL
+    )
+    SELECT * FROM combined cb
+    WHERE cb.id LIKE 'linkreport:%'
+       OR NOT EXISTS (SELECT 1 FROM legacy_urls lu WHERE lu.u = lower(btrim(cb.links)))
+    ORDER BY link_date ASC
     `,
     [userId, startDate, endDate],
   );

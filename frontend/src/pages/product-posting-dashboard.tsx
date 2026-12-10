@@ -89,7 +89,63 @@ type ActivityRow = {
 };
 
 // ── Types ──
-type TabType = "waiting" | "delay" | "approved";
+type TabType = "waiting" | "delay" | "approved" | "assigned";
+
+const VERIFICATION_TAB_LABELS: Record<TabType, string> = {
+    waiting: "Pending Approvals",
+    delay: "Delay Projects",
+    approved: "Approved Projects",
+    assigned: "Assigned Projects",
+};
+
+const VERIFICATION_PAGE_SIZE = 10;
+const LINKS_QA_PAGE_SIZE = 10;
+
+function TableListPagination({
+    page,
+    pageSize,
+    total,
+    onPageChange,
+}: {
+    page: number;
+    pageSize: number;
+    total: number;
+    onPageChange: (p: number) => void;
+}) {
+    if (total <= pageSize) return null;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = Math.min(page, totalPages);
+    return (
+        <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-3 px-1 border-t border-border/40">
+            <span className="text-[11px] font-medium text-muted-foreground">
+                Showing {(safePage - 1) * pageSize + 1} to {Math.min(safePage * pageSize, total)} of {total}
+            </span>
+            <div className="flex items-center gap-2">
+                <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-[11px] px-3"
+                    disabled={safePage <= 1}
+                    onClick={() => onPageChange(Math.max(1, safePage - 1))}
+                >
+                    Previous
+                </Button>
+                <span className="text-[11px] font-medium px-1">
+                    Page {safePage} of {totalPages}
+                </span>
+                <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-[11px] px-3"
+                    disabled={safePage >= totalPages}
+                    onClick={() => onPageChange(Math.min(totalPages, safePage + 1))}
+                >
+                    Next
+                </Button>
+            </div>
+        </div>
+    );
+}
 
 // Keep items that are just links
 const projectOverviewLinks: Record<string, Array<{ label: string; icon: any; href: string; highlight?: boolean }>> = {
@@ -116,7 +172,7 @@ const projectOverviewLinks: Record<string, Array<{ label: string; icon: any; hre
     "Performance ": [
         { label: "Over Time", icon: Clock, href: "/hr/overtime" },
         { label: "Loan Application", icon: Briefcase, href: "/hr/loan" },
-        { label: "Increment", icon: Award, href: "/hr/overtime" },
+        { label: "Increment", icon: Award, href: "/drm/increment" },
         { label: "Project List", icon: ClipboardList, href: "/pms/running-projects" },
         { label: "Commission Verification", icon: DollarSign, href: "/sale/commission-verification" },
     ],
@@ -255,7 +311,9 @@ export default function ProductPostingDashboard() {
     }, []);
 
     const [activeTab, setActiveTab] = useState<TabType>("waiting");
-    const [activityPeriod, setActivityPeriod] = useState(() => sessionStorage.getItem('globalTimePeriod') || "TD");
+    const [verificationPage, setVerificationPage] = useState(1);
+    const [linkQaPage, setLinkQaPage] = useState(1);
+    const [activityPeriod, setActivityPeriod] = useState(() => sessionStorage.getItem('globalTimePeriod') || "OverAll");
     const [dailyReportPeriod, setDailyReportPeriod] = useState("today");
     const [dailyReportPage, setDailyReportPage] = useState(1);
 
@@ -265,12 +323,19 @@ export default function ProductPostingDashboard() {
         return () => window.removeEventListener('globalTimePeriodChange', handlePeriodChange);
     }, []);
 
+    useEffect(() => {
+        setVerificationPage(1);
+    }, [activeTab]);
+
     const [selectedProjectForMove, setSelectedProjectForMove] = useState<any>(null);
 
-    const globalPeriod = sessionStorage.getItem("globalPeriod") || "TD";
+    const globalPeriod = sessionStorage.getItem("globalPeriod") || "OverAll";
 
     useEffect(() => {
-        if (globalPeriod === "TD") {
+        if (globalPeriod === "OverAll") {
+            setActivityPeriod("OverAll");
+            setDailyReportPeriod("today");
+        } else if (globalPeriod === "TD") {
             setActivityPeriod("TD");
             setDailyReportPeriod("today");
         } else if (globalPeriod === "WC") {
@@ -331,8 +396,11 @@ export default function ProductPostingDashboard() {
     const teamShare = teamShareRes?.data;
 
     // 2. Projects for the status table
+    // Manager home does not use the full PMS project list (expensive); stats come from
+    // /api/product-posting/manager/project-stats and /api/pms/stats instead.
     const { data: projects = [] } = useQuery<Project[]>({
         queryKey: ["/api/pms/projects?withStats=true"],
+        enabled: isExecutiveView,
         queryFn: async () => {
             const res = await apiRequest("GET", "/api/pms/projects?withStats=true");
             return res.json();
@@ -342,6 +410,8 @@ export default function ProductPostingDashboard() {
     // 3. Dashboard Activities
     const { data: activitiesData } = useQuery({
         queryKey: ["/api/dashboard/activities", activityPeriod],
+        enabled: !isExecutiveView,
+        staleTime: 90_000,
         queryFn: async () => {
             const res = await apiRequest("GET", `/api/dashboard/activities?period=${activityPeriod}`);
             return res.json();
@@ -355,26 +425,25 @@ export default function ProductPostingDashboard() {
     const { data: ppProjectStats } = useQuery({
         queryKey: ["/api/product-posting/manager/project-stats"],
         enabled: !isExecutiveView,
+        staleTime: 120_000,
         queryFn: async () => {
             const res = await apiRequest("GET", "/api/product-posting/manager/project-stats");
             return res.json();
         }
     });
 
-    // 3c. Per-executive task submissions today — replaces the Sales-call
-    // "Daily Activities" widget, which Product Posting executives never populate.
-    const { data: ppDailySubmissions } = useQuery({
-        queryKey: ["/api/product-posting/manager/daily-submissions"],
-        enabled: !isExecutiveView,
-        queryFn: async () => {
-            const res = await apiRequest("GET", "/api/product-posting/manager/daily-submissions");
-            return res.json();
-        }
-    });
 
     // 4. Sales Targets for KwA
+    const [deferSidebarExtras, setDeferSidebarExtras] = useState(false);
+    useEffect(() => {
+        const t = window.setTimeout(() => setDeferSidebarExtras(true), 2_500);
+        return () => window.clearTimeout(t);
+    }, []);
+
     const { data: targetsData } = useQuery({
         queryKey: ["/api/sales/targets/ab"],
+        enabled: deferSidebarExtras && !isExecutiveView,
+        staleTime: 300_000,
         queryFn: async () => {
             const res = await apiRequest("GET", "/api/sales/targets/ab");
             return res.json();
@@ -384,7 +453,8 @@ export default function ProductPostingDashboard() {
     // 5. HOD Daily Report
     const { data: hodDailyReport, isLoading: isLoadingDailyReport } = useQuery({
         queryKey: ["/api/hod/daily-report", dailyReportPeriod],
-        enabled: !isExecutiveView,
+        enabled: deferSidebarExtras && !isExecutiveView,
+        staleTime: 120_000,
         queryFn: async () => {
             const res = await apiRequest("GET", `/api/hod/daily-report?period=${dailyReportPeriod}`);
             return res.json();
@@ -437,7 +507,8 @@ export default function ProductPostingDashboard() {
     // 6. HOD Important Stats
     const { data: hodImportantStats } = useQuery({
         queryKey: ["/api/hod/dashboard/important-stats"],
-        enabled: !isExecutiveView,
+        enabled: deferSidebarExtras && !isExecutiveView,
+        staleTime: 120_000,
         queryFn: async () => {
             const res = await apiRequest("GET", "/api/hod/dashboard/important-stats");
             return res.json();
@@ -456,7 +527,8 @@ export default function ProductPostingDashboard() {
     // 8. Pending Documents
     const { data: pendingDocsData, refetch: refetchPendingDocs } = useQuery({
         queryKey: ["/api/projects/documents/pending"],
-        enabled: !isExecutiveView,
+        enabled: !isExecutiveView && (verifyDocModalOpen || moveTaskModalOpen),
+        staleTime: 60_000,
         queryFn: async () => {
             const res = await apiRequest("GET", "/api/projects/documents/pending");
             return res.json();
@@ -474,10 +546,11 @@ export default function ProductPostingDashboard() {
     const projectDetails = detailsResponse?.data;
 
     const { data: managerQueueData, refetch: refetchManagerQueue, isLoading: isLoadingManagerQueue } = useQuery({
-        queryKey: ["/api/product-posting/manager/queue", activityPeriod],
+        queryKey: ["/api/product-posting/manager/queue"],
         enabled: !isExecutiveView,
+        staleTime: 120_000,
         queryFn: async () => {
-            const res = await apiRequest("GET", `/api/product-posting/manager/queue?period=${activityPeriod}`);
+            const res = await apiRequest("GET", "/api/product-posting/manager/queue");
             return res.json();
         }
     });
@@ -512,7 +585,8 @@ export default function ProductPostingDashboard() {
     // 9. All Users List for Assignment
     const { data: usersData, error: usersError, isLoading: isLoadingUsers } = useQuery({
         queryKey: ["/api/users"],
-        enabled: !isExecutiveView,
+        enabled: !isExecutiveView && (moveTaskModalOpen || verifyDocModalOpen),
+        staleTime: 300_000,
         queryFn: async () => {
             const res = await apiRequest("GET", "/api/users");
             if (!res.ok) throw new Error(`Failed to fetch users: ${await res.text()}`);
@@ -573,28 +647,63 @@ export default function ProductPostingDashboard() {
     // layout exactly: a grouped summary row per (project, tasker) with a
     // "View Links" action opening a modal of the individual links.
     const [linkQaTab, setLinkQaTab] = useState<"pending" | "rejected">("pending");
-    const [linksModalTask, setLinksModalTask] = useState<{ taskId: string; companyName: string; projectName: string; taskerName: string; mode: "qa" | "reject" } | null>(null);
+
+    useEffect(() => {
+        setLinkQaPage(1);
+    }, [linkQaTab]);
+    const [linksModalTask, setLinksModalTask] = useState<{
+        taskId: string;
+        companyName: string;
+        projectName: string;
+        taskerName: string;
+        mode: "qa" | "reject";
+        legacyProId?: string;
+        legacyUserId?: string;
+    } | null>(null);
     const [selectedLinkIds, setSelectedLinkIds] = useState<Set<string>>(new Set());
     const [resubmitEdits, setResubmitEdits] = useState<Record<string, string>>({});
 
     const { data: linksSummaryData, isLoading: isLoadingLinksSummary } = useQuery<{ success: boolean; data: any[] }>({
         queryKey: ["/api/product-posting/manager/links/summary", linkQaTab],
         enabled: !isExecutiveView,
-        queryFn: () => apiRequestJson("GET", `/api/product-posting/manager/links/summary?mode=${linkQaTab === "rejected" ? "reject" : "qa"}`),
+        staleTime: 120_000,
+        queryFn: () =>
+            apiRequestJson(
+                "GET",
+                `/api/product-posting/manager/links/summary?mode=${linkQaTab === "rejected" ? "reject" : "qa"}&limit=50`,
+            ),
     });
     const linksSummary = linksSummaryData?.data ?? [];
 
     const { data: taskLinksData, isLoading: isLoadingTaskLinks } = useQuery<{ success: boolean; data: any[] }>({
-        queryKey: ["/api/product-posting/manager/links/by-task", linksModalTask?.taskId],
+        queryKey: ["/api/product-posting/manager/links/by-task", linksModalTask?.taskId, linksModalTask?.legacyProId, linksModalTask?.legacyUserId],
         enabled: !!linksModalTask,
-        queryFn: () => apiRequestJson("GET", `/api/product-posting/manager/links/by-task/${linksModalTask!.taskId}`),
+        queryFn: () => {
+            const m = linksModalTask!;
+            if (m.legacyProId && m.legacyUserId) {
+                const q = m.mode === "reject" ? "?mode=reject" : "";
+                return apiRequestJson(
+                    "GET",
+                    `/api/product-posting/manager/links/by-legacy/${encodeURIComponent(m.legacyProId)}/${encodeURIComponent(m.legacyUserId)}${q}`,
+                );
+            }
+            const taskQ = m.mode === "reject" ? "?mode=reject" : "";
+            return apiRequestJson("GET", `/api/product-posting/manager/links/by-task/${m.taskId}${taskQ}`);
+        },
     });
     const taskLinks = taskLinksData?.data ?? [];
 
     function refreshLinksData() {
         queryClient.invalidateQueries({ queryKey: ["/api/product-posting/manager/links/summary"] });
         if (linksModalTask) {
-            queryClient.invalidateQueries({ queryKey: ["/api/product-posting/manager/links/by-task", linksModalTask.taskId] });
+            queryClient.invalidateQueries({
+                queryKey: [
+                    "/api/product-posting/manager/links/by-task",
+                    linksModalTask.taskId,
+                    linksModalTask.legacyProId,
+                    linksModalTask.legacyUserId,
+                ],
+            });
         }
     }
 
@@ -636,6 +745,16 @@ export default function ProductPostingDashboard() {
         });
     }
 
+    const isRejectedLinkRow = (l: any) =>
+        l.status === "rejected" || String(l.qaComment ?? "").trim().length > 0;
+
+    const modalLinkRows = useMemo(() => {
+        if (linksModalTask?.mode === "reject") {
+            return taskLinks.filter(isRejectedLinkRow);
+        }
+        return taskLinks;
+    }, [taskLinks, linksModalTask?.mode]);
+
     const unsentLinkIds = useMemo(
         () => taskLinks.filter((l: any) => l.status === "unsent").map((l: any) => l.id as string),
         [taskLinks],
@@ -659,7 +778,15 @@ export default function ProductPostingDashboard() {
     function openLinksModal(row: any, mode: "qa" | "reject") {
         setSelectedLinkIds(new Set());
         setResubmitEdits({});
-        setLinksModalTask({ taskId: row.taskId, companyName: row.companyName, projectName: row.projectName, taskerName: row.taskerName, mode });
+        setLinksModalTask({
+            taskId: row.taskId,
+            companyName: row.companyName,
+            projectName: row.projectName,
+            taskerName: row.taskerName,
+            mode,
+            legacyProId: row.legacyProId,
+            legacyUserId: row.legacyUserId,
+        });
     }
 
     const LINK_STATUS_BADGE: Record<string, string> = {
@@ -784,76 +911,82 @@ export default function ProductPostingDashboard() {
 
 
 
-        let waiting = queueItems
-            .filter((item: any) => !["RETURNED_FOR_CHANGE", "VERIFICATION_COMPLETE", "PROJECT_OVERVIEW", "QA_REVIEW"].includes(item.currentPhase))
-            .map((item: any, i: number) => ({
-                no: item.project.projectNumber ? `#${item.project.projectNumber}` : `${i + 1}/${item.project.id.slice(0, 4)}`,
-                company: item.project.companyName || "N/A",
-                project: item.project.name,
-                status: (!item.documents || item.documents.length === 0 || !item.documents.some((d: any) => d.documentUrl)) ? "Documents Pending" : item.phaseLabel,
-                doc: item.documents?.length > 0 ? item.documents[0] : null,
-                id: item.project.id,
-                taskId: item.taskId,
-                canAssign: ["PROJECT_OVERVIEW", "TASK_ASSIGNMENT", "RETURNED_FOR_CHANGE"].includes(item.currentPhase),
-                canComplete: item.currentPhase === "RUNNING_PROJECT" && !!item.executiveSubmittedAt,
-                time: item.updatedAt ? new Date(item.updatedAt).toLocaleString() : "N/A",
-            }));
-
-        let delay = queueItems
-            .filter((item: any) => item.currentPhase === "RETURNED_FOR_CHANGE" || item.overtimeExceededBy > 0)
-            .map((item: any, i: number) => ({
-                no: item.project.projectNumber ? `#${item.project.projectNumber}` : `${i + 1}/${item.project.id.slice(0, 4)}`,
-                company: item.project.companyName || "N/A",
-                project: item.project.name,
-                status: item.overtimeExceededBy > 0 ? `Overtime +${item.overtimeExceededBy}m` : ((!item.documents || item.documents.length === 0 || !item.documents.some((d: any) => d.documentUrl)) ? "Documents Pending" : item.phaseLabel),
-                id: item.project.id,
-                taskId: item.taskId,
-                canAssign: item.currentPhase === "RETURNED_FOR_CHANGE",
-                canComplete: false,
-                time: item.updatedAt ? new Date(item.updatedAt).toLocaleString() : "N/A",
-                overtimeRequestedMinutes: item.overtimeRequestedMinutes || 0,
-                overtimeApprovedMinutes: item.overtimeApprovedMinutes || 0,
-                overtimeReason: item.overtimeReason || "",
-            }));
-
-        let approved = queueItems
-            .filter((item: any) => ["VERIFICATION_COMPLETE", "PROJECT_OVERVIEW", "QA_REVIEW"].includes(item.currentPhase))
-            .map((item: any, i: number) => ({
-                no: item.project.projectNumber ? `#${item.project.projectNumber}` : `${i + 1}/${item.project.id.slice(0, 4)}`,
-                company: item.project.companyName || "N/A",
-                project: item.project.name,
-                status: (!item.documents || item.documents.length === 0 || !item.documents.some((d: any) => d.documentUrl)) ? "Documents Pending" : item.phaseLabel,
-                id: item.project.id,
-                taskId: item.taskId,
-                canAssign: ["PROJECT_OVERVIEW", "VERIFICATION_COMPLETE", "QA_REVIEW"].includes(item.currentPhase),
-                canComplete: false,
-                time: item.updatedAt ? new Date(item.updatedAt).toLocaleString() : "N/A",
-            }));
-            
-        // Deduplicate approved by Project Name and Company to handle accidentally repeated entries
-        const seen = new Set();
-        approved = approved.filter((item: any) => {
-            const key = `${item.company}-${item.project}`;
-            if (seen.has(key)) return false;
-            seen.add(key);
-            return true;
+        const hasDocs = (item: any) => Array.isArray(item.documents) && item.documents.some((d: any) => d?.documentUrl);
+        const statusFor = (item: any) => {
+            if (item.bucket === "pending") {
+                if (item.currentPhase === "RETURNED_FOR_CHANGE") return "Returned to Sales";
+                return item.legacyReadOnly || hasDocs(item) ? "Pending Approval" : "Documents Pending";
+            }
+            if (item.bucket === "assigned") {
+                if (item.isDelay) {
+                    const due = item.dueAt ? new Date(item.dueAt).getTime() : NaN;
+                    return Number.isFinite(due) && due < Date.now() ? "Overdue" : "Due Soon";
+                }
+                return "Assigned";
+            }
+            return "Approved";
+        };
+        const toRow = (item: any, i: number) => ({
+            no: item.project.projectNumber ? `#${item.project.projectNumber}` : `${i + 1}/${item.project.id.slice(0, 4)}`,
+            company: item.project.companyName || "N/A",
+            createdAt: item.projectCreatedAt || null,
+            invoiceNumber: item.invoiceNumber || null,
+            invoiceDate: item.invoiceDate || null,
+            productQty: item.productQty ?? null,
+            salesPerson: item.salesPerson || null,
+            assigneeName: item.assigneeName || null,
+            dueAt: item.dueAt || null,
+            bucket: item.bucket,
+            legacyReadOnly: !!item.legacyReadOnly,
+            project: item.project.name,
+            status: statusFor(item),
+            doc: item.documents?.length > 0 ? item.documents[0] : null,
+            id: item.project.id,
+            taskId: item.taskId,
+            time: item.updatedAt ? new Date(item.updatedAt).toLocaleString() : "N/A",
+            overtimeRequestedMinutes: item.overtimeRequestedMinutes || 0,
+            overtimeApprovedMinutes: item.overtimeApprovedMinutes || 0,
+            overtimeReason: item.overtimeReason || "",
         });
+        // Most recent first (project creation date, else last activity).
+        const sorted = [...queueItems].sort((a: any, b: any) =>
+            String(b.sortAt || b.projectCreatedAt || b.updatedAt || "").localeCompare(String(a.sortAt || a.projectCreatedAt || a.updatedAt || "")),
+        );
+        const waiting = sorted.filter((item: any) => item.bucket === "pending").map(toRow);
+        const delay = sorted.filter((item: any) => item.bucket === "assigned" && item.isDelay).map(toRow);
+        const approved = sorted.filter((item: any) => item.bucket === "approved").map(toRow);
+        const assigned = sorted.filter((item: any) => item.bucket === "assigned").map(toRow);
 
-        return { waiting, delay, approved };
+        return { waiting, delay, approved, assigned };
     }, [managerQueueData, storageSync]);
 
+    // Old DRM PP manager home: one row per executive × (Copy Product, New Product)
+    // with daily targets from target_system_daily_targets / defaults (90 / 10 on TD).
     const dynamicDailyActivities = useMemo(() => {
-        if (!ppDailySubmissions?.success || !ppDailySubmissions.data) return [];
-
-        return ppDailySubmissions.data.map((row: any) => ({
-            name: row.name || "Unknown",
-            submittedCount: row.submitted_count || 0,
-            lastTask: row.last_task_title || "—",
-            time: row.last_submitted_at
-                ? new Date(row.last_submitted_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-                : "—",
-        }));
-    }, [ppDailySubmissions]);
+        const teamRows = activitiesData?.data?.rows ?? [];
+        const flat: Array<{ name: string; method: string; target: number; done: number; time: number }> = [];
+        for (const u of teamRows) {
+            if (u.isManager) continue;
+            const copy = u.methods?.copy;
+            const neu = u.methods?.new;
+            const timeM = Number(u.totals?.timeMinutes ?? 0);
+            flat.push({
+                name: u.name || "Unknown",
+                method: "Copy Product",
+                target: Number(copy?.target ?? 0),
+                done: Number(copy?.done ?? 0),
+                time: timeM,
+            });
+            flat.push({
+                name: u.name || "Unknown",
+                method: "New Product",
+                target: Number(neu?.target ?? 0),
+                done: Number(neu?.done ?? 0),
+                time: 0,
+            });
+        }
+        return flat;
+    }, [activitiesData]);
 
     const donutChartStats = useMemo(() => {
         return {
@@ -894,7 +1027,21 @@ export default function ProductPostingDashboard() {
         }));
     }, [hodDailyReport]);
 
-    const currentTableRows = dynamicTableData[activeTab];
+    const verificationRowsAll = dynamicTableData[activeTab];
+    const showAssigneeCols = activeTab === "assigned" || activeTab === "delay";
+    const verificationTotalPages = Math.max(1, Math.ceil(verificationRowsAll.length / VERIFICATION_PAGE_SIZE));
+    const safeVerificationPage = Math.min(verificationPage, verificationTotalPages);
+    const currentTableRows = verificationRowsAll.slice(
+        (safeVerificationPage - 1) * VERIFICATION_PAGE_SIZE,
+        safeVerificationPage * VERIFICATION_PAGE_SIZE,
+    );
+
+    const linkQaTotalPages = Math.max(1, Math.ceil(linksSummary.length / LINKS_QA_PAGE_SIZE));
+    const safeLinkQaPage = Math.min(linkQaPage, linkQaTotalPages);
+    const pagedLinksSummary = linksSummary.slice(
+        (safeLinkQaPage - 1) * LINKS_QA_PAGE_SIZE,
+        safeLinkQaPage * LINKS_QA_PAGE_SIZE,
+    );
 
     const dotColor = (c: string) => {
         switch (c) {
@@ -1128,7 +1275,7 @@ export default function ProductPostingDashboard() {
                                                         {projectDetails?.project?.companyName || selectedDoc?.rawRow?.company || "N/A"}
                                                     </h3>
                                                     <p className="text-[15px] text-gray-500 font-medium dark:text-zinc-400">
-                                                        {selectedDoc?.rawRow?.executiveName || "N/A"}
+                                                        {selectedDoc?.rawRow?.salesPerson ? `Sales Person: ${selectedDoc.rawRow.salesPerson}` : "Sales Person: N/A"}
                                                     </p>
                                                 </div>
                                             </div>
@@ -1148,6 +1295,8 @@ export default function ProductPostingDashboard() {
                                             <div className="grid gap-2 pl-1">
                                                 <DetailRow label="Product_detail_add" value={projectDetails?.id ? String(parseInt(projectDetails.id.split("-")[0], 16) % 100000) : "N/A"} />
                                                 <DetailRow label="Company" value={projectDetails?.project?.companyName || selectedDoc?.rawRow?.company || "N/A"} />
+                                                <DetailRow label="Sales Person" value={selectedDoc?.rawRow?.salesPerson || "N/A"} />
+                                                {selectedDoc?.rawRow?.assigneeName && <DetailRow label="Assigned To" value={selectedDoc.rawRow.assigneeName} />}
                                                 <DetailRow label="Package" value={projectDetails?.packageName || "N/A"} />
                                                 <DetailRow label="Web_url" value={projectDetails?.minisiteUrl || "N/A"} />
                                                 <DetailRow label="Phone" value={projectDetails?.phone || "N/A"} />
@@ -1160,6 +1309,7 @@ export default function ProductPostingDashboard() {
                                         </div>
 
                                         <div className="flex items-center gap-4 pt-6 border-t border-gray-100 dark:border-zinc-800">
+                                            {(!selectedDoc?.rawRow?.bucket || selectedDoc.rawRow.bucket === "pending") && (<>
                                             <Button 
                                                 className="bg-[#00a65a] hover:bg-[#008d4c] text-white font-bold h-11 px-10 rounded shadow-md transition-all active:scale-95 text-[14px]"
                                                 onClick={() => {
@@ -1181,12 +1331,13 @@ export default function ProductPostingDashboard() {
                                             >
                                                 Reject
                                             </Button>
+                                            </>)}
                                             <Button 
                                                 variant="outline"
                                                 className="h-11 px-10 rounded text-[14px]"
                                                 onClick={() => setVerifyDocModalOpen(false)}
                                             >
-                                                Cancel
+                                                {(!selectedDoc?.rawRow?.bucket || selectedDoc.rawRow.bucket === "pending") ? "Cancel" : "Close"}
                                             </Button>
                                         </div>
                                     </div>
@@ -1475,13 +1626,13 @@ export default function ProductPostingDashboard() {
                                         Verification &amp; Assign Project
                                     </CardTitle>
                                     <div className="flex items-center gap-2">
-                                        {(["waiting", "delay", "approved"] as TabType[]).map(
+                                        {(["waiting", "delay", "approved", "assigned"] as TabType[]).map(
                                             (tab) => (
                                                 <Button
                                                     key={tab}
                                                     size="sm"
                                                     className={cn(
-                                                        "capitalize h-7 px-4",
+                                                        "h-7 px-3",
                                                         activeTab === tab
                                                             ? "bg-[#00a65a] text-white hover:bg-[#00a65a]/90"
                                                             : "bg-transparent border text-foreground hover:bg-muted"
@@ -1490,7 +1641,7 @@ export default function ProductPostingDashboard() {
                                                     variant={activeTab === tab ? "default" : "outline"}
                                                     onClick={() => setActiveTab(tab)}
                                                 >
-                                                    {tab.charAt(0).toUpperCase() + tab.slice(1)}
+                                                    {VERIFICATION_TAB_LABELS[tab]} ({dynamicTableData[tab].length})
                                                 </Button>
                                             )
                                         )}
@@ -1503,6 +1654,11 @@ export default function ProductPostingDashboard() {
                                                 <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>No#</th>
                                                 <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Company</th>
                                                 <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Project</th>
+                                                <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Created</th>
+                                                <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Invoice #</th>
+                                                <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Qty</th>
+                                                {showAssigneeCols && <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Assigned To</th>}
+                                                {showAssigneeCols && <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Due Date</th>}
                                                 <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Status</th>
                                                 <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Action</th>
                                             </tr>
@@ -1514,6 +1670,11 @@ export default function ProductPostingDashboard() {
                                                         <td className="px-3 py-3"><Skeleton className="h-4 w-12" /></td>
                                                         <td className="px-3 py-3"><Skeleton className="h-4 w-32" /></td>
                                                         <td className="px-3 py-3"><Skeleton className="h-4 w-24" /></td>
+                                                        <td className="px-3 py-3"><Skeleton className="h-4 w-16" /></td>
+                                                        <td className="px-3 py-3"><Skeleton className="h-4 w-12" /></td>
+                                                        <td className="px-3 py-3"><Skeleton className="h-4 w-8" /></td>
+                                                        {showAssigneeCols && <td className="px-3 py-3"><Skeleton className="h-4 w-20" /></td>}
+                                                        {showAssigneeCols && <td className="px-3 py-3"><Skeleton className="h-4 w-16" /></td>}
                                                         <td className="px-3 py-3"><Skeleton className="h-5 w-20" /></td>
                                                         <td className="px-3 py-3"><Skeleton className="h-6 w-6 rounded-full" /></td>
                                                     </tr>
@@ -1521,7 +1682,7 @@ export default function ProductPostingDashboard() {
                                             ) : currentTableRows.length === 0 ? (
                                                 <tr>
                                                     <td
-                                                        colSpan={5}
+                                                        colSpan={showAssigneeCols ? 10 : 8}
                                                         className="px-3 py-4 text-center text-muted-foreground"
                                                         style={{ fontSize: "12px" }}
                                                     >
@@ -1529,22 +1690,34 @@ export default function ProductPostingDashboard() {
                                                     </td>
                                                 </tr>
                                             ) : (
-                                                currentTableRows.map((row: any) => (
+                                                currentTableRows.map((row: any, rowIdx: number) => (
                                                     <tr
-                                                        key={row.no}
+                                                        key={`${row.id}-${rowIdx}`}
                                                         className="last:border-0 hover:bg-muted/40 transition-colors"
                                                     >
                                                         <td className="px-3 py-2 text-muted-foreground" style={{ fontSize: "12px" }}>
                                                             {row.no}
                                                         </td>
-                                                        <td className="px-3 py-2 font-semibold" style={{ fontSize: "12px" }}>{row.company}</td>
+                                                        <td className="px-3 py-2" style={{ fontSize: "12px" }}>
+                                                            <div className="font-semibold">{row.company}</div>
+                                                            {row.salesPerson && <div className="text-[11px] text-muted-foreground">Sales: {row.salesPerson}</div>}
+                                                        </td>
                                                         <td className="px-3 py-2" style={{ fontSize: "12px" }}>{row.project}</td>
+                                                        <td className="px-3 py-2 text-muted-foreground whitespace-nowrap" style={{ fontSize: "12px" }}>{row.createdAt ? new Date(row.createdAt).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) : "—"}</td>
+                                                        <td className="px-3 py-2 whitespace-nowrap" style={{ fontSize: "12px" }} title={row.invoiceDate ? `Invoice date: ${String(row.invoiceDate).slice(0, 10)}` : undefined}>{row.invoiceNumber ? `#${row.invoiceNumber}` : "—"}</td>
+                                                        <td className="px-3 py-2 font-semibold" style={{ fontSize: "12px" }}>{row.productQty != null ? row.productQty : "—"}</td>
+                                                        {showAssigneeCols && <td className="px-3 py-2" style={{ fontSize: "12px" }}>{row.assigneeName || "—"}</td>}
+                                                        {showAssigneeCols && <td className={cn("px-3 py-2 whitespace-nowrap", row.status === "Overdue" ? "text-red-600 font-semibold" : row.status === "Due Soon" ? "text-amber-600 font-semibold" : "text-muted-foreground")} style={{ fontSize: "12px" }}>{row.dueAt ? new Date(row.dueAt).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) : "—"}</td>}
                                                         <td className="px-3 py-2">
                                                             <Badge 
                                                                 className={cn(
                                                                     "font-semibold",
-                                                                    row.status === "Documents Pending" 
-                                                                        ? "bg-amber-100 text-amber-700 border-amber-200 hover:bg-amber-100" 
+                                                                    row.status === "Overdue"
+                                                                        ? "bg-red-100 text-red-700 border-red-200 hover:bg-red-100"
+                                                                        : (row.status === "Documents Pending" || row.status === "Pending Approval" || row.status === "Due Soon" || row.status === "Returned to Sales")
+                                                                        ? "bg-amber-100 text-amber-700 border-amber-200 hover:bg-amber-100"
+                                                                        : row.status === "Assigned"
+                                                                        ? "bg-blue-100 text-blue-700 border-blue-200 hover:bg-blue-100"
                                                                         : "bg-green-100 text-green-700 border-green-200 hover:bg-green-100"
                                                                 )} 
                                                                 style={{ fontSize: "11px" }}
@@ -1619,6 +1792,12 @@ export default function ProductPostingDashboard() {
                                             )}
                                         </tbody>
                                     </table>
+                                    <TableListPagination
+                                        page={safeVerificationPage}
+                                        pageSize={VERIFICATION_PAGE_SIZE}
+                                        total={verificationRowsAll.length}
+                                        onPageChange={setVerificationPage}
+                                    />
                                 </CardContent>
                             </Card>
 
@@ -1682,8 +1861,8 @@ export default function ProductPostingDashboard() {
                                                     {linkQaTab === "pending" ? "No links waiting to be sent to QA." : "No rejected links."}
                                                 </td></tr>
                                             ) : (
-                                                linksSummary.map((row: any) => (
-                                                    <tr key={row.taskId} className="last:border-0 hover:bg-muted/40 transition-colors">
+                                                pagedLinksSummary.map((row: any) => (
+                                                    <tr key={row.taskId || `${row.companyName}-${row.taskerName}`} className="last:border-0 hover:bg-muted/40 transition-colors">
                                                         <td className="px-3 py-2 font-semibold" style={{ fontSize: "12px" }}>{row.companyName}</td>
                                                         <td className="px-3 py-2" style={{ fontSize: "12px" }}>{row.projectName}</td>
                                                         <td className="px-3 py-2" style={{ fontSize: "12px" }}>{row.taskerName}</td>
@@ -1717,6 +1896,12 @@ export default function ProductPostingDashboard() {
                                             )}
                                         </tbody>
                                     </table>
+                                    <TableListPagination
+                                        page={safeLinkQaPage}
+                                        pageSize={LINKS_QA_PAGE_SIZE}
+                                        total={linksSummary.length}
+                                        onPageChange={setLinkQaPage}
+                                    />
                                 </CardContent>
                             </Card>
 
@@ -1766,10 +1951,10 @@ export default function ProductPostingDashboard() {
                                             <tbody>
                                                 {isLoadingTaskLinks ? (
                                                     <tr><td colSpan={5} className="px-2 py-4 text-center text-muted-foreground" style={{ fontSize: "12px" }}>Loading...</td></tr>
-                                                ) : (linksModalTask?.mode === "reject" ? taskLinks.filter((l: any) => l.status === "rejected") : taskLinks).length === 0 ? (
+                                                ) : modalLinkRows.length === 0 ? (
                                                     <tr><td colSpan={5} className="px-2 py-4 text-center text-muted-foreground" style={{ fontSize: "12px" }}>No links.</td></tr>
                                                 ) : (
-                                                    (linksModalTask?.mode === "reject" ? taskLinks.filter((l: any) => l.status === "rejected") : taskLinks).map((row: any) => (
+                                                    modalLinkRows.map((row: any) => (
                                                         <tr key={row.id} className="border-b last:border-0">
                                                             {linksModalTask?.mode === "qa" && (
                                                                 <td className="px-2 py-2">
@@ -1871,21 +2056,21 @@ export default function ProductPostingDashboard() {
                                         <div className="flex-1 grid grid-cols-3 gap-2">
                                             <div className="rounded-lg bg-gradient-to-br from-[#00a65a] to-[#2d8a4e] p-2.5 text-white">
                                                 <p style={{ fontSize: "11px", fontWeight: 500 }} className="opacity-90">Total Projects</p>
-                                                <p style={{ fontSize: "20px", fontWeight: 700, lineHeight: 1.2 }}>{hodImportantStats?.data?.activities?.totalProjects || 0}</p>
+                                                <p style={{ fontSize: "20px", fontWeight: 700, lineHeight: 1.2 }}>{ppProjectStats?.total ?? hodImportantStats?.data?.activities?.totalProjects ?? 0}</p>
                                             </div>
                                             <div className="rounded-lg bg-gradient-to-br from-[#00a65a] to-[#2d8a4e] p-2.5 text-white">
                                                 <div className="flex items-center justify-between">
                                                     <p style={{ fontSize: "11px", fontWeight: 500 }} className="opacity-90">Total Tasks</p>
                                                     <CheckCircle2 style={{ width: "16px", height: "16px", opacity: 0.8 }} />
                                                 </div>
-                                                <p style={{ fontSize: "20px", fontWeight: 700, lineHeight: 1.2 }}>{hodImportantStats?.data?.activities?.complete || 0}</p>
+                                                <p style={{ fontSize: "20px", fontWeight: 700, lineHeight: 1.2 }}>{ppProjectStats?.complete ?? hodImportantStats?.data?.activities?.complete ?? 0}</p>
                                             </div>
                                             <div className="rounded-lg bg-gradient-to-br from-[#00a65a] to-[#2d8a4e] p-2.5 text-white">
                                                 <div className="flex items-center justify-between">
                                                     <p style={{ fontSize: "11px", fontWeight: 500 }} className="opacity-90">Total Free</p>
                                                     <Moon style={{ width: "16px", height: "16px", opacity: 0.8 }} />
                                                 </div>
-                                                <p style={{ fontSize: "14px", fontWeight: 700, lineHeight: 1.4 }}>{hodImportantStats?.data?.activities?.free || 0}</p>
+                                                <p style={{ fontSize: "14px", fontWeight: 700, lineHeight: 1.4 }}>{ppProjectStats?.free ?? hodImportantStats?.data?.activities?.free ?? 0}</p>
                                             </div>
                                         </div>
                                     </div>
@@ -1905,7 +2090,7 @@ export default function ProductPostingDashboard() {
                                         <div className="flex items-center gap-1.5">
                                             <Clock style={{ width: "13px", height: "13px", color: "#999" }} />
                                             <span className="font-semibold">Total Free:</span>
-                                            <span className="text-muted-foreground">{hodImportantStats?.data?.activities?.free || 0} tasks</span>
+                                            <span className="text-muted-foreground">{ppProjectStats?.free ?? hodImportantStats?.data?.activities?.free ?? 0} tasks</span>
                                         </div>
                                     </div>
 
@@ -2128,10 +2313,11 @@ export default function ProductPostingDashboard() {
                                 <CardHeader className="flex flex-row items-center justify-between gap-2 p-3 pb-2">
                                     <CardTitle style={{ fontSize: "14px", fontWeight: 600 }}>Activities</CardTitle>
                                     <Select value={activityPeriod} onValueChange={setActivityPeriod}>
-                                        <SelectTrigger className="w-16 h-7" style={{ fontSize: "12px" }}>
+                                        <SelectTrigger className="w-24 h-7" style={{ fontSize: "12px" }}>
                                             <SelectValue />
                                         </SelectTrigger>
                                         <SelectContent>
+                                            <SelectItem value="OverAll" style={{ fontSize: "12px" }}>OverAll</SelectItem>
                                             <SelectItem value="TD" style={{ fontSize: "12px" }}>TD</SelectItem>
                                             <SelectItem value="WC" style={{ fontSize: "12px" }}>WC</SelectItem>
                                             <SelectItem value="MONTH" style={{ fontSize: "12px" }}>Month</SelectItem>
@@ -2155,21 +2341,23 @@ export default function ProductPostingDashboard() {
                                     <table className="w-full border-collapse" style={{ fontSize: "12px" }}>
                                         <thead>
                                             <tr className="">
-                                                <th className="pb-3 text-left font-medium text-gray-400 whitespace-nowrap" style={{ width: "40%" }}>Name</th>
-                                                <th className="pb-3 text-left font-medium text-gray-400 whitespace-nowrap" style={{ width: "15%" }}>Submitted</th>
-                                                <th className="pb-3 text-left font-medium text-gray-400 whitespace-nowrap" style={{ width: "35%" }}>Last Task</th>
-                                                <th className="pb-3 text-left font-medium text-gray-400 text-right whitespace-nowrap" style={{ width: "10%" }}>Time</th>
+                                                <th className="pb-3 text-left font-medium text-gray-400 whitespace-nowrap" style={{ width: "28%" }}>Name</th>
+                                                <th className="pb-3 text-left font-medium text-gray-400 whitespace-nowrap" style={{ width: "22%" }}>Method</th>
+                                                <th className="pb-3 text-left font-medium text-gray-400 whitespace-nowrap" style={{ width: "35%" }}>Target</th>
+                                                <th className="pb-3 text-left font-medium text-gray-400 text-right whitespace-nowrap" style={{ width: "15%" }}>Time</th>
                                             </tr>
                                         </thead>
                                         <tbody className="divide-y divide-gray-50">
                                             {dynamicDailyActivities.length === 0 ? (
                                                 <tr>
                                                     <td colSpan={4} className="py-8 text-center text-gray-400" style={{ fontSize: "12px" }}>
-                                                        No tasks submitted today yet.
+                                                        No PP team activity for this period yet.
                                                     </td>
                                                 </tr>
-                                            ) : dynamicDailyActivities.map((row: any, idx: number) => (
-                                                <tr key={idx} className="group hover:bg-gray-50/50 dark:hover:bg-zinc-800 transition-colors">
+                                            ) : dynamicDailyActivities.map((row, idx) => {
+                                                const pct = row.target > 0 ? Math.round((row.done / row.target) * 100) : 0;
+                                                return (
+                                                <tr key={`${row.name}-${row.method}-${idx}`} className="group hover:bg-gray-50/50 dark:hover:bg-zinc-800 transition-colors">
                                                     <td className="py-2.5">
                                                         <div className="flex items-center gap-2 pr-1">
                                                             <div className="w-8 h-8 rounded-full overflow-hidden shrink-0 border border-gray-100 bg-[#f0f2f5] flex items-center justify-center text-gray-400 font-semibold text-[10px] dark:border-zinc-800 dark:bg-zinc-900">
@@ -2179,19 +2367,14 @@ export default function ProductPostingDashboard() {
                                                         </div>
                                                     </td>
                                                     <td className="py-2.5">
-                                                        <div
-                                                            className={cn(
-                                                                "inline-flex items-center justify-center px-3 py-1 rounded-full text-[10px] font-semibold text-white shadow-sm whitespace-nowrap",
-                                                                row.submittedCount > 0 ? "bg-[#369b74]" : "bg-gray-300"
-                                                            )}
-                                                        >
-                                                            {row.submittedCount}
+                                                        <div className="bg-[#f0f2f5] px-2 py-0.5 rounded-md font-medium text-gray-600 dark:text-zinc-300 dark:bg-zinc-900" style={{ fontSize: "10px" }}>
+                                                            {row.method}
                                                         </div>
                                                     </td>
                                                     <td className="py-2.5">
-                                                        <div className="bg-[#f0f2f5] px-2 py-0.5 rounded-md font-medium text-gray-600 truncate dark:text-zinc-300 dark:bg-zinc-900" style={{ fontSize: "10px", maxWidth: "180px" }} title={row.lastTask}>
-                                                            {row.lastTask}
-                                                        </div>
+                                                        <span className="text-gray-600 dark:text-zinc-300" style={{ fontSize: "11px" }}>
+                                                            {row.target} ({row.done}) {pct}%
+                                                        </span>
                                                     </td>
                                                     <td className="py-2.5 text-right">
                                                         <div className="inline-block bg-[#f0f2f5] px-2 py-0.5 rounded-md font-bold text-gray-700 text-[10px] dark:bg-zinc-900 dark:text-zinc-400">
@@ -2199,7 +2382,7 @@ export default function ProductPostingDashboard() {
                                                         </div>
                                                     </td>
                                                 </tr>
-                                            ))}
+                                            );})}
                                         </tbody>
                                     </table>
                                 </CardContent>

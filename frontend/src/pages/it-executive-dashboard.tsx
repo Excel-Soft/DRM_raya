@@ -10,6 +10,56 @@ import { cn } from "@/lib/utils";
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from "@/components/ui/table";
 import { ItAssetManagementSection } from "@/components/it-asset-management-section";
 import { Server, CheckCircle, Archive, AlertTriangle, ChevronRight, Play, CheckSquare } from "lucide-react";
+import { Skeleton } from "@/components/ui/skeleton";
+import { ProjectDocsButton } from "@/components/project-docs-button";
+
+const TASKS_PAGE_SIZE = 10;
+
+function TableListPagination({
+    page,
+    pageSize,
+    total,
+    onPageChange,
+}: {
+    page: number;
+    pageSize: number;
+    total: number;
+    onPageChange: (p: number) => void;
+}) {
+    if (total <= pageSize) return null;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = Math.min(page, totalPages);
+    return (
+        <div className="flex flex-col sm:flex-row items-center justify-between gap-3 py-3 px-3 border-t border-slate-100 dark:border-zinc-800">
+            <span className="text-[11px] font-medium text-muted-foreground">
+                Showing {(safePage - 1) * pageSize + 1} to {Math.min(safePage * pageSize, total)} of {total}
+            </span>
+            <div className="flex items-center gap-2">
+                <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-[11px] px-3"
+                    disabled={safePage <= 1}
+                    onClick={() => onPageChange(Math.max(1, safePage - 1))}
+                >
+                    Previous
+                </Button>
+                <span className="text-[11px] font-medium px-1">
+                    Page {safePage} of {totalPages}
+                </span>
+                <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-[11px] px-3"
+                    disabled={safePage >= totalPages}
+                    onClick={() => onPageChange(Math.min(totalPages, safePage + 1))}
+                >
+                    Next
+                </Button>
+            </div>
+        </div>
+    );
+}
 
 interface AssetStats {
     overview: { totalAssets: number; inUse: number; inCustody: number; damaged: number };
@@ -74,9 +124,25 @@ export default function ItExecutiveDashboard() {
         submitted: "READY_FOR_QA",
         complete: "Completed",
     };
-    const { data: myTasks = [], isLoading: tasksLoading } = useQuery<any[]>({
+    const { data: myNewTasks = [], isLoading: tasksLoading } = useQuery<any[]>({
         queryKey: [`/api/pms/tasks?status=${PROJECT_TAB_STATUS[projectTab]}`],
     });
+    // The executive's own old-DRM assignments (read only), shown with the new tasks.
+    const { data: myLegacyTasks = [] } = useQuery<any[]>({
+        queryKey: [`/api/pms/my-legacy-tasks?status=${PROJECT_TAB_STATUS[projectTab]}`],
+        enabled: projectTab !== "submitted",
+        staleTime: 120_000,
+    });
+    const myTasks = [...(myNewTasks as any[]), ...(projectTab === "submitted" ? [] : (myLegacyTasks as any[]))];
+    // Client-side pagination (10/page), reset when switching tabs.
+    const [tasksPage, setTasksPage] = useState(1);
+    useEffect(() => { setTasksPage(1); }, [projectTab]);
+    const sortedTasks = [...myTasks].sort((a: any, b: any) =>
+        String(b?.createdAt || b?.updatedAt || "").localeCompare(String(a?.createdAt || a?.updatedAt || "")));
+    const tasksTotalPages = Math.max(1, Math.ceil(sortedTasks.length / TASKS_PAGE_SIZE));
+    const tasksSafePage = Math.min(tasksPage, tasksTotalPages);
+    const pagedTasks = sortedTasks.slice((tasksSafePage - 1) * TASKS_PAGE_SIZE, tasksSafePage * TASKS_PAGE_SIZE);
+
     const updateTaskStatusMutation = useMutation({
         mutationFn: async ({ id, status }: { id: string; status: string }) => {
             return apiRequestJson("PATCH", `/api/it/tasks/${id}/status`, { status });
@@ -276,18 +342,30 @@ export default function ItExecutiveDashboard() {
                         </div>
                         <div className="divide-y divide-slate-100 dark:divide-zinc-800">
                             {tasksLoading ? (
-                                <div className="p-6 text-center text-[13px] text-slate-400">Loading...</div>
+                                Array.from({ length: 4 }).map((_, idx) => (
+                                    <div key={`task-skel-${idx}`} className="flex items-center justify-between p-3">
+                                        <div className="space-y-1.5">
+                                            <Skeleton className="h-4 w-48" />
+                                            <Skeleton className="h-3 w-64" />
+                                        </div>
+                                        <Skeleton className="h-8 w-28" />
+                                    </div>
+                                ))
                             ) : myTasks.length === 0 ? (
                                 <div className="p-6 text-center text-[13px] text-slate-400">
                                     {projectTab === "assign" ? "No new tasks assigned yet." : projectTab === "working" ? "Nothing in progress." : projectTab === "submitted" ? "Nothing waiting on the manager's review." : "Nothing completed yet."}
                                 </div>
-                            ) : myTasks.map((task: any) => (
-                                <div key={task.id} className="flex items-center justify-between p-3">
-                                    <div>
-                                        <p className="text-[13px] font-bold text-slate-800 dark:text-zinc-100">{task.title}</p>
+                            ) : pagedTasks.map((task: any) => (
+                                <div key={task.id} className="flex items-center justify-between gap-3 p-3">
+                                    <div className="min-w-0">
+                                        <p className="text-[13px] font-bold text-slate-800 dark:text-zinc-100">{task.title} {task.isLegacy && <span className="ml-1 inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-slate-100 text-slate-500 dark:bg-zinc-800 dark:text-zinc-400" title="Assigned in the old DRM">Old DRM</span>}</p>
                                         {task.description && <p className="text-[11px] text-slate-400">{task.description}</p>}
                                     </div>
-                                    {projectTab === "assign" && (
+                                    <div className="flex items-center gap-2 shrink-0">
+                                    {task.projectId && (
+                                        <ProjectDocsButton projectId={task.projectId} title={task.projectName || task.title} />
+                                    )}
+                                    {projectTab === "assign" && !task.isLegacy && (
                                         <Button
                                             size="sm"
                                             className="h-8 px-3 text-[12px] bg-emerald-600 hover:bg-emerald-700"
@@ -297,7 +375,7 @@ export default function ItExecutiveDashboard() {
                                             <Play className="w-3.5 h-3.5 mr-1" /> Start Working
                                         </Button>
                                     )}
-                                    {projectTab === "working" && (
+                                    {projectTab === "working" && !task.isLegacy && (
                                         <Button
                                             size="sm"
                                             className="h-8 px-3 text-[12px] bg-emerald-600 hover:bg-emerald-700"
@@ -307,14 +385,23 @@ export default function ItExecutiveDashboard() {
                                             <CheckSquare className="w-3.5 h-3.5 mr-1" /> Submit for Review
                                         </Button>
                                     )}
-                                    {projectTab === "submitted" && (
+                                    {projectTab === "submitted" && !task.isLegacy && (
                                         <span className="text-[11px] font-semibold text-amber-600 bg-amber-50 border border-amber-200 rounded-full px-2.5 py-1">
                                             Awaiting manager review
                                         </span>
                                     )}
+                                    </div>
                                 </div>
                             ))}
                         </div>
+                        {!tasksLoading && (
+                            <TableListPagination
+                                page={tasksSafePage}
+                                pageSize={TASKS_PAGE_SIZE}
+                                total={sortedTasks.length}
+                                onPageChange={setTasksPage}
+                            />
+                        )}
                     </Card>
                 </div>
 

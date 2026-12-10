@@ -50,6 +50,11 @@ function formatServiceDetails(raw: string): string {
 
 // Backed by GET /api/sales/quotations/my-summary — HOD-approved quotations
 // can create a GM (package) or customer invoice (service) per downstreamKind.
+function isServiceDeptRole(): boolean {
+  const role = (sessionStorage.getItem("userRole") || "").toLowerCase().replace(/\s+/g, "_");
+  return role === "service_executive" || role === "service_manager";
+}
+
 export function MyQuotationsWidget() {
   const [, setLocation] = useLocation();
   const { toast } = useToast();
@@ -124,7 +129,8 @@ export function MyQuotationsWidget() {
     { key: "convertedInvoices" as const, label: "Converted Invoices", count: data?.convertedInvoices?.count ?? 0, dot: "bg-blue-500" },
   ];
 
-  const allActiveItems = data?.[activeTab]?.items ?? [];
+  const tabItems = data?.[activeTab]?.items;
+  const allActiveItems = Array.isArray(tabItems) ? tabItems : [];
   const activeLabel = tabs.find((t) => t.key === activeTab)?.label ?? "";
 
   // Pagination: 10 rows per page, back to page 1 when the tab changes.
@@ -218,7 +224,35 @@ export function MyQuotationsWidget() {
                   </td>
                   <td className="px-6 py-3 text-slate-500 dark:text-zinc-400">{fmtDate(item.date)}</td>
                   <td className="px-6 py-3">
-                    {activeTab === "pendingRejected" && !item.isConfirmed ? (
+                    {activeTab === "pendingRejected" && item.isRejected ? (
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-rose-600 dark:text-rose-400">{item.statusComment}</span>
+                        <button
+                          onClick={() => resubmitMutation.mutate(item.id)}
+                          disabled={resubmitMutation.isPending}
+                          className="bg-amber-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-amber-700 transition-all disabled:opacity-50 shrink-0"
+                        >
+                          Resubmit
+                        </button>
+                        <button
+                          onClick={() => setLocation(`/sales/quotation?id=${item.id}`)}
+                          className="bg-amber-500 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-amber-600 transition-all shrink-0"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          onClick={() => {
+                            if (window.confirm(`Delete the rejected quotation for ${item.company}? This cannot be undone.`)) {
+                              deleteMutation.mutate(item.id);
+                            }
+                          }}
+                          disabled={deleteMutation.isPending}
+                          className="bg-rose-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-rose-700 transition-all disabled:opacity-50 shrink-0"
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    ) : activeTab === "pendingRejected" && !item.isConfirmed ? (
                       <div className="flex items-center gap-2">
                         <button
                           onClick={() => confirmMutation.mutate(item.id)}
@@ -245,17 +279,6 @@ export function MyQuotationsWidget() {
                           Delete
                         </button>
                       </div>
-                    ) : activeTab === "pendingRejected" && item.isRejected ? (
-                      <div className="flex items-center gap-2">
-                        <span className="text-rose-600 dark:text-rose-400">{item.statusComment}</span>
-                        <button
-                          onClick={() => resubmitMutation.mutate(item.id)}
-                          disabled={resubmitMutation.isPending}
-                          className="bg-amber-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-amber-700 transition-all disabled:opacity-50 shrink-0"
-                        >
-                          Resubmit
-                        </button>
-                      </div>
                     ) : activeTab === "approved" ? (
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className="text-emerald-600 dark:text-emerald-400">{item.statusComment}</span>
@@ -267,11 +290,12 @@ export function MyQuotationsWidget() {
                         </button>
                         {item.downstreamKind === "gm" && item.customerId && !item.isGmConverted && (
                           <button
-                            onClick={() =>
+                            onClick={() => {
+                              const rc = isServiceDeptRole() ? "&renewalRc=1" : "";
                               setLocation(
-                                `/gm-pool/add-gm?quotationId=${encodeURIComponent(item.id)}&customerId=${encodeURIComponent(item.customerId!)}`,
-                              )
-                            }
+                                `/gm-pool/add-gm?quotationId=${encodeURIComponent(item.id)}&customerId=${encodeURIComponent(item.customerId!)}${rc}`,
+                              );
+                            }}
                             className="bg-sky-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-sky-700 transition-all shrink-0"
                           >
                             Create GM

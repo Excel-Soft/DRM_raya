@@ -301,10 +301,10 @@ export default function Dashboard() {
     return () => window.clearTimeout(id);
   }, []);
 
-  const todayStr = useMemo(() => {
-    const d = new Date();
-    return d.toISOString().slice(0, 10);
-  }, []);
+  const todayStr = useMemo(
+    () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Karachi" }).format(new Date()),
+    [],
+  );
 
   const emptySummary: DashboardSummary = {
     success: true,

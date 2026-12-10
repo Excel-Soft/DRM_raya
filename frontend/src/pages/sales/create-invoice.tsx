@@ -38,6 +38,8 @@ interface InvoiceItem {
     quantity: number;
     totalPkr: number;
     discount: number;
+    /** AB discount (USD per unit) from the source quotation — display only, already in unitPrice. */
+    abDiscountUsd?: number;
 }
 
 interface Customer {
@@ -313,6 +315,7 @@ export default function CreateInvoice() {
                           quantity: qty,
                           totalPkr: lineTotalUsd * qRate,
                           discount: 0,
+                          abDiscountUsd: Number(it.abDiscount ?? 0) || 0,
                       };
                   })
                 : items,
@@ -707,6 +710,14 @@ export default function CreateInvoice() {
                                         onChange={(e) => !isLockedFromQuotation && updateItem(item.id, "discount", parseFloat(e.target.value) || 0)}
                                         className={cn("bg-white border-slate-200 h-11 focus:ring-emerald-500 text-center dark:bg-zinc-900 dark:border-zinc-800", isLockedFromQuotation && "bg-slate-50 dark:bg-zinc-800")}
                                     />
+                                    {Number(item.abDiscountUsd || 0) > 0 && (
+                                        <div
+                                            className="mt-1 text-[10px] font-bold text-emerald-700 dark:text-emerald-400"
+                                            title="AB discount from the quotation — already deducted in the unit price"
+                                        >
+                                            AB ${Number(item.abDiscountUsd).toFixed(2)} x {item.quantity} (included)
+                                        </div>
+                                    )}
                                 </div>
                                 <div className="col-span-2 flex justify-center gap-2">
                                     {!isLockedFromQuotation && (

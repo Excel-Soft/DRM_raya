@@ -733,7 +733,7 @@ function AppContent() {
             onThemeToggle={toggleTheme}
             onLogout={handleLogout}
             onNavigate={(path) => setLocation(path)}
-            showPeriodFilter={location.startsWith("/product-posting")}
+            showPeriodFilter={location.startsWith("/product-posting") && !location.startsWith("/product-posting/executive") && !String(userRole || "").toLowerCase().includes("executive")}
           />
           <main className="page-frame flex flex-col min-h-0">
             <div className="flex-1 min-w-0">

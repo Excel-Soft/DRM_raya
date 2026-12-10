@@ -51,4 +51,35 @@ export const LEGACY_EXTERNAL_API_SEGMENTS = new Set([
   "companies-with-details",
   "active-clients",
   "product-wise-data",
+  "complete_project_links",
+]);
+
+/**
+ * Segments that old index.php also matched with extra path parts (`$endpoint_new === ...` or
+ * strpos), e.g. /api/cname/16408 or /api/products-main-image/12/2. Every other segment was
+ * matched only as the exact path (`$endpoint === ...`), so /api/service/private-pool or
+ * /api/active-clients/x belong to the new app, not to the legacy layer.
+ */
+export const LEGACY_SEGMENTS_WITH_PATH_IDS = new Set([
+  "cname",
+  "service-team",
+  "sale-team",
+  "sale-user-private-pool-with-companies",
+  "service-user-private-pool-with-companies",
+  "development-and-design-projects-with-assigned-user",
+  "development-department",
+  "add-service-member",
+  "project-payment",
+  "project",
+  "portfolio-categories-sub",
+  "products-categories-sub",
+  "products-main-image",
+  "products-main-image-views",
+  "in-service-customers",
+  "in-service-three-month",
+  "in-service-six-month",
+  "in-service-one-year",
+  "update_project",
+  "product-wise-data",
+  "complete_project_links",
 ]);

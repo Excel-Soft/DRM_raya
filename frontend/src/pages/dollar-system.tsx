@@ -14,12 +14,14 @@ import { format } from "date-fns";
 import { cn } from "@/lib/utils";
 import { useSidebar } from "@/components/ui/sidebar";
 import { useLocation } from "wouter";
+import { useToast } from "@/hooks/use-toast";
 
 // PHP columns: #, Drm id, Created Date, Company, Sale Person, Dollar, Cus Dollar,
 //              Pkr, Dollar Rate, Ex-Disc, Ex-Disc Pkr, Package, [loan Amount,] Type,
 //              Expire, Droupout, Status, Action
 /** Standard table page size for Dollar System lists (UI-only paging). */
-const TABLE_PAGE_SIZE = 15;
+/** Match old webexcels.pk dollar-system tables (20 rows per page). */
+const TABLE_PAGE_SIZE = 20;
 
 function paginate<T>(arr: T[], page: number, pageSize = TABLE_PAGE_SIZE): T[] {
   const start = (page - 1) * pageSize;
@@ -204,7 +206,7 @@ function PaymentTable({ items = [], isLoan = false, onView, onDollarModal, onAtt
 function PartialPaymentReceivedTable({ items = [], onViewInstallments, onAttach, rowOffset = 0 }: any) {
   const cols: [string, number][] = [
     ["#",45],["Drm Id",150],["Member Id",110],["Order Id",130],["Company",220],["Sale Person",120],
-    ["Package",120],["Type",80],["Dollar",90],["Dollar Rate",90],["Pkr",100],["Screenshort",90],
+    ["Package",120],["Type",80],["Dollar",90],["Dollar Rate",90],["Pkr",100],["Expiry Date",100],
     ["Discount",90],["Extra Discount",100],["Extra Pkr Discount",110],["Status",110],["Create",100],
     ["Accountant",110],["HOD",90],["Alibaba",90],["Pay Date",100],
   ];
@@ -252,11 +254,11 @@ function PartialPaymentReceivedTable({ items = [], onViewInstallments, onAttach,
               <td className="p-2.5 border-r font-black text-gray-900 dark:text-zinc-100">$ {item.dollar || "0"}</td>
               <td className="p-2.5 border-r text-gray-500 dark:text-zinc-400">{item.rate || "-"}</td>
               <td className="p-2.5 border-r text-gray-600 dark:text-zinc-400">{Number(item.pkr || 0).toLocaleString()}</td>
-              <td className="p-2.5 border-r text-center">
-                <button type="button" onClick={() => onAttach(item)} title="View / attach screenshot"
-                  className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-[#3c8dbc] hover:bg-[#367fa9] text-white cursor-pointer">
-                  <FileText size={11} strokeWidth={2.8}/>
-                </button>
+              <td className={cn("p-2.5 border-r text-[10px] whitespace-nowrap",
+                (() => { const d = item.bvEndDate || item.expireDate; const t = d ? new Date(d).getTime() : NaN;
+                  return Number.isFinite(t) && t < Date.now() ? "text-red-600 font-black" : "text-gray-600 dark:text-zinc-400"; })())}
+                title="GM expiry (BV end date)">
+                {safeDate(item.bvEndDate || item.expireDate, "yyyy-MM-dd")}
               </td>
               <td className="p-2.5 border-r text-gray-500 dark:text-zinc-400">{item.discount || "0"}</td>
               <td className="p-2.5 border-r text-gray-500 dark:text-zinc-400">{item.exDisc || "0"}</td>
@@ -304,6 +306,7 @@ function FilterBar({ searchTerm, onSearch, startDate, onStart, endDate, onEnd, o
 }
 
 export default function DollarSystem() {
+  const { toast } = useToast();
   const [, setLocation] = useLocation();
   const { open: sidebarOpen, setOpen: setSidebarOpen } = useSidebar();
   useEffect(() => { const w = sidebarOpen; setSidebarOpen(false); return () => setSidebarOpen(w); }, []);
@@ -746,7 +749,9 @@ export default function DollarSystem() {
     const numVal = parseFloat(val) || 0;
     setDollarSlots(prev => prev.map(s => {
       if (s.id === id) {
-        return { ...s, useDollar: numVal > s.dollars ? s.dollars : val };
+        const useDollar = numVal > s.dollars ? s.dollars : val;
+        const used = parseFloat(String(useDollar)) || 0;
+        return { ...s, useDollar, checked: used > 0 ? true : s.checked };
       }
       return s;
     }));
@@ -858,18 +863,31 @@ export default function DollarSystem() {
 
   const handleDollarSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canSubmitDollarForm || submitting) return;
+    const orderUsd = parseFloat(dollarForm.dollar) || 0;
+    if (!canSubmitDollarForm) {
+      toast({
+        title: "Cannot submit payment",
+        description:
+          totalUsedDollars < 0.01
+            ? "Select at least one buyer short and enter the Use Dollar amount."
+            : `Allocated $${totalUsedDollars.toFixed(2)} must match order amount $${orderUsd.toFixed(2)}.`,
+        variant: "destructive",
+      });
+      return;
+    }
+    if (submitting) return;
     setSubmitting(true);
     setAllocError("");
+    const companyLabel = dollarModalItem?.company || "Company";
     try {
       await apiRequestJson("POST", "/api/account/dollar-system/allocate-payment", {
         gmEntryId: dollarForm.gmEntryId,
         gmDrmId: dollarForm.gmDrmId,
         partialReceiptId: dollarForm.partialReceiptId || null,
-        companyName: dollarModalItem?.company,
+        companyName: companyLabel,
         memberId: dollarForm.memberId,
         orderId: dollarForm.orderId,
-        targetDollar: parseFloat(dollarForm.dollar) || 0,
+        targetDollar: orderUsd,
         customerPaidPkr: parseFloat(dollarModalItem?.pkr) || 0,
         customDollarRate,
         dollarRate: parseFloat(dollarForm.dollarRate) || null,
@@ -884,9 +902,20 @@ export default function DollarSystem() {
       });
       queryClient.invalidateQueries({ queryKey: ["/api/account/dollar-system/list"] });
       queryClient.invalidateQueries({ queryKey: ["/api/account/dollar-system/partial-payment"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/account/dollar-system/paid-alibaba"] });
       setDollarModalItem(null);
+      toast({
+        title: "Paid to Alibaba — recorded",
+        description: `${companyLabel}: $${orderUsd.toFixed(2)} allocated${dollarForm.orderId ? ` (Order ${dollarForm.orderId})` : ""}. Payment is processing; verify under Paid Alibaba when complete.`,
+      });
     } catch (err: any) {
-      setAllocError(err?.message || "Failed to submit payment.");
+      const msg = err?.message || "Failed to submit payment.";
+      setAllocError(msg);
+      toast({
+        title: "Payment not saved",
+        description: msg,
+        variant: "destructive",
+      });
     } finally {
       setSubmitting(false);
     }
@@ -897,16 +926,34 @@ export default function DollarSystem() {
     if (!verifyItem || !verifyForm.status || verifySubmitting) return;
     setVerifySubmitting(true);
     try {
-      await apiRequestJson("PATCH", `/api/account/ab-payments/${verifyItem.id}/status`, {
-        status: verifyForm.status,
-        paidDate: verifyForm.payDate || undefined,
-        notes: verifyForm.detail || undefined,
-        reason: "Updated via Paid Alibaba Payment Verify form",
-      });
+      if (verifyItem.source === "legacy") {
+        // Old-DRM row: same form as the old page, saved as an app override.
+        await apiRequestJson("PATCH", `/api/account/dollar-system/legacy-dollar-pay/${encodeURIComponent(String(verifyItem.id))}/status`, {
+          status: verifyForm.status,
+          payDate: verifyForm.payDate || undefined,
+          detail: verifyForm.detail || undefined,
+        });
+      } else {
+        await apiRequestJson("PATCH", `/api/account/ab-payments/${verifyItem.id}/status`, {
+          status: verifyForm.status,
+          paidDate: verifyForm.payDate || undefined,
+          notes: verifyForm.detail || undefined,
+          reason: "Updated via Paid Alibaba Payment Verify form",
+        });
+      }
       queryClient.invalidateQueries({ queryKey: ["/api/account/dollar-system/paid-alibaba"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/account/dollar-system/list"] });
       setVerifyItem(null);
+      toast({
+        title: "Payment status updated",
+        description: `${verifyItem?.company || "Company"} marked as ${verifyForm.status}.`,
+      });
     } catch (err: any) {
-      alert(err?.message || "Failed to update payment status.");
+      toast({
+        title: "Failed to update payment",
+        description: err?.message || "Could not update payment status.",
+        variant: "destructive",
+      });
     } finally {
       setVerifySubmitting(false);
     }
@@ -945,6 +992,7 @@ export default function DollarSystem() {
   const loans = data?.loans || [];
   const pendingApprovals = data?.pendingApprovals || [];
   const abLiabilities = data?.abLiabilities || {};
+  const partRecvTotals = data?.partialPaymentReceivedTotals || null;
   const dts = data?.dailyTxSummary || {
     balance:{count:0,sum:0,items:[]}, buy:{count:0,sum:0,items:[]},
     sell:{count:0,sum:0,items:[]}, martini:{count:0,sum:0,items:[]}, notUsed:{count:0,sum:0,items:[]}
@@ -1049,8 +1097,16 @@ export default function DollarSystem() {
   const fullPkr  = Number(fullPaged?.totals?.pkr || 0);
   const partUsd  = Number(partialClearedPaged?.totals?.usd ?? fPartial.reduce((a: number, r: any) => a + Number(r.dollar||0), 0));
   const partPkr  = Number(partialClearedPaged?.totals?.pkr ?? fPartial.reduce((a: number, r: any) => a + Number(r.pkr||0), 0));
-  const partPendingUsd = useMemo(() => fPartialPending.reduce((a: number, r: any) => a + Number(r.dollar||0), 0), [fPartialPending]);
-  const partPendingPkr = useMemo(() => fPartialPending.reduce((a: number, r: any) => a + Number(r.pkr||0), 0),   [fPartialPending]);
+  const partRecvCashUsd = partRecvTotals
+    ? Number(partRecvTotals.cashReceivedUsd || 0) + Number(partRecvTotals.extraDiscountUsd || 0)
+    : fPartialPending.reduce((a: number, r: any) => a + Number(r.dollar || 0), 0);
+  const partRecvCashPkr = partRecvTotals
+    ? Number(partRecvTotals.cashReceivedPkr || 0) + Number(partRecvTotals.extraDiscountPkr || 0)
+    : fPartialPending.reduce((a: number, r: any) => a + Number(r.pkr || 0), 0);
+  const partRecvOnlineUsd = partRecvTotals ? Number(partRecvTotals.onlinePaidUsd || 0) : Number(abLiabilities.partialOnlinePaidUsd || 0);
+  const partRecvOnlinePkr = partRecvTotals ? Number(partRecvTotals.onlinePaidPkr || 0) : Number(abLiabilities.partialOnlinePaidPkr || 0);
+  const partRecvCustUsd = partRecvTotals ? Number(partRecvTotals.customerPaidUsd || 0) : partRecvCashUsd;
+  const partRecvCustPkr = partRecvTotals ? Number(partRecvTotals.customerPaidPkr || 0) : partRecvCashPkr;
   const txItems  = useMemo(() => {
     const m: Record<string, any[]> = { balance: dts.balance?.items||[], buy: dts.buy?.items||[], sell: dts.sell?.items||[], martini: dts.martini?.items||[], notUsed: dts.notUsed?.items||[] };
     return m[activeTxTab] || [];
@@ -2369,9 +2425,9 @@ export default function DollarSystem() {
               <div className="text-[18px] font-[1000] text-blue-500 uppercase tracking-tighter">Partial Payment Received <span className="text-red-500">{fPartialPending.length}</span></div>
               <div className="flex flex-wrap gap-2">
                 {[
-                  {l:"Cash Received",  u:partPendingUsd, p:partPendingPkr},
-                  {l:"Online Paid",    u:Number(abLiabilities.partialOnlinePaidUsd||0), p:Number(abLiabilities.partialOnlinePaidPkr||0)},
-                  {l:"Customer Paid",  u:partPendingUsd, p:partPendingPkr},
+                  {l:"Cash Received",  u:partRecvCashUsd, p:partRecvCashPkr},
+                  {l:"Online Paid",    u:partRecvOnlineUsd, p:partRecvOnlinePkr},
+                  {l:"Customer Paid",  u:partRecvCustUsd, p:partRecvCustPkr},
                 ].map((b,bi) => (
                   <div key={bi} className={cn("flex flex-col items-start font-[1000] uppercase text-[10px] gap-0.5", bi<2&&"border-r border-gray-200 pr-3 dark:border-zinc-800")}>
                     <span className="text-gray-400">{b.l}</span>
@@ -2543,13 +2599,22 @@ export default function DollarSystem() {
                           </td>
                           <td className="p-2.5 text-center">
                             <div className="flex items-center justify-center gap-1.5">
-                              {row.source === "legacy" ? (
-                                bvExpiring(row) && row.gmBvId ? (
+                              {row.source === "legacy" ? (<>
+                                {/* Old page: Payment Verify (status + Ab Pay Date) while not paid */}
+                                {row.payStatus !== "paid" && (
+                                  <button type="button" title="Payment Verify" onClick={()=>{
+                                    setVerifyItem(row);
+                                    setVerifyForm({ status: row.payStatus === "processing" || row.payStatus === "refund" ? row.payStatus : "", payDate: row.abPayDate || "", detail: "" });
+                                  }} className="w-6 h-6 rounded-full bg-[#00a65a] hover:bg-[#008d4c] text-white flex items-center justify-center shadow-sm transition-all cursor-pointer">
+                                    <Pencil size={12} strokeWidth={2.8} />
+                                  </button>
+                                )}
+                                {bvExpiring(row) && row.gmBvId ? (
                                   <button type="button" title="Company & BV Date Details" onClick={()=>openBvDetail(row)} className="w-6 h-6 rounded-full bg-[#f39c12] hover:bg-[#d97706] text-white flex items-center justify-center shadow-sm transition-all cursor-pointer">
                                     <Eye size={12} strokeWidth={2.8} />
                                   </button>
-                                ) : <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-amber-100 text-amber-700">Old DRM</span>
-                              ) : (<>
+                                ) : row.payStatus === "paid" ? <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-amber-100 text-amber-700">Old DRM</span> : null}
+                              </>) : (<>
                               {row.payStatus !== "paid" && (
                                 <button type="button" title="Payment Verify" onClick={()=>{
                                   setVerifyItem(row);

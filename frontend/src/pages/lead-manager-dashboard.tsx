@@ -24,12 +24,13 @@ import {
 import React, { useMemo, useState } from "react";
 import { useLocation } from "wouter";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { apiRequest } from "@/lib/queryClient";
+import { apiRequest, extractApiError, parseJsonResponse } from "@/lib/queryClient";
 import { downloadAuthedFile } from "@/lib/download";
 import { PromotionBannerWidget } from "@/components/promotion-banner-widget";
 import { useToast } from "@/hooks/use-toast";
 import { RoleGroupedUserSelect } from "@/components/role-grouped-user-select";
 import { LeadSourceSelect } from "@/components/lead-source-select";
+import { buildSalesCustomerBody, validateMinimalAddCustomer } from "@/lib/minimal-add-customer";
 
 // Same company type list used by the standalone Add Customer page (client/src/pages/add-customer.tsx),
 // reused here so "Add UAE Customer" doesn't invent a parallel business rule.
@@ -102,9 +103,9 @@ export default function LeadManagerDashboard() {
       // auto-maps columns, and runs duplicate detection against existing leads).
       const formData = new FormData();
       formData.append("file", uploadFile);
-      const previewRes = await fetch("/api/leads/import/preview", { method: "POST", body: formData });
-      const preview = await previewRes.json();
-      if (!previewRes.ok) throw new Error(preview.error || "Could not read the uploaded file");
+      const previewRes = await apiRequest("POST", "/api/leads/import/preview", formData);
+      const preview = await parseJsonResponse<any>(previewRes);
+      if (!previewRes.ok) throw new Error(extractApiError(preview, previewRes.status));
 
       const rowsToCommit = (preview.rows || [])
         .filter((r: any) => r.valid && !r.duplicate)
@@ -124,13 +125,12 @@ export default function LeadManagerDashboard() {
       }
 
       // Step 2: commit the valid, non-duplicate rows as real leads.
-      const commitRes = await fetch("/api/leads/import/commit", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ fileName: uploadFile.name, rows: rowsToCommit }),
+      const commitRes = await apiRequest("POST", "/api/leads/import/commit", {
+        fileName: uploadFile.name,
+        rows: rowsToCommit,
       });
-      const commitResult = await commitRes.json();
-      if (!commitRes.ok) throw new Error(commitResult.error || "Failed to import leads");
+      const commitResult = await parseJsonResponse<any>(commitRes);
+      if (!commitRes.ok) throw new Error(extractApiError(commitResult, commitRes.status));
 
       toast({
         title: "Success",
@@ -375,16 +375,18 @@ export default function LeadManagerDashboard() {
   };
 
   const [addCustomerData, setAddCustomerData] = useState<any>({
-    companyName: "", ab: "", country: "", phone: "", city: "", address: "", companyType: "", crmId: "", crmDate: "",
-    title: "", personName: "", cnic: "", ntn: "", website: "", email: "", mobile: "", designation: "", comment: "",
-    rcLink: "", source: "", status: "", grade: "", businessLine: "", serviceTypes: [] as string[]
+    companyName: "", ab: "", country: "Pakistan", phone: "", city: "", address: "", companyType: "", crmId: "", crmDate: "",
+    title: "", accountName: "", personName: "", cnic: "", ntn: "", website: "", email: "", mobile: "", designation: "", comment: "",
+    rcLink: "", source: "", status: "New", grade: "", businessLine: "", serviceTypes: [] as string[]
   });
 
   const addCustomerMutation = useMutation({
     mutationFn: async (data: any) => {
-      const res = await apiRequest("POST", "/api/customers/add", { ...data, accountName: data.personName, region: data.country || "Other" });
-      const result = await res.json();
-      if (!res.ok) throw new Error(result.error || result.message || "Failed to add customer");
+      const res = await apiRequest("POST", "/api/sales/customers", buildSalesCustomerBody(data));
+      const result = await parseJsonResponse(res);
+      if (!res.ok || result?.success === false) {
+        throw new Error(extractApiError(result, res.status) || "Failed to add customer");
+      }
       return result;
     },
     onSuccess: () => {
@@ -392,6 +394,7 @@ export default function LeadManagerDashboard() {
       queryClient.invalidateQueries({ queryKey: ["/api/customers", "lead-manager-pipeline"] });
       queryClient.invalidateQueries({ queryKey: ["/api/customers", "marketing-manager-leads-on-lm-dashboard"] });
       queryClient.invalidateQueries({ queryKey: ["/api/dashboard/followups?pageSize=50"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/sales/customers"] });
       setCurrentView("dashboard");
     },
     onError: (err: any) => {
@@ -400,6 +403,11 @@ export default function LeadManagerDashboard() {
   });
 
   const handleAddSubmit = () => {
+    const validationError = validateMinimalAddCustomer(addCustomerData);
+    if (validationError) {
+      toast({ title: "Validation Error", description: validationError, variant: "destructive" });
+      return;
+    }
     addCustomerMutation.mutate(addCustomerData);
   };
 
@@ -600,14 +608,14 @@ export default function LeadManagerDashboard() {
                <CardContent className="p-6 space-y-5">
                  {[ 
                    ["Company name *", "Enter Company name", "companyName"], 
-                   ["Ab *", "select", "ab"], 
-                   ["Country /Region *", "select", "country"], 
-                   ["Contact No (0521234567) *", "Enter phone number", "phone"], 
-                   ["City *", "select", "city"], 
-                   ["Address *", "Enter address", "address"], 
-                   ["Company type *", "select", "companyType"], 
-                   ["Crm Id *", "Enter Crm id", "crmId"], 
-                   ["Crm Date *", "date", "crmDate"] 
+                   ["Ab", "select", "ab"], 
+                   ["Country / Region", "select", "country"], 
+                   ["Contact No (0521234567)", "Enter phone number", "phone"], 
+                   ["City", "select", "city"], 
+                   ["Address", "Enter address", "address"], 
+                   ["Company type", "select", "companyType"], 
+                   ["Crm Id", "Enter Crm id", "crmId"], 
+                   ["Crm Date", "date", "crmDate"] 
                  ].map(([l, p, k], i) => (
                    <div key={i} className="space-y-1.5"><label className="text-xs font-bold text-slate-600 tracking-tight dark:text-zinc-300">{l}</label>{p === "select" ? ( <div className="relative"><select value={addCustomerData[k] || ""} onChange={e => setAddCustomerData({...addCustomerData, [k]: e.target.value})} className="w-full h-10 border border-slate-200 rounded px-3 text-sm appearance-none outline-none dark:border-zinc-800"><option value="">Choose...</option><option value="Option A">Option A</option><option value="Option B">Option B</option></select><ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" /></div> ) : ( <Input value={addCustomerData[k] || ""} onChange={e => setAddCustomerData({...addCustomerData, [k]: e.target.value})} type={p === "date" ? "date" : "text"} placeholder={p} className="h-10 border-slate-200 rounded px-3 text-sm dark:border-zinc-800" /> )}</div>
                  ))}
@@ -615,15 +623,15 @@ export default function LeadManagerDashboard() {
                </CardContent>
             </Card>
           </div>
-          <div className="xl:col-span-4"><Card className="border-none shadow-md rounded-lg bg-white overflow-hidden dark:bg-zinc-900"><CardHeader className="py-4 px-6 border-b border-slate-100 dark:border-zinc-800"><CardTitle className="text-lg font-bold text-slate-700 dark:text-zinc-400">Primary Detail</CardTitle></CardHeader><CardContent className="p-6 space-y-5">{[ ["Title *", "select", "title"], ["Person Full Name *", "Enter Person name", "personName"], ["CNIC *", "123456789", "cnic"], ["NTN *", "Enter NTN", "ntn"], ["Website *", "www.name.com", "website"], ["Email *", "Enter Company E-mail", "email"], ["Mobile No (03001234567) *", "Enter company mobile no", "mobile"], ["Designation *", "select", "designation"] ].map(([l, p, k], i) => ( <div key={i} className="space-y-1.5"><label className="text-xs font-bold text-slate-600 tracking-tight dark:text-zinc-300">{l}</label>{p === "select" ? ( <div className="relative"><select value={addCustomerData[k] || ""} onChange={e => setAddCustomerData({...addCustomerData, [k]: e.target.value})} className="w-full h-10 border border-slate-200 rounded px-3 text-sm appearance-none outline-none dark:border-zinc-800"><option value="">Choose...</option><option value="Option A">Option A</option></select><ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" /></div> ) : ( <Input value={addCustomerData[k] || ""} onChange={e => setAddCustomerData({...addCustomerData, [k]: e.target.value})} placeholder={p} className="h-10 border-slate-200 rounded px-3 text-sm dark:border-zinc-800" /> )}</div> ))}<div className="space-y-1.5"><label className="text-xs font-bold text-slate-600 tracking-tight dark:text-zinc-300">Your Comment*</label><textarea value={addCustomerData.comment || ""} onChange={e => setAddCustomerData({...addCustomerData, comment: e.target.value})} className="w-full h-32 border border-slate-200 rounded p-3 text-sm outline-none resize-none focus:border-emerald-500 dark:border-zinc-800" /></div></CardContent></Card></div>
-          <div className="xl:col-span-4 space-y-6"><Card className="border-none shadow-md rounded-lg bg-white overflow-hidden dark:bg-zinc-900"><CardHeader className="py-4 px-6 border-b border-slate-100 dark:border-zinc-800"><CardTitle className="text-lg font-bold text-slate-700 dark:text-zinc-400">Lead Detail</CardTitle></CardHeader><CardContent className="p-6 space-y-5">{[ ["RC Link*", "select", "rcLink"], ["Source *", "select", "source"], ["Status*", "select", "status"], ["Grade*", "select", "grade"] ].map(([l, p, k], i) => { 
+          <div className="xl:col-span-4"><Card className="border-none shadow-md rounded-lg bg-white overflow-hidden dark:bg-zinc-900"><CardHeader className="py-4 px-6 border-b border-slate-100 dark:border-zinc-800"><CardTitle className="text-lg font-bold text-slate-700 dark:text-zinc-400">Primary Detail</CardTitle></CardHeader><CardContent className="p-6 space-y-5">{[ ["Title *", "select", "title"], ["Account Holder Name *", "Enter account holder name", "accountName"], ["Person Name", "Enter Person name", "personName"], ["CNIC", "123456789", "cnic"], ["NTN", "Enter NTN", "ntn"], ["Website", "www.name.com", "website"], ["Email *", "Enter Company E-mail", "email"], ["Mobile No (03001234567) *", "Enter company mobile no", "mobile"], ["Designation", "select", "designation"] ].map(([l, p, k], i) => ( <div key={i} className="space-y-1.5"><label className="text-xs font-bold text-slate-600 tracking-tight dark:text-zinc-300">{l}</label>{p === "select" ? ( <div className="relative"><select value={addCustomerData[k] || ""} onChange={e => setAddCustomerData({...addCustomerData, [k]: e.target.value})} className="w-full h-10 border border-slate-200 rounded px-3 text-sm appearance-none outline-none dark:border-zinc-800"><option value="">Choose...</option><option value="Option A">Option A</option></select><ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" /></div> ) : ( <Input value={addCustomerData[k] || ""} onChange={e => setAddCustomerData({...addCustomerData, [k]: e.target.value})} placeholder={p} className="h-10 border-slate-200 rounded px-3 text-sm dark:border-zinc-800" /> )}</div> ))}<div className="space-y-1.5"><label className="text-xs font-bold text-slate-600 tracking-tight dark:text-zinc-300">Your Comment</label><textarea value={addCustomerData.comment || ""} onChange={e => setAddCustomerData({...addCustomerData, comment: e.target.value})} className="w-full h-32 border border-slate-200 rounded p-3 text-sm outline-none resize-none focus:border-emerald-500 dark:border-zinc-800" /></div></CardContent></Card></div>
+          <div className="xl:col-span-4 space-y-6"><Card className="border-none shadow-md rounded-lg bg-white overflow-hidden dark:bg-zinc-900"><CardHeader className="py-4 px-6 border-b border-slate-100 dark:border-zinc-800"><CardTitle className="text-lg font-bold text-slate-700 dark:text-zinc-400">Lead Detail</CardTitle></CardHeader><CardContent className="p-6 space-y-5">{[ ["RC Link", "select", "rcLink"], ["Source", "select", "source"], ["Status", "select", "status"], ["Grade", "select", "grade"] ].map(([l, p, k], i) => { 
             let options = <><option value="New">New</option><option value="A (Hot)">A (Hot)</option><option value="Facebook">Facebook</option></>;
             if (k === "source") options = <><option value="Facebook">Facebook</option><option value="Google">Google</option><option value="Direct">Direct</option><option value="Referral">Referral</option></>;
             else if (k === "status") options = <><option value="New">New</option><option value="Renew">Renew</option><option value="Expire">Expire</option></>;
             else if (k === "grade") options = <><option value="A (Hot)">A (Hot)</option><option value="B (Warm)">B (Warm)</option><option value="C (Cold)">C (Cold)</option></>;
             else if (k === "rcLink") options = <><option value="Yes">Yes</option><option value="No">No</option></>;
             return (<div key={i} className="space-y-1.5"><label className="text-xs font-bold text-slate-600 tracking-tight dark:text-zinc-300">{l}</label><div className="relative"><select value={addCustomerData[k] || ""} onChange={e => setAddCustomerData({...addCustomerData, [k]: e.target.value})} className="w-full h-10 border border-slate-200 rounded px-3 text-sm appearance-none outline-none dark:border-zinc-800"><option value="">Choose...</option>{options}</select><ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" /></div></div>); 
-          })}<div className="pt-4"><h3 className="text-sm font-bold text-slate-700 mb-4 dark:text-zinc-400">Service Type*</h3><div className="space-y-3 max-h-[500px] overflow-y-auto px-1">{services.map((s, i) => { const isSel = addCustomerData.serviceTypes.includes(s); return ( <div key={i} onClick={() => setAddCustomerData({...addCustomerData, serviceTypes: isSel ? addCustomerData.serviceTypes.filter((x: string) => x !== s) : [...addCustomerData.serviceTypes, s]})} className="flex items-start gap-3 cursor-pointer"><div className={`w-4 h-4 border rounded mt-1 ${isSel ? 'bg-emerald-500 border-emerald-500' : 'border-slate-300 bg-white dark:bg-zinc-900'}`} /><span className="text-sm font-medium text-slate-600 dark:text-zinc-300">{s}</span></div> ); })}</div></div><div className="pt-6"><Button onClick={handleAddSubmit} disabled={addCustomerMutation.isPending} className="w-full bg-[#008d4c] hover:bg-[#00733e] text-white font-bold h-11 rounded border-none shadow-sm">{addCustomerMutation.isPending ? "Submitting..." : "Submit form"}</Button></div></CardContent></Card></div>
+          })}<div className="pt-4"><h3 className="text-sm font-bold text-slate-700 mb-4 dark:text-zinc-400">Service Type</h3><div className="space-y-3 max-h-[500px] overflow-y-auto px-1">{services.map((s, i) => { const isSel = addCustomerData.serviceTypes.includes(s); return ( <div key={i} onClick={() => setAddCustomerData({...addCustomerData, serviceTypes: isSel ? addCustomerData.serviceTypes.filter((x: string) => x !== s) : [...addCustomerData.serviceTypes, s]})} className="flex items-start gap-3 cursor-pointer"><div className={`w-4 h-4 border rounded mt-1 ${isSel ? 'bg-emerald-500 border-emerald-500' : 'border-slate-300 bg-white dark:bg-zinc-900'}`} /><span className="text-sm font-medium text-slate-600 dark:text-zinc-300">{s}</span></div> ); })}</div></div><div className="pt-6"><Button onClick={handleAddSubmit} disabled={addCustomerMutation.isPending} className="w-full bg-[#008d4c] hover:bg-[#00733e] text-white font-bold h-11 rounded border-none shadow-sm">{addCustomerMutation.isPending ? "Submitting..." : "Submit form"}</Button></div></CardContent></Card></div>
         </div>
       </div>
     );

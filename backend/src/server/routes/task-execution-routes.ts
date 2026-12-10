@@ -10,6 +10,9 @@ import { taskLinkDuplicateMessage } from "../utils/task-link-utils";
 import { notifyTaskSubmittedForReview } from "../utils/task-notifications";
 import { anyRoleCanExecutePmsTasks } from "@shared/pms-task-permissions";
 import { departmentTypeMatchesFamily } from "@shared/project-department-variants";
+import {
+  fetchLegacyPpExecutiveMyExecutions,
+} from "./services/pp-executive-legacy.service";
 
 async function existingTaskLinkDescriptions(taskId: string, excludeFileId?: string): Promise<string[]> {
   const { rows } = await pool.query(
@@ -123,14 +126,46 @@ router.get("/my-executions", async (req: Request, res: Response) => {
       [uid],
     );
 
-    const data = rows.map((r) => ({
+    const modern = rows.map((r) => ({
       ...r,
       phaseLabel: r.status,
       timerStatus: r.timerStartedAt ? "RUNNING" : "STOPPED",
       evidenceLinks: [],
     }));
 
-    res.json({ success: true, data });
+    const roles = actorRoles(req);
+    const isPpExecutive = roles.some(
+      (r) => r === "product_posting_executive" || r.startsWith("posting_executive"),
+    );
+
+    let legacy: typeof modern = [];
+    if (isPpExecutive) {
+      const legacyRows = await fetchLegacyPpExecutiveMyExecutions(uid);
+      legacy = legacyRows.map((r) => ({
+        ...r,
+        phaseLabel: r.status,
+        timerStatus: "STOPPED",
+        evidenceLinks: [] as string[],
+      }));
+    }
+
+    const seen = new Set<string>();
+    const merged = [...modern, ...legacy]
+      .filter((r) => {
+        const key = String(r.id);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .sort((a, b) => {
+        const aDone = a.status === "READY_FOR_QA" || a.status === "Completed";
+        const bDone = b.status === "READY_FOR_QA" || b.status === "Completed";
+        if (aDone !== bDone) return aDone ? 1 : -1;
+        return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
+      })
+      .slice(0, 300);
+
+    res.json({ success: true, data: merged });
   } catch (error) {
     console.error("Error fetching task executions:", error);
     res.status(500).json({ error: "Failed to fetch assigned tasks" });

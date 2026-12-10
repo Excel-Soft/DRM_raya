@@ -58,3 +58,116 @@ export async function closedServicesForCustomer(customerId: string, subNames: st
   const recent = new Set(rows.map((r: any) => String(r.sub)));
   return subNames.filter((n) => recent.has(normServiceName(n)));
 }
+
+/** True when this customer has at least one sub-service open on Public Pool (Follow up). */
+export async function customerHasOpenPublicPoolFollowup(customerId: string): Promise<boolean> {
+  const deal = await pool.query(
+    `SELECT 1 FROM (${RECENT_DEAL_CUSTOMERS_SQL}) x WHERE x.customer_id = $1::uuid LIMIT 1`,
+    [customerId],
+  );
+  if ((deal.rowCount ?? 0) > 0) return false;
+  const { rows } = await pool.query(
+    `SELECT 1
+       FROM drm.service_subservices ss
+      WHERE NOT EXISTS (
+        SELECT 1 FROM (${RECENT_SERVICE_FOLLOWUPS_SQL}) r
+         WHERE r.customer_id = $1::uuid AND r.sub = ${norm("ss.name")}
+      )
+      LIMIT 1`,
+    [customerId],
+  );
+  return rows.length > 0;
+}
+
+// ---------------------------------------------------------------------------
+// Per-service lock (user decision 2026-12-10): anyone may follow up any company,
+// but a SERVICE of a company belongs for 60 days to the person whose follow-up,
+// quotation or (direct) invoice on that service is the latest. Other people —
+// the company owner included — cannot follow up that service until 60 days pass;
+// every other service of the company stays open to everyone. Admin-level roles
+// are not locked (checked by the caller).
+
+export type ServiceLock = { sub: string; userId: string; userName: string | null; at: Date; until: Date };
+
+/** Latest activity holder per normalized sub-service name for this customer, last 60 days. */
+export async function serviceLocksForCustomer(customerId: string, subNames: string[]): Promise<Map<string, ServiceLock>> {
+  const wanted = Array.from(new Set(subNames.map(normServiceName).filter(Boolean)));
+  const locks = new Map<string, ServiceLock>();
+  if (!wanted.length) return locks;
+
+  const { rows } = await pool.query(
+    `
+    WITH acts AS (
+      SELECT l.added_by AS user_id, ${norm("l.service_type")} AS sub,
+             coalesce(l.legacy_created_at, l.created_at) AS at
+        FROM drm.follow_up_service_lines l
+       WHERE l.customer_id = $1::uuid AND l.service_type IS NOT NULL AND l.added_by IS NOT NULL
+         AND coalesce(l.legacy_created_at, l.created_at) >= now() - interval '${OPEN_SERVICE_DAYS} days'
+      UNION ALL
+      SELECT coalesce(f.created_by, f.assigned_to), ${norm("ss.name")},
+             coalesce(d.activity_at, d.created_at)
+        FROM drm.follow_ups f
+        JOIN drm.followup_subservice_details d ON d.followup_id = f.id
+        JOIN drm.service_subservices ss ON ss.id = d.subservice_id
+       WHERE f.customer_id = $1::uuid AND coalesce(f.is_deleted, false) = false
+         AND coalesce(f.created_by, f.assigned_to) IS NOT NULL
+         AND coalesce(d.activity_at, d.created_at) >= now() - interval '${OPEN_SERVICE_DAYS} days'
+      UNION ALL
+      SELECT q.created_by::uuid, ${norm("ss.name")}, q.created_at
+        FROM drm.quotations q
+        JOIN drm.quotation_items qi ON qi.quotation_id = q.id
+        JOIN drm.service_subservices ss ON ss.id::text = qi.product_id OR ss.name = qi.product_id
+       WHERE q.customer_id = $1::text
+         AND q.created_by ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+         AND q.created_at >= now() - interval '${OPEN_SERVICE_DAYS} days'
+    )
+    SELECT DISTINCT ON (a.sub) a.sub, a.user_id::text AS user_id, a.at,
+           coalesce(nullif(trim(u.full_name), ''), u.name) AS user_name
+      FROM acts a
+      LEFT JOIN drm.users u ON u.id = a.user_id
+     WHERE a.sub = ANY($2::text[])
+     ORDER BY a.sub, a.at DESC
+    `,
+    [customerId, wanted],
+  );
+  for (const r of rows) {
+    const at = new Date(r.at);
+    locks.set(String(r.sub), {
+      sub: String(r.sub), userId: String(r.user_id), userName: r.user_name ?? null, at,
+      until: new Date(at.getTime() + OPEN_SERVICE_DAYS * 86_400_000),
+    });
+  }
+
+  // Direct invoices (not made from a quotation — those are covered above). items is JSON text;
+  // parsed here so one malformed row can never break the follow-up.
+  const inv = await pool.query(
+    `SELECT i.items, i.created_by_user_id::text AS user_id, i.created_at,
+            coalesce(nullif(trim(u.full_name), ''), u.name) AS user_name
+       FROM drm.invoices i
+       LEFT JOIN drm.users u ON u.id = i.created_by_user_id
+      WHERE i.customer_id = $1::uuid AND i.quotation_id IS NULL AND i.created_by_user_id IS NOT NULL
+        AND i.created_at >= now() - interval '${OPEN_SERVICE_DAYS} days'`,
+    [customerId],
+  );
+  if (inv.rows.length) {
+    const subs = await pool.query(`SELECT id::text AS id, name FROM drm.service_subservices`);
+    const nameById = new Map<string, string>(subs.rows.map((s: any) => [String(s.id), String(s.name)]));
+    for (const r of inv.rows) {
+      let items: any[] = [];
+      try { const parsed = JSON.parse(String(r.items || "[]")); if (Array.isArray(parsed)) items = parsed; } catch { /* ignore */ }
+      for (const it of items) {
+        const pid = String(it?.productId ?? "");
+        const raw = nameById.get(pid) ?? (pid || String(it?.name ?? ""));
+        const sub = normServiceName(raw);
+        if (!wanted.includes(sub)) continue;
+        const at = new Date(r.created_at);
+        const cur = locks.get(sub);
+        if (!cur || cur.at < at) {
+          locks.set(sub, { sub, userId: String(r.user_id), userName: r.user_name ?? null, at,
+            until: new Date(at.getTime() + OPEN_SERVICE_DAYS * 86_400_000) });
+        }
+      }
+    }
+  }
+  return locks;
+}

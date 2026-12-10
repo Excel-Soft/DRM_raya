@@ -73,8 +73,8 @@ router.get("/stats", async (req: Request, res: Response) => {
         .where(
           and(
             eq(meetings.status, "in_progress"),
-            gte(meetings.createdAt, dateFrom),
-            lte(meetings.createdAt, dateTo)
+            gte(meetings.startTime, dateFrom),
+            lte(meetings.startTime, dateTo),
           )
         ),
       db.select({ count: sql<number>`count(*)` })
@@ -175,6 +175,7 @@ router.get("/meetings", async (req: Request, res: Response) => {
     //    with a colleague) from reception's client "contact"/"external" visits.
     //  - date: restricts to a single calendar day of meetingDate (YYYY-MM-DD).
     const personType = req.query.personType as "user" | "contact" | "external" | undefined;
+    const assigneeUserId = req.query.assigneeUserId as string | undefined;
     const dateParam = req.query.date as string | undefined;
     const page = parseInt(req.query.page as string) || 1;
     const limit = parseInt(req.query.limit as string) || 50;
@@ -187,13 +188,25 @@ router.get("/meetings", async (req: Request, res: Response) => {
     if (personType) {
       conditions.push(eq(meetings.personType, personType));
     }
-    if (dateParam) {
-      const dayStart = new Date(dateParam);
-      if (!isNaN(dayStart.getTime())) {
-        const dayEnd = new Date(dayStart);
-        dayEnd.setDate(dayEnd.getDate() + 1);
-        conditions.push(gte(meetings.meetingDate, dayStart));
-        conditions.push(lte(meetings.meetingDate, dayEnd));
+    if (assigneeUserId) {
+      conditions.push(eq(meetings.userId, assigneeUserId));
+    }
+    if (dateParam && /^\d{4}-\d{2}-\d{2}$/.test(dateParam)) {
+      // In Process / End tabs are keyed off when the visit actually ran, not the
+      // legacy-import meeting_date snapshot (thousands of old rows stayed
+      // in_progress otherwise).
+      if (status === "in_progress") {
+        conditions.push(
+          sql`(coalesce(${meetings.startTime}, ${meetings.meetingDate}, ${meetings.createdAt}) AT TIME ZONE 'Asia/Karachi')::date = ${dateParam}::date`,
+        );
+      } else if (status === "ended") {
+        conditions.push(
+          sql`(coalesce(${meetings.endTime}, ${meetings.startTime}, ${meetings.meetingDate}) AT TIME ZONE 'Asia/Karachi')::date = ${dateParam}::date`,
+        );
+      } else {
+        conditions.push(
+          sql`(${meetings.meetingDate} AT TIME ZONE 'Asia/Karachi')::date = ${dateParam}::date`,
+        );
       }
     }
 
@@ -258,13 +271,14 @@ router.post("/meetings", async (req: Request, res: Response) => {
     const data = createMeetingSchema.parse(req.body);
     
     // Default createdBy and updatedBy if req.user is set via auth middleware
-    const userId = (req as any).user?.id || null;
+    const authUserId = (req as any).user?.userId || (req as any).user?.id || null;
 
     const [newMeeting] = await db.insert(meetings).values({
       ...data,
       status: "expected",
-      createdBy: userId,
-      updatedBy: userId,
+      meetingDate: new Date(),
+      createdBy: authUserId,
+      updatedBy: authUserId,
     }).returning();
 
     res.status(201).json({ success: true, data: newMeeting });
@@ -280,7 +294,7 @@ router.post("/meetings", async (req: Request, res: Response) => {
 router.patch("/meetings/:id/start", async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const userId = (req as any).user?.id || null;
+    const authUserId = (req as any).user?.userId || (req as any).user?.id || null;
 
     // We can use a transaction as requested for safety
     await db.transaction(async (tx) => {
@@ -296,7 +310,7 @@ router.patch("/meetings/:id/start", async (req: Request, res: Response) => {
         .set({
           status: "in_progress",
           startTime: new Date(),
-          updatedBy: userId,
+          updatedBy: authUserId,
           updatedAt: new Date(),
         })
         .where(eq(meetings.id, id));
@@ -312,7 +326,7 @@ router.patch("/meetings/:id/start", async (req: Request, res: Response) => {
 router.patch("/meetings/:id/end", async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const userId = (req as any).user?.id || null;
+    const authUserId = (req as any).user?.userId || (req as any).user?.id || null;
 
     await db.transaction(async (tx) => {
       const [existing] = await tx.select().from(meetings).where(eq(meetings.id, id));
@@ -336,7 +350,7 @@ router.patch("/meetings/:id/end", async (req: Request, res: Response) => {
           status: "ended",
           endTime,
           totalDurationSeconds,
-          updatedBy: userId,
+          updatedBy: authUserId,
           updatedAt: new Date(),
         })
         .where(eq(meetings.id, id));

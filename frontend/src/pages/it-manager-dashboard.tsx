@@ -21,6 +21,65 @@ import { useLocation } from "wouter";
 import { PromotionBannerWidget } from "@/components/promotion-banner-widget";
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip as RechartsTooltip, BarChart, Bar, XAxis, YAxis, CartesianGrid } from "recharts";
 import { DocumentTermsBlock } from "@/components/invoice/DocumentTermsBlock";
+import { Skeleton } from "@/components/ui/skeleton";
+
+// IT Manager "Project Queue" tabs — same idea as the Product Posting manager's
+// Verification & Assign table. Rows come from GET /api/it/projects/queue,
+// which tags each row with `bucket` (pending | approved | assigned) + `isDelay`.
+type ItQueueTab = "pending" | "delay" | "approved" | "assigned";
+const IT_QUEUE_TAB_LABELS: Record<ItQueueTab, string> = {
+    pending: "Pending Approvals",
+    delay: "Delay Projects",
+    approved: "Approved Projects",
+    assigned: "Assigned Projects",
+};
+const IT_QUEUE_PAGE_SIZE = 10;
+
+function TableListPagination({
+    page,
+    pageSize,
+    total,
+    onPageChange,
+}: {
+    page: number;
+    pageSize: number;
+    total: number;
+    onPageChange: (p: number) => void;
+}) {
+    if (total <= pageSize) return null;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = Math.min(page, totalPages);
+    return (
+        <div className="flex flex-col sm:flex-row items-center justify-between gap-3 py-3 px-4 border-t border-slate-100 dark:border-zinc-800">
+            <span className="text-[11px] font-medium text-muted-foreground">
+                Showing {(safePage - 1) * pageSize + 1} to {Math.min(safePage * pageSize, total)} of {total}
+            </span>
+            <div className="flex items-center gap-2">
+                <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-[11px] px-3"
+                    disabled={safePage <= 1}
+                    onClick={() => onPageChange(Math.max(1, safePage - 1))}
+                >
+                    Previous
+                </Button>
+                <span className="text-[11px] font-medium px-1">
+                    Page {safePage} of {totalPages}
+                </span>
+                <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-[11px] px-3"
+                    disabled={safePage >= totalPages}
+                    onClick={() => onPageChange(Math.min(totalPages, safePage + 1))}
+                >
+                    Next
+                </Button>
+            </div>
+        </div>
+    );
+}
 
 export default function ItManagerDashboard() {
     const [, setLocation] = useLocation();
@@ -46,16 +105,27 @@ export default function ItManagerDashboard() {
         queryKey: ["/api/it/hosting-packages"],
     });
 
-    // Sales-uploaded project documents routed to the IT department
-    // (drm.projects.department_type = 'IT') — previously had no dashboard
-    // destination at all; these back the new Pending/Approval tabs below,
-    // alongside the existing domain-registry-backed tabs.
-    const { data: pendingItProjects = [] } = useQuery<any[]>({
-        queryKey: ["/api/it/projects?status=pending"],
+    // IT project queue (sales-submitted project documents routed to IT, plus
+    // old-DRM 'verify Data' projects) split into the 4 Project Queue tabs.
+    const { data: itQueueRes, isLoading: isItQueueLoading } = useQuery<{ data: any[] }>({
+        queryKey: ["/api/it/projects/queue"],
     });
-    const { data: approvedItProjects = [] } = useQuery<any[]>({
-        queryKey: ["/api/it/projects?status=approved"],
-    });
+    const itQueueTabs = useMemo(() => {
+        const rows: any[] = Array.isArray(itQueueRes?.data) ? itQueueRes!.data : [];
+        return {
+            pending: rows.filter((r) => r.bucket === "pending"),
+            delay: rows.filter((r) => r.bucket === "assigned" && r.isDelay),
+            approved: rows.filter((r) => r.bucket === "approved"),
+            assigned: rows.filter((r) => r.bucket === "assigned"),
+        } as Record<ItQueueTab, any[]>;
+    }, [itQueueRes]);
+    const [itQueueTab, setItQueueTab] = useState<ItQueueTab>("pending");
+    const [itQueuePage, setItQueuePage] = useState(1);
+    const itQueueRows = itQueueTabs[itQueueTab];
+    const itQueueTotalPages = Math.max(1, Math.ceil(itQueueRows.length / IT_QUEUE_PAGE_SIZE));
+    const itQueueSafePage = Math.min(itQueuePage, itQueueTotalPages);
+    const itQueuePagedRows = itQueueRows.slice((itQueueSafePage - 1) * IT_QUEUE_PAGE_SIZE, itQueueSafePage * IT_QUEUE_PAGE_SIZE);
+    const showItAssigneeCols = itQueueTab === "assigned" || itQueueTab === "delay";
     const { data: itExecutives = [] } = useQuery<any[]>({
         queryKey: ["/api/it/executives"],
     });
@@ -127,6 +197,7 @@ export default function ItManagerDashboard() {
         },
         onSuccess: (_data, variables) => {
             toast({ title: variables.status === "APPROVED" ? "Document approved" : "Document rejected — sales exec can now re-upload" });
+            queryClient.invalidateQueries({ queryKey: ["/api/it/projects/queue"] });
             queryClient.invalidateQueries({ queryKey: ["/api/it/projects?status=pending"] });
             queryClient.invalidateQueries({ queryKey: ["/api/it/projects?status=approved"] });
             setItDocConfirm(null);
@@ -148,6 +219,19 @@ export default function ItManagerDashboard() {
     // "Projects Overview & Verification" pattern already used on the Product
     // Posting manager dashboard, instead of a row of separate icon buttons.
     const [selectedItProject, setSelectedItProject] = useState<any>(null);
+    // Old-DRM rows carry no drm.project_details; GET /api/projects/:id/details
+    // falls back to the legacy sales form (webxl_project_data) for those.
+    const { data: itLegacyDetails } = useQuery<any>({
+        queryKey: ["/api/projects", selectedItProject?.projectId, "details"],
+        enabled: !!selectedItProject?.projectId && !!selectedItProject?.legacyReadOnly,
+        staleTime: 120_000,
+        queryFn: async () => {
+            const res = await apiRequest("GET", `/api/projects/${selectedItProject.projectId}/details`);
+            if (!res.ok) return null;
+            return (await res.json())?.data ?? null;
+        },
+    });
+    const itProjectField = (key: string) => selectedItProject?.[key] || (selectedItProject?.legacyReadOnly ? itLegacyDetails?.[key] : null);
 
     // Assign Task section shown in that same modal once a document is
     // already Approved — reuses the existing, real /api/pms/tasks endpoint
@@ -168,6 +252,7 @@ export default function ItManagerDashboard() {
         },
         onSuccess: () => {
             toast({ title: "Task assigned to executive" });
+            queryClient.invalidateQueries({ queryKey: ["/api/it/projects/queue"] });
             setAssignTaskForm({ assigneeId: "", title: "", duration: "0" });
             setSelectedItProject(null);
         },
@@ -2291,69 +2376,9 @@ export default function ItManagerDashboard() {
                                 >
                                     Expired Domains
                                 </button>
-                                <button
-                                    onClick={() => setActiveDomainTab("pending")}
-                                    className={cn(
-                                        "px-5 py-1.5 text-[13px] font-bold rounded transition-all",
-                                        activeDomainTab === "pending" ? "bg-[#059669] text-white shadow-sm hover:bg-[#047857]" : "text-slate-500 dark:text-slate-400 hover:text-slate-700 hover:bg-slate-200/50"
-                                    )}
-                                >
-                                    Pending{pendingItProjects.length > 0 ? ` (${pendingItProjects.length})` : ""}
-                                </button>
-                                <button
-                                    onClick={() => setActiveDomainTab("approval")}
-                                    className={cn(
-                                        "px-5 py-1.5 text-[13px] font-bold rounded transition-all",
-                                        activeDomainTab === "approval" ? "bg-[#059669] text-white shadow-sm hover:bg-[#047857]" : "text-slate-500 dark:text-slate-400 hover:text-slate-700 hover:bg-slate-200/50"
-                                    )}
-                                >
-                                    Approval
-                                </button>
                             </div>
                         </CardHeader>
 
-                        {activeDomainTab === "pending" || activeDomainTab === "approval" ? (
-                            <div className="overflow-x-auto min-h-[300px]">
-                                <Table>
-                                    <TableHeader className="bg-[#f0f4f8] dark:bg-zinc-900">
-                                        <TableRow className="hover:bg-transparent border-none">
-                                            <TableHead className="text-[13px] font-bold text-slate-600 py-3 pl-6 w-16 dark:text-zinc-300">No#</TableHead>
-                                            <TableHead className="text-[13px] font-bold text-slate-600 py-3 dark:text-zinc-300">Company</TableHead>
-                                            <TableHead className="text-[13px] font-bold text-slate-600 py-3 dark:text-zinc-300">Project</TableHead>
-                                            <TableHead className="text-[13px] font-bold text-slate-600 py-3 text-center dark:text-zinc-300">Uploaded</TableHead>
-                                            <TableHead className="text-[13px] font-bold text-slate-600 py-3 text-center pr-6 dark:text-zinc-300">Action</TableHead>
-                                        </TableRow>
-                                    </TableHeader>
-                                    <TableBody>
-                                        {(activeDomainTab === "pending" ? pendingItProjects : approvedItProjects).length === 0 ? (
-                                            <TableRow>
-                                                <TableCell colSpan={5} className="text-center py-8 text-slate-400 dark:text-zinc-500">
-                                                    {activeDomainTab === "pending" ? "No documents awaiting review." : "No approved documents yet."}
-                                                </TableCell>
-                                            </TableRow>
-                                        ) : (activeDomainTab === "pending" ? pendingItProjects : approvedItProjects).map((row: any, idx: number) => (
-                                            <TableRow key={row.documentId} className="hover:bg-slate-50 border-slate-50 group dark:hover:bg-zinc-800 dark:border-zinc-800">
-                                                <TableCell className="text-[13px] font-medium text-slate-800 py-3 pl-6 dark:text-zinc-100">{idx + 1}</TableCell>
-                                                <TableCell className="text-[13px] font-semibold uppercase py-3 dark:text-zinc-100">{row.company}</TableCell>
-                                                <TableCell className="text-[13px] font-medium text-slate-600 py-3 dark:text-zinc-300">{row.project}</TableCell>
-                                                <TableCell className="text-[13px] font-medium text-slate-600 py-3 text-center tabular-nums dark:text-zinc-300">
-                                                    {row.uploadedAt ? new Date(row.uploadedAt).toLocaleDateString("en-GB") : "—"}
-                                                </TableCell>
-                                                <TableCell className="py-3 text-center pr-6">
-                                                    <button
-                                                        onClick={() => setSelectedItProject(row)}
-                                                        className="w-7 h-7 rounded-full bg-[#059669]/10 flex items-center justify-center text-[#059669] hover:bg-[#059669]/20 transition-all shadow-sm mx-auto"
-                                                        title="View & Verify"
-                                                    >
-                                                        <Eye className="w-3.5 h-3.5" />
-                                                    </button>
-                                                </TableCell>
-                                            </TableRow>
-                                        ))}
-                                    </TableBody>
-                                </Table>
-                            </div>
-                        ) : (
                         <div className="overflow-x-auto min-h-[300px]">
                             <Table>
                                 <TableHeader className="bg-[#f0f4f8] dark:bg-zinc-900">
@@ -2390,7 +2415,121 @@ export default function ItManagerDashboard() {
                                 </TableBody>
                             </Table>
                         </div>
-                        )}
+                    </Card>
+
+                    {/* Project Queue — Pending Approvals / Delay / Approved / Assigned (GET /api/it/projects/queue) */}
+                    <Card className="border-none shadow-sm rounded-sm bg-white overflow-hidden mt-6 dark:bg-zinc-900">
+                        <CardHeader className="py-3 px-6 border-b border-slate-50 flex-col md:flex-row items-start md:items-center justify-between space-y-2 md:space-y-0 dark:border-zinc-800">
+                            <CardTitle className="text-[15px] font-bold text-slate-700 dark:text-zinc-400">Project Queue</CardTitle>
+                            <div className="flex flex-wrap items-center gap-2 border border-slate-100 rounded bg-slate-50 p-1 dark:bg-zinc-900 dark:border-zinc-800">
+                                {(["pending", "delay", "approved", "assigned"] as ItQueueTab[]).map((tab) => (
+                                    <button
+                                        key={tab}
+                                        onClick={() => { setItQueueTab(tab); setItQueuePage(1); }}
+                                        className={cn(
+                                            "px-3 py-1.5 text-[12px] font-bold rounded transition-all",
+                                            itQueueTab === tab ? "bg-[#059669] text-white shadow-sm hover:bg-[#047857]" : "text-slate-500 dark:text-slate-400 hover:text-slate-700 hover:bg-slate-200/50"
+                                        )}
+                                    >
+                                        {IT_QUEUE_TAB_LABELS[tab]} ({itQueueTabs[tab].length})
+                                    </button>
+                                ))}
+                            </div>
+                        </CardHeader>
+                        <div className="overflow-x-auto">
+                            <Table>
+                                <TableHeader className="bg-[#f0f4f8] dark:bg-zinc-900">
+                                    <TableRow className="hover:bg-transparent border-none">
+                                        <TableHead className="text-[13px] font-bold text-slate-600 py-3 pl-6 w-16 dark:text-zinc-300">No#</TableHead>
+                                        <TableHead className="text-[13px] font-bold text-slate-600 py-3 dark:text-zinc-300">Company</TableHead>
+                                        <TableHead className="text-[13px] font-bold text-slate-600 py-3 dark:text-zinc-300">Project</TableHead>
+                                        <TableHead className="text-[13px] font-bold text-slate-600 py-3 text-center dark:text-zinc-300">Created</TableHead>
+                                        {showItAssigneeCols && <TableHead className="text-[13px] font-bold text-slate-600 py-3 dark:text-zinc-300">Assigned To</TableHead>}
+                                        {showItAssigneeCols && <TableHead className="text-[13px] font-bold text-slate-600 py-3 text-center dark:text-zinc-300">Due Date</TableHead>}
+                                        <TableHead className="text-[13px] font-bold text-slate-600 py-3 text-center dark:text-zinc-300">Status</TableHead>
+                                        <TableHead className="text-[13px] font-bold text-slate-600 py-3 text-center pr-6 dark:text-zinc-300">Action</TableHead>
+                                    </TableRow>
+                                </TableHeader>
+                                <TableBody>
+                                    {isItQueueLoading ? (
+                                        Array.from({ length: 4 }).map((_, idx) => (
+                                            <TableRow key={`it-queue-skel-${idx}`} className="border-slate-50 dark:border-zinc-800">
+                                                <TableCell className="py-3 pl-6"><Skeleton className="h-4 w-8" /></TableCell>
+                                                <TableCell className="py-3"><Skeleton className="h-4 w-36" /></TableCell>
+                                                <TableCell className="py-3"><Skeleton className="h-4 w-28" /></TableCell>
+                                                <TableCell className="py-3"><Skeleton className="h-4 w-20 mx-auto" /></TableCell>
+                                                {showItAssigneeCols && <TableCell className="py-3"><Skeleton className="h-4 w-24" /></TableCell>}
+                                                {showItAssigneeCols && <TableCell className="py-3"><Skeleton className="h-4 w-20 mx-auto" /></TableCell>}
+                                                <TableCell className="py-3"><Skeleton className="h-5 w-24 mx-auto rounded-full" /></TableCell>
+                                                <TableCell className="py-3 pr-6"><Skeleton className="h-7 w-7 mx-auto rounded-full" /></TableCell>
+                                            </TableRow>
+                                        ))
+                                    ) : itQueuePagedRows.length === 0 ? (
+                                        <TableRow>
+                                            <TableCell colSpan={showItAssigneeCols ? 8 : 6} className="text-center py-8 text-slate-400 dark:text-zinc-500">
+                                                {itQueueTab === "pending" ? "No projects awaiting approval." : itQueueTab === "delay" ? "No delayed projects." : itQueueTab === "approved" ? "No approved projects waiting for assignment." : "No projects currently assigned."}
+                                            </TableCell>
+                                        </TableRow>
+                                    ) : itQueuePagedRows.map((row: any, idx: number) => {
+                                        const dueMs = row.dueAt ? new Date(row.dueAt).getTime() : NaN;
+                                        const overdue = Number.isFinite(dueMs) && dueMs < Date.now();
+                                        const status = row.bucket === "pending"
+                                            ? (row.legacyReadOnly ? "Pending Approval (Old DRM)" : "Pending Approval")
+                                            : row.bucket === "approved"
+                                            ? "Approved"
+                                            : row.isDelay ? (overdue ? "Overdue" : "Due Soon") : "Assigned";
+                                        return (
+                                            <TableRow key={`${row.projectId}-${idx}`} className="hover:bg-slate-50 border-slate-50 group dark:hover:bg-zinc-800 dark:border-zinc-800">
+                                                <TableCell className="text-[13px] font-medium text-slate-800 py-3 pl-6 dark:text-zinc-100">{(itQueueSafePage - 1) * IT_QUEUE_PAGE_SIZE + idx + 1}</TableCell>
+                                                <TableCell className="py-3">
+                                                    <div className="text-[13px] font-semibold uppercase dark:text-zinc-100">{row.company}</div>
+                                                    {row.salesPerson && <div className="text-[11px] text-slate-400 dark:text-zinc-500">Sales: {row.salesPerson}</div>}
+                                                </TableCell>
+                                                <TableCell className="text-[13px] font-medium text-slate-600 py-3 dark:text-zinc-300">
+                                                    {row.project}
+                                                    {row.projectNumber && <span className="ml-1 text-[11px] text-slate-400">#{row.projectNumber}</span>}
+                                                </TableCell>
+                                                <TableCell className="text-[13px] font-medium text-slate-600 py-3 text-center tabular-nums whitespace-nowrap dark:text-zinc-300">
+                                                    {row.projectCreatedAt ? new Date(row.projectCreatedAt).toLocaleDateString("en-GB") : "—"}
+                                                </TableCell>
+                                                {showItAssigneeCols && <TableCell className="text-[13px] font-medium text-slate-600 py-3 dark:text-zinc-300">{row.assigneeName || "—"}</TableCell>}
+                                                {showItAssigneeCols && (
+                                                    <TableCell className={cn("text-[13px] py-3 text-center tabular-nums whitespace-nowrap", row.isDelay ? (overdue ? "text-red-600 font-semibold" : "text-amber-600 font-semibold") : "text-slate-600 dark:text-zinc-300")}>
+                                                        {row.dueAt ? new Date(row.dueAt).toLocaleDateString("en-GB") : "—"}
+                                                    </TableCell>
+                                                )}
+                                                <TableCell className="py-3 text-center">
+                                                    <span className={cn(
+                                                        "text-[11px] font-semibold px-2.5 py-1 rounded-full border whitespace-nowrap",
+                                                        status === "Overdue" ? "bg-red-50 text-red-700 border-red-200"
+                                                            : status.startsWith("Pending") || status === "Due Soon" ? "bg-amber-50 text-amber-700 border-amber-200"
+                                                            : status === "Assigned" ? "bg-blue-50 text-blue-700 border-blue-200"
+                                                            : "bg-emerald-50 text-emerald-700 border-emerald-200"
+                                                    )}>
+                                                        {status}
+                                                    </span>
+                                                </TableCell>
+                                                <TableCell className="py-3 text-center pr-6">
+                                                    <button
+                                                        onClick={() => setSelectedItProject(row)}
+                                                        className="w-7 h-7 rounded-full bg-[#059669]/10 flex items-center justify-center text-[#059669] hover:bg-[#059669]/20 transition-all shadow-sm mx-auto"
+                                                        title={row.bucket === "pending" ? "View & Verify" : row.bucket === "approved" ? "View & Assign" : "View Details"}
+                                                    >
+                                                        {row.bucket === "approved" ? <UserPlus className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                                                    </button>
+                                                </TableCell>
+                                            </TableRow>
+                                        );
+                                    })}
+                                </TableBody>
+                            </Table>
+                        </div>
+                        <TableListPagination
+                            page={itQueueSafePage}
+                            pageSize={IT_QUEUE_PAGE_SIZE}
+                            total={itQueueRows.length}
+                            onPageChange={setItQueuePage}
+                        />
                     </Card>
 
                     {/* Monthly Invoices Box — real query against /api/reports/invoice-entries (same contract as invoice-report.tsx), scoped to the current calendar month */}
@@ -2963,7 +3102,7 @@ export default function ItManagerDashboard() {
             </Dialog>
 
             {/* Projects Overview & Verification — single action button on a
-                Pending/Approval row opens this, matching the same modal
+                Project Queue row opens this, matching the same modal
                 pattern already used on the Product Posting manager dashboard */}
             <Dialog open={!!selectedItProject} onOpenChange={(open) => { if (!open) setSelectedItProject(null); }}>
                 <DialogContent className="max-w-[1100px] max-h-[85vh] p-0 flex flex-col overflow-hidden border-none bg-white rounded-xl shadow-2xl dark:bg-zinc-900">
@@ -3004,14 +3143,19 @@ export default function ItManagerDashboard() {
                                     <div className="grid gap-2 pl-1">
                                         {[
                                             ["Company", selectedItProject.company],
-                                            ["Package", selectedItProject.packageName],
-                                            ["Web_url", selectedItProject.minisiteUrl],
-                                            ["Phone", selectedItProject.phone],
-                                            ["Mobile", selectedItProject.mobile],
-                                            ["Address", selectedItProject.address],
-                                            ["Referance_web", selectedItProject.reference],
-                                            ["Categories", selectedItProject.categories],
-                                            ["Detail", selectedItProject.detailNotes],
+                                            ["Sales Person", selectedItProject.salesPerson],
+                                            ["Package", itProjectField("packageName")],
+                                            ["Web_url", itProjectField("minisiteUrl")],
+                                            ["Phone", itProjectField("phone")],
+                                            ["Mobile", itProjectField("mobile")],
+                                            ["Address", itProjectField("address")],
+                                            ["Referance_web", itProjectField("reference")],
+                                            ["Categories", itProjectField("categories")],
+                                            ["Detail", itProjectField("detailNotes")],
+                                            ...(selectedItProject.bucket === "assigned" ? [
+                                                ["Assigned To", selectedItProject.assigneeName],
+                                                ["Due Date", selectedItProject.dueAt ? new Date(selectedItProject.dueAt).toLocaleString("en-GB") : null],
+                                            ] : []),
                                         ].map(([label, value]) => (
                                             <div key={label} className="flex items-center gap-2 text-[13px]">
                                                 <span className="font-bold text-gray-700 min-w-[140px] dark:text-zinc-300">{label}</span>
@@ -3022,7 +3166,18 @@ export default function ItManagerDashboard() {
                                     </div>
                                 </div>
 
-                                {activeDomainTab === "pending" && (
+                                {selectedItProject.bucket === "pending" && (selectedItProject.legacyReadOnly || !selectedItProject.documentId) && (
+                                    <div className="pt-6 border-t border-gray-100 dark:border-zinc-800 space-y-3">
+                                        <p className="text-[12px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-3 py-2 dark:bg-zinc-800 dark:text-amber-400 dark:border-zinc-700">
+                                            Submitted in the old DRM (status "verify Data"). It has no uploaded document in this system, so it cannot be approved or rejected here.
+                                        </p>
+                                        <Button variant="outline" className="h-11 px-10 rounded text-[14px]" onClick={() => setSelectedItProject(null)}>
+                                            Close
+                                        </Button>
+                                    </div>
+                                )}
+
+                                {selectedItProject.bucket === "pending" && !selectedItProject.legacyReadOnly && !!selectedItProject.documentId && (
                                     <div className="flex items-center gap-4 pt-6 border-t border-gray-100 dark:border-zinc-800">
                                         <Button
                                             className="bg-[#059669] hover:bg-[#047857] text-white font-bold h-11 px-10 rounded shadow-md transition-all active:scale-95 text-[14px]"
@@ -3044,7 +3199,15 @@ export default function ItManagerDashboard() {
                                     </div>
                                 )}
 
-                                {activeDomainTab === "approval" && (
+                                {selectedItProject.bucket === "assigned" && (
+                                    <div className="pt-6 border-t border-gray-100 dark:border-zinc-800">
+                                        <Button variant="outline" className="h-11 px-10 rounded text-[14px]" onClick={() => setSelectedItProject(null)}>
+                                            Close
+                                        </Button>
+                                    </div>
+                                )}
+
+                                {selectedItProject.bucket === "approved" && (
                                     <div className="space-y-4 pt-6 border-t border-gray-100 dark:border-zinc-800">
                                         <h4 className="text-[14px] font-bold text-gray-800 uppercase dark:text-zinc-100">Assign Task to Executive</h4>
                                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -3112,28 +3275,40 @@ export default function ItManagerDashboard() {
                                     <h4 className="text-[14px] font-bold text-gray-700 uppercase tracking-wide dark:text-zinc-400">Attached Files</h4>
                                 </div>
                                 <div className="space-y-3">
-                                    {selectedItProject.documentUrl ? (
-                                        <a
-                                            href={selectedItProject.documentUrl}
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            className="flex items-center justify-between p-3 bg-white rounded-xl border border-gray-100 shadow-sm group hover:border-[#059669] transition-all cursor-pointer no-underline dark:bg-zinc-900 dark:border-zinc-800"
-                                        >
-                                            <div className="flex items-center gap-3">
-                                                <div className="w-10 h-10 bg-emerald-50 text-[#059669] rounded-lg flex items-center justify-center ring-4 ring-emerald-50/50 dark:bg-zinc-800 dark:text-emerald-400">
-                                                    <FileText className="h-5 w-5" />
+                                    {(() => {
+                                        const files: any[] = Array.isArray(selectedItProject.documents) && selectedItProject.documents.length > 0
+                                            ? selectedItProject.documents.filter((d: any) => d?.documentUrl)
+                                            : selectedItProject.documentUrl ? [{ id: selectedItProject.documentId, documentUrl: selectedItProject.documentUrl }] : [];
+                                        if (files.length === 0) {
+                                            return (
+                                                <div className="flex items-center justify-center p-6 text-[12px] text-gray-400 font-medium border border-dashed border-gray-200 rounded-xl dark:border-zinc-800">
+                                                    {selectedItProject.legacyReadOnly ? "Old DRM project — no file in this system" : "No file attached"}
                                                 </div>
-                                                <p className="text-[13px] font-bold text-gray-800 mb-0 dark:text-zinc-100 truncate max-w-[220px]">
-                                                    {selectedItProject.documentUrl.split("/").pop()}
-                                                </p>
-                                            </div>
-                                            <Download className="h-4 w-4 text-gray-400 group-hover:text-[#059669] transition-colors" />
-                                        </a>
-                                    ) : (
-                                        <div className="flex items-center justify-center p-6 text-[12px] text-gray-400 font-medium border border-dashed border-gray-200 rounded-xl dark:border-zinc-800">
-                                            No file attached
-                                        </div>
-                                    )}
+                                            );
+                                        }
+                                        return files.map((f: any, i: number) => (
+                                            <a
+                                                key={f.id || i}
+                                                href={f.documentUrl}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="flex items-center justify-between p-3 bg-white rounded-xl border border-gray-100 shadow-sm group hover:border-[#059669] transition-all cursor-pointer no-underline dark:bg-zinc-900 dark:border-zinc-800"
+                                            >
+                                                <div className="flex items-center gap-3">
+                                                    <div className="w-10 h-10 bg-emerald-50 text-[#059669] rounded-lg flex items-center justify-center ring-4 ring-emerald-50/50 dark:bg-zinc-800 dark:text-emerald-400">
+                                                        <FileText className="h-5 w-5" />
+                                                    </div>
+                                                    <div className="min-w-0">
+                                                        <p className="text-[13px] font-bold text-gray-800 mb-0 dark:text-zinc-100 truncate max-w-[220px]">
+                                                            {String(f.documentUrl).split("/").pop()}
+                                                        </p>
+                                                        {f.status && <p className="text-[11px] text-gray-400 mb-0">{String(f.status)}</p>}
+                                                    </div>
+                                                </div>
+                                                <Download className="h-4 w-4 text-gray-400 group-hover:text-[#059669] transition-colors" />
+                                            </a>
+                                        ));
+                                    })()}
                                 </div>
                                 <div className="pt-2 border-t mt-4 dark:border-zinc-800">
                                     <p className="text-[11px] text-gray-500 font-medium leading-relaxed dark:text-zinc-400">
@@ -3154,7 +3329,7 @@ export default function ItManagerDashboard() {
                         </AlertDialogTitle>
                         <AlertDialogDescription>
                             {itDocConfirm?.status === "APPROVED"
-                                ? <>"{itDocConfirm?.project}" will move to the Approval tab.</>
+                                ? <>"{itDocConfirm?.project}" will move to the Approved Projects tab.</>
                                 : <>"{itDocConfirm?.project}" will be sent back to the sales executive to re-upload.</>}
                         </AlertDialogDescription>
                     </AlertDialogHeader>

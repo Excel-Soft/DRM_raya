@@ -71,7 +71,8 @@ function transform(row, ctx) {
       subtotal,
       tax: parseMoney(row.gst, "0"),
       total,
-      currency: "USD",
+      // webxl_invoice.grand_total is PKR; dollar_rate is informational for line items.
+      currency: "PKR",
       status: mapStatus(row),
       issue_date: issueDate,
       due_date: parseTs(row.update_date),

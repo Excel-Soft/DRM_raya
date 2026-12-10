@@ -100,7 +100,7 @@ export function CustomerMonthlyWidget() {
     },
   });
 
-  const rows = data?.data ?? [];
+  const rows = Array.isArray(data?.data) ? data.data : [];
   if (rows.length > 0) {
     console.log("[DEBUG] CustomerMonthlyWidget rows[0]:", rows[0]);
   }

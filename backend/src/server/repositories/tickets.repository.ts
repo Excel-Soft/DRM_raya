@@ -1,6 +1,6 @@
 import { db, pool } from "../db";
 import { supportTickets, customers, users, type SupportTicket, type InsertSupportTicket } from "@shared/schema";
-import { eq, and, or, desc, isNull, isNotNull, ne, inArray } from "drizzle-orm";
+import { eq, and, or, desc, isNull, isNotNull, ne, inArray, sql } from "drizzle-orm";
 import { notifyComplaintAssignedToUser } from "../services/complaint-notification.service";
 
 export type TicketWithRelations = SupportTicket & {
@@ -362,7 +362,8 @@ export class TicketsRepository {
               eq(supportTickets.createdBy, userId),
               eq(supportTickets.reviewStatus, "pending"),
               isNotNull(supportTickets.assignedToUserId),
-              ne(supportTickets.assignedToUserId, supportTickets.createdBy),
+              // Live DB: assigned_to_user_id is uuid, created_by is varchar — compare as text.
+              sql`${supportTickets.assignedToUserId}::text <> ${supportTickets.createdBy}::text`,
             ),
       )
       .orderBy(desc(supportTickets.createdAt));
