@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { apiRequest } from "@/lib/queryClient";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import { apiRequest, queryClient } from "@/lib/queryClient";
+import { useToast } from "@/hooks/use-toast";
 import { Card, CardContent } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
@@ -14,6 +15,21 @@ export default function InvoicePool() {
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
   const [company, setCompany] = useState("");
+  const { toast } = useToast();
+
+  const deleteInvoice = useMutation({
+    mutationFn: async (id: string) => {
+      const res = await apiRequest("DELETE", `/api/sales/invoice-pool/${id}`);
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body?.error || "Failed to delete invoice");
+      return body;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/sales/invoice-pool"] });
+      toast({ title: "Invoice deleted" });
+    },
+    onError: (e: any) => toast({ title: "Error", description: e?.message || "Failed to delete invoice", variant: "destructive" }),
+  });
 
   const { data: invoices = [], isLoading } = useQuery<any[]>({
     queryKey: ["/api/sales/invoice-pool"],
@@ -458,7 +474,12 @@ export default function InvoicePool() {
                           <Eye className="h-4 w-4" />
                         </Button>
                         {activeTab === "Rejected" && (
-                          <Button variant="ghost" size="icon" className="h-8 w-8 text-rose-600 hover:text-rose-700 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-900/30">
+                          <Button
+                            onClick={() => {
+                              if (window.confirm(`Delete rejected invoice ${invoice.invoiceNumber || ""}?`)) deleteInvoice.mutate(invoice.id);
+                            }}
+                            disabled={deleteInvoice.isPending}
+                            variant="ghost" size="icon" className="h-8 w-8 text-rose-600 hover:text-rose-700 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-900/30">
                             <Trash2 className="h-4 w-4" />
                           </Button>
                         )}

@@ -32,3 +32,22 @@ export function taskLinkDuplicateMessage(
   }
   return null;
 }
+/**
+ * Total links a Product Posting task requires. New tasks carry it in notes.links (set by the
+ * manager at assign time). Old-DRM tasks moved into the new flow (notes.legacyAssignId) don't:
+ * old DRM's webxl_task_assign.links held the *remaining* count, while the task's own name is the
+ * total ("100", "200 products", "1000 products"), so read the total from the title.
+ * 0 = no requirement.
+ */
+export function requiredLinksForTask(notes: unknown, title: unknown): number {
+  let parsed: any = null;
+  try { parsed = typeof notes === "string" ? JSON.parse(notes || "{}") : notes; } catch { parsed = null; }
+  const fromNotes = Number(parsed?.links);
+  if (Number.isFinite(fromNotes) && fromNotes > 0) return Math.floor(fromNotes);
+  if (parsed && parsed.legacyAssignId) {
+    const m = /^\s*(\d{1,5})\s*(products?|links?)?\s*$/i.exec(String(title ?? ""));
+    const n = m ? Number(m[1]) : 0;
+    if (n > 0) return n;
+  }
+  return 0;
+}

@@ -282,9 +282,13 @@ export async function assertQuotationForGmCreate(
   return { ok: true, quotation: q };
 }
 
+// skipFollowup: HOD approval. The 60-day follow-up rule is the sales person's, checked when
+// they create / edit / confirm the quotation; the HOD must not be blocked because that
+// follow-up has since aged out. Products and customer are still checked.
 export async function revalidateStoredQuotationEligibility(
   client: PoolClient,
   quotationId: string,
+  opts?: { skipFollowup?: boolean },
 ): Promise<{ ok: true } | { ok: false; message: string; code: string }> {
   const q = await loadQuotationRow(client, quotationId);
   if (!q?.customer_id) return { ok: false, code: "NO_CUSTOMER", message: "Quotation has no customer" };
@@ -298,16 +302,18 @@ export async function revalidateStoredQuotationEligibility(
   // the new follow-up eligibility rule. Old DRM let them go to the HOD as they were:
   // keep that — they only need at least one line. New-app quotations are unchanged.
   const hasCatalogIds = productIds.some((id) => UUID_RE.test(String(id)));
-  if (!hasCatalogIds && productIds.length > 0) {
-    const legacy = await client.query(
-      `select 1 from migration_meta.migration_legacy_ids
-        where modern_table = 'quotations' and modern_id = $1 limit 1`,
-      [quotationId],
-    );
-    if (legacy.rowCount) return { ok: true };
-  }
+  const legacy = await client.query(
+    `select 1 from migration_meta.migration_legacy_ids
+      where modern_table = 'quotations' and modern_id = $1 limit 1`,
+    [quotationId],
+  );
+  const isLegacy = (legacy.rowCount ?? 0) > 0;
+  if (!hasCatalogIds && productIds.length > 0 && isLegacy) return { ok: true };
+  // Old-DRM quotations (also after an edit maps their names to catalog ids) were made
+  // without the follow-up rule — same allowance as the edit (PUT) path.
   const check = await validateQuotationItemsForCustomer(client, q.customer_id, productIds, q.created_by, {
     forQuotationId: quotationId,
+    allowWithoutFollowup: isLegacy || !!opts?.skipFollowup,
   });
   if (!check.ok) return { ok: false, code: check.code, message: check.message };
   return { ok: true };

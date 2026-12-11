@@ -25,6 +25,10 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { utils, writeFile } from "xlsx";
+import { normalizeRole } from "@/lib/role-utils";
+
+// Only Admin / HOD may edit or delete a domain record; IT roles can add and renew.
+const DOMAIN_EDIT_ROLES = new Set(["admin", "super_admin", "super_hod", "hod"]);
 
 const fmtDate = (d: string | null | undefined) =>
   d && !isNaN(new Date(d).getTime()) ? new Date(d).toLocaleDateString() : "N/A";
@@ -121,6 +125,9 @@ export default function ItDomains() {
   const [renewingId, setRenewingId] = useState<string | null>(null);
   const [page, setPage] = useState(1);
   const { toast } = useToast();
+  const canEditDomain = DOMAIN_EDIT_ROLES.has(
+    normalizeRole(sessionStorage.getItem("activeRoleId") || sessionStorage.getItem("userRole") || ""),
+  );
 
   const { data: domains = [], isLoading } = useQuery<any[]>({
     queryKey: ["/api/it/domains"],
@@ -506,6 +513,7 @@ export default function ItDomains() {
                         >
                           {renewingId === item.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
                         </Button>
+                        {canEditDomain && (<>
                         <Button
                           size="icon"
                           variant="ghost"
@@ -525,6 +533,7 @@ export default function ItDomains() {
                         >
                           {deleteDomainMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
                         </Button>
+                        </>)}
                       </div>
                     </TableCell>
                   </TableRow>

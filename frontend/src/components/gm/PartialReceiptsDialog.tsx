@@ -60,6 +60,7 @@ interface PayForm {
   due: string;
   dollar: string;
   dollarRate: string;
+  pkr: string;
   paymentMethod: string;
   recoveryType: string;
 }
@@ -68,10 +69,19 @@ const fmt = (n: any) =>
   `$${Number(n || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const fmtDate = (d: any) => (d ? new Date(d).toLocaleDateString(undefined, { year: "numeric", month: "2-digit", day: "2-digit" }) : "—");
 
+// Receipt notes carry "Recovery Type: Cash|Dollar|Installment" (older ones: Full/Partial Recovery).
+const RECOVERY_LABELS: Record<string, string> = { Cash: "Sir Cash Recovery", Dollar: "Sir Dollar Recovery", Installment: "Installment" };
+const recoveryLabel = (notes: any): string => {
+  const m = typeof notes === "string" ? notes.match(/Recovery Type:\s*([^\n;]+)/i) : null;
+  if (!m) return "—";
+  const v = m[1].trim();
+  return RECOVERY_LABELS[v] || v;
+};
+
 const blankRow = (): DraftRow => ({ dollar: "", dollarRate: "", pkr: "", chequeNo: "", payDate: "" });
 const todayStr = () => new Date().toISOString().slice(0, 10);
 const blankPayForm = (due: string): PayForm => ({
-  date: todayStr(), due, dollar: "", dollarRate: "", paymentMethod: "", recoveryType: "",
+  date: todayStr(), due, dollar: "", dollarRate: "", pkr: "", paymentMethod: "", recoveryType: "",
 });
 
 /** PKR for save: when rate is set, always derive from dollar × rate (form PKR is display-only). */
@@ -183,6 +193,7 @@ export function PartialReceiptsDialog({ gmId, companyName, isPartialPayment, ope
       reference?: string;
       notes?: string;
       screenshotUrl?: string;
+      installmentNo?: number;
     }) => mutationRequest("POST", `/api/gm-pool/${gmId}/partial-receipts`, vars),
     onSuccess: () => {
       cancelPay();
@@ -200,7 +211,19 @@ export function PartialReceiptsDialog({ gmId, companyName, isPartialPayment, ope
       toast({ title: "Error", description: "Enter the dollar amount being paid", variant: "destructive" });
       return;
     }
+    if (!payForm.paymentMethod) {
+      toast({ title: "Error", description: "Choose the Payment Method", variant: "destructive" });
+      return;
+    }
+    if (!payForm.recoveryType) {
+      toast({ title: "Error", description: "Choose the Recovery Type Method", variant: "destructive" });
+      return;
+    }
     const row = installments[payingIndex];
+    // PKR→USD conversion leaves cents behind (e.g. 250,000 @ 280 = 892.86 vs a
+    // 892.90 row). If the payment is within 10 cents of this row's due, settle it exactly.
+    const rowDue = Number(row?.due ?? 0);
+    const payDollar = rowDue > 0 && Math.abs(dollar - rowDue) < 0.1 ? rowDue : dollar;
     const dollarRate = Number(payForm.dollarRate) || 0;
     let screenshotUrl: string | undefined;
     if (payScreenshotFile) {
@@ -222,14 +245,17 @@ export function PartialReceiptsDialog({ gmId, companyName, isPartialPayment, ope
       setPayScreenshotUploading(false);
     }
     addReceipt.mutate({
-      amountUsd: dollar,
-      amountPkr: dollarRate > 0 ? Number((dollar * dollarRate).toFixed(2)) : undefined,
+      amountUsd: payDollar,
+      amountPkr: Number(payForm.pkr) > 0
+        ? Number(Number(payForm.pkr).toFixed(2))
+        : dollarRate > 0 ? Number((dollar * dollarRate).toFixed(2)) : undefined,
       dollarRate: payForm.dollarRate ? dollarRate : undefined,
       receiptDate: payForm.date || undefined,
       method: payForm.paymentMethod || undefined,
       reference: row?.chequeNo ? `Cheque #${row.chequeNo}` : undefined,
       notes: payForm.recoveryType ? `Recovery Type: ${payForm.recoveryType}` : undefined,
       screenshotUrl,
+      installmentNo: payingIndex + 1,
     });
   };
 
@@ -291,18 +317,32 @@ export function PartialReceiptsDialog({ gmId, companyName, isPartialPayment, ope
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-muted-foreground mb-1">Enter Dollar:</label>
-                    <Input placeholder="0.00" value={payForm.dollar} onChange={e => setPayForm({ ...payForm, dollar: e.target.value })} />
+                    <Input placeholder="0.00" value={payForm.dollar} onChange={e => {
+                      const dollar = e.target.value;
+                      const rate = Number(payForm.dollarRate) || 0;
+                      setPayForm({ ...payForm, dollar, pkr: rate > 0 && Number(dollar) > 0 ? (Number(dollar) * rate).toFixed(2) : payForm.pkr });
+                    }} />
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-muted-foreground mb-1">Dollar Rate:</label>
-                    <Input placeholder="0.00" value={payForm.dollarRate} onChange={e => setPayForm({ ...payForm, dollarRate: e.target.value })} />
+                    <Input placeholder="0.00" value={payForm.dollarRate} onChange={e => {
+                      const dollarRate = e.target.value;
+                      const rate = Number(dollarRate) || 0;
+                      const dollar = Number(payForm.dollar) || 0;
+                      setPayForm({ ...payForm, dollarRate, pkr: rate > 0 && dollar > 0 ? (dollar * rate).toFixed(2) : payForm.pkr });
+                    }} />
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-muted-foreground mb-1">Pkr Amount:</label>
                     <Input
-                      readOnly
-                      className="bg-gray-50 dark:bg-zinc-800"
-                      value={((Number(payForm.dollar) || 0) * (Number(payForm.dollarRate) || 0)).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      placeholder="0.00"
+                      inputMode="decimal"
+                      value={payForm.pkr}
+                      onChange={e => {
+                        const pkr = e.target.value.replace(/,/g, "");
+                        const rate = Number(payForm.dollarRate) || 0;
+                        setPayForm({ ...payForm, pkr, dollar: rate > 0 && Number(pkr) > 0 ? (Number(pkr) / rate).toFixed(2) : payForm.dollar });
+                      }}
                     />
                   </div>
                   <div>
@@ -313,13 +353,10 @@ export function PartialReceiptsDialog({ gmId, companyName, isPartialPayment, ope
                       className="h-9 w-full border border-gray-300 rounded-md px-2 bg-white dark:bg-zinc-900 dark:border-zinc-700 text-sm focus:outline-none"
                     >
                       <option value="">Choose...</option>
+                      <option value="Cash Received">Cash Received</option>
                       <option value="Online Paid">Online Paid</option>
-                      <option value="Cash received">Cash received</option>
                       <option value="Customer Paid">Customer Paid</option>
-                      <option value="Cash">Cash</option>
-                      <option value="Bank Transfer">Bank Transfer</option>
-                      <option value="Cheque">Cheque</option>
-                      <option value="Online">Online</option>
+                      <option value="Extra Discount Paid">Extra Discount Paid</option>
                     </select>
                   </div>
                   <div>
@@ -330,8 +367,9 @@ export function PartialReceiptsDialog({ gmId, companyName, isPartialPayment, ope
                       className="h-9 w-full border border-gray-300 rounded-md px-2 bg-white dark:bg-zinc-900 dark:border-zinc-700 text-sm focus:outline-none"
                     >
                       <option value="">Choose...</option>
-                      <option value="Full Recovery">Full Recovery</option>
-                      <option value="Partial Recovery">Partial Recovery</option>
+                      <option value="Cash">Sir Cash Recovery</option>
+                      <option value="Dollar">Sir Dollar Recovery</option>
+                      <option value="Installment">Installment</option>
                     </select>
                   </div>
                   <div className="sm:col-span-2">
@@ -537,14 +575,14 @@ export function PartialReceiptsDialog({ gmId, companyName, isPartialPayment, ope
                     <table className="w-full text-xs whitespace-nowrap">
                       <thead className="bg-gray-50 dark:bg-zinc-800">
                         <tr>
-                          {["No", "Paid Date", "Company", "Person", "Dollar", "Dollar Rate", "Pkr", "Due", "Screenshot", "Create"].map(h => (
+                          {["No", "Paid Date", "Company", "Person", "Dollar", "Dollar Rate", "Pkr", "Due", "Recovery", "Screenshot", "Create"].map(h => (
                             <th key={h} className="px-2 py-1.5 text-left font-semibold">{h}</th>
                           ))}
                         </tr>
                       </thead>
                       <tbody>
                         {receipts.length === 0 ? (
-                          <tr><td colSpan={10} className="px-2 py-4 text-center text-gray-400">No receipts yet</td></tr>
+                          <tr><td colSpan={11} className="px-2 py-4 text-center text-gray-400">No receipts yet</td></tr>
                         ) : (
                           receipts.map((r, i) => (
                             <tr key={r.id} className="border-t">
@@ -556,6 +594,7 @@ export function PartialReceiptsDialog({ gmId, companyName, isPartialPayment, ope
                               <td className="px-2 py-1.5">{r.dollarRate ?? "—"}</td>
                               <td className="px-2 py-1.5">{r.amountPkr ? Number(r.amountPkr).toLocaleString() : "—"}</td>
                               <td className="px-2 py-1.5">{fmt(r.due)}</td>
+                              <td className="px-2 py-1.5">{recoveryLabel((r as any).notes)}</td>
                               <td className="px-2 py-1.5">
                                 {r.screenshotUrl ? (
                                   <a

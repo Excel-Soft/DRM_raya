@@ -66,7 +66,10 @@ export function registerPmsSettingActivityRoutes(app: Express) {
          ),
          modern AS (
            SELECT 'new-' || p.id::text AS id,
-                  COALESCE(lm.legacy_id, p.project_number) AS "legacyProId",
+                  COALESCE(lm.legacy_id,
+                           (SELECT lx.legacy_id FROM migration_meta.migration_legacy_ids lx
+                             WHERE lx.modern_table = 'projects' AND lx.modern_id = p.id::text LIMIT 1),
+                           NULLIF(p.project_number, '')) AS "legacyProId",
                   NULL::text AS "comId",
                   COALESCE(c.company_name, inv.company_name, p.name, '-') AS company,
                   COALESCE(ou.full_name, ou.name, '-') AS person,
@@ -88,12 +91,15 @@ export function registerPmsSettingActivityRoutes(app: Express) {
             GROUP BY p.id, lm.legacy_id, p.project_number, c.company_name, inv.company_name, p.name,
                      ou.full_name, ou.name, inv.project_name
          )
+         SELECT * FROM (
          SELECT * FROM modern m
           WHERE NOT EXISTS (SELECT 1 FROM legacy l WHERE l."projectId" = m."projectId")
          UNION ALL
          SELECT * FROM legacy
+         ) u
          -- most recently approved on top
-         ORDER BY "depApproved" DESC NULLS LAST, "docUpload" DESC NULLS LAST`,
+         ORDER BY "depApproved" DESC NULLS LAST, "docUpload" DESC NULLS LAST,
+                  CASE WHEN "legacyProId" ~ '^[0-9]+$' THEN "legacyProId"::bigint END DESC NULLS LAST`,
         [candidates],
       );
       res.json({ items: rows });

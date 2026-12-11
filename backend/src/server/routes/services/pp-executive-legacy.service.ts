@@ -37,7 +37,19 @@ export type PpExecutiveExecutionRow = {
   workSpace: string;
   completedAt: string | null;
   legacyReadOnly: boolean;
+  timeSpentSeconds?: number;
 };
+
+/** Old DRM time text ("0d 00:00:03", "3d 7:54:52", "1:20:05", "80:0") → seconds; 0 when unknown. */
+export function legacyTimeTextToSeconds(raw: unknown): number {
+  const t = String(raw ?? "").trim();
+  if (!t) return 0;
+  const d = t.match(/^([0-9]+)d\s+([0-9]+):([0-9]+):([0-9]+)$/);
+  if (d) return Number(d[1]) * 86400 + Number(d[2]) * 3600 + Number(d[3]) * 60 + Number(d[4]);
+  const hms = t.match(/^([0-9]+):([0-9]+):([0-9]+)$/);
+  if (hms) return Number(hms[1]) * 3600 + Number(hms[2]) * 60 + Number(hms[3]);
+  return 0;
+}
 
 async function resolveLegacyUserId(modernUserId: string): Promise<string | null> {
   const { rows } = await pool.query<{ legacy_id: string }>(
@@ -119,7 +131,8 @@ export async function fetchLegacyPpExecutiveMyExecutions(
             )
             ELSE NULL
           END AS "completedAt",
-          true AS "legacyReadOnly"
+          true AS "legacyReadOnly",
+          nullif(trim(coalesce(a."totalTimespent", a.timespent, '')), '') AS "legacyTimeText"
         FROM legacy_archive.webxl_task_assign a
         JOIN migration_meta.migration_legacy_ids pm
           ON pm.modern_table = 'projects' AND trim(pm.legacy_id) = trim(a.pro_id)
@@ -141,8 +154,9 @@ export async function fetchLegacyPpExecutiveMyExecutions(
       [legacyUserId, limit],
     );
 
-    return rows.map((r) => ({
+    return rows.map(({ legacyTimeText, ...r }) => ({
       ...r,
+      timeSpentSeconds: legacyTimeTextToSeconds(legacyTimeText),
       createdAt: r.createdAt ? new Date(r.createdAt).toISOString() : new Date().toISOString(),
       completedAt: r.completedAt ? new Date(r.completedAt).toISOString() : null,
       dueDate: r.dueDate ? new Date(r.dueDate).toISOString() : null,

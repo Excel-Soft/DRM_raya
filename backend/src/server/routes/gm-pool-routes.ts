@@ -1,5 +1,6 @@
 import { Router, type Express, type Request } from "express";
 import { pool, isDbAvailable, isNetworkOrDnsError, markDbUnavailable } from "../db";
+import { allocateInstallmentPaid, countCollectedInstallments, loadInstallmentReceiptsByGm } from "../utils/gm-installment-allocation";
 import { z } from "zod";
 import { customersRepository } from "../repositories/customers.repository";
 import { tempContactsRepository } from "../repositories/temp-contacts.repository";
@@ -840,24 +841,19 @@ export function registerGmPoolRoutes(app: Express) {
         params
       );
 
+      // Installments collected/total — same per-row allocation as the Installments
+      // tab (receipt credited to the installment it paid), so "1/3" here always
+      // matches that detail view even when #2 is paid before #1.
+      const receiptsByGm = await loadInstallmentReceiptsByGm(
+        pool,
+        dataResult.rows
+          .filter((r: any) => Array.isArray(r.installments) && r.installments.length && Number(r.partialPaidAmount || 0) > 0)
+          .map((r: any) => String(r.id)),
+      );
       return res.json({
         data: dataResult.rows.map((row: any) => {
-          // Installments collected/total — waterfall-allocate the total amount
-          // actually paid (gm_partial_receipts) across the scheduled installment
-          // rows in order, same logic as the Installments tab, so "0/3" style
-          // counts here stay consistent with that detail view.
           const instArr = Array.isArray(row.installments) ? row.installments : [];
-          let remainingPaid = Number(row.partialPaidAmount || 0);
-          let installmentsCollected = 0;
-          for (const inst of instArr) {
-            const d = Number(inst?.dollar || 0);
-            if (d > 0 && remainingPaid >= d - 0.009) {
-              installmentsCollected++;
-              remainingPaid -= d;
-            } else {
-              break;
-            }
-          }
+          const installmentsCollected = countCollectedInstallments(instArr, receiptsByGm.get(String(row.id)) || []);
           return {
           ...row,
           installmentsTotal: instArr.length,
@@ -1026,12 +1022,6 @@ export function registerGmPoolRoutes(app: Express) {
             });
           }
           throw renewalErr;
-        }
-        if (canonicalGmType !== GM_TYPES.FULL) {
-          return res.status(400).json({
-            error: "Service renewal GM must be a full payment GM (not loan or installment).",
-            code: "INVALID_GM_TYPE",
-          });
         }
       }
 
@@ -2276,10 +2266,16 @@ export function registerGmPoolRoutes(app: Express) {
       // other role is restricted to entries they created.
       const role = normalizeRole((req.user as any).activeRoleId || req.user.roleId || "");
       const isOrgWide = role === ROLES.ADMIN || role === ROLES.SUPER_HOD;
+      // The requester must describe the changes (rich-text HTML; sanitized when shown).
+      const note = typeof req.body?.note === "string" ? req.body.note.trim() : "";
+      const noteText = note.replace(/<[^>]*>/g, " ").replace(/&nbsp;/g, " ").trim();
+      if (!noteText) return res.status(400).json({ error: "Please describe the changes you need." });
+      if (note.length > 20000) return res.status(400).json({ error: "Update details are too long." });
       const result = await pool.query(
         `UPDATE drm.gm_entries
          SET update_request_status = 'pending_super_hod',
              update_requested_by = $2,
+             update_request_note = $3,
              update_requested_at = NOW(),
              super_hod_status = NULL,
              super_hod_actioned_by = NULL,
@@ -2287,11 +2283,12 @@ export function registerGmPoolRoutes(app: Express) {
              updated_at = NOW()
          WHERE id = $1
            AND COALESCE(is_deleted, false) = false
-           AND approval_status = 'approved'
-           AND (update_request_status IS NULL OR update_request_status = 'rejected' OR update_request_status = 'super_hod_rejected')
-           ${isOrgWide ? "" : "AND created_by = $3"}
+           AND coalesce(approval_status, '') NOT IN ('', 'pending_hod', 'rejected_by_hod')
+           AND (update_request_status IS NULL
+                OR update_request_status IN ('rejected', 'super_hod_rejected', 'super_hod_approved'))
+           ${isOrgWide ? "" : "AND created_by = $4"}
          RETURNING id`,
-        isOrgWide ? [id, req.user.userId] : [id, req.user.userId, req.user.userId]
+        isOrgWide ? [id, req.user.userId, note] : [id, req.user.userId, note, req.user.userId]
       );
       if (!result.rowCount) return res.status(404).json({ error: "Entry not found, update request not allowed in current state, or not owned by you" });
       return res.json({ success: true, message: "Update request sent to Super HOD for approval" });
@@ -2780,6 +2777,7 @@ export function registerGmPoolRoutes(app: Express) {
     reference: z.string().trim().max(160).optional(),
     notes: z.string().trim().max(1000).optional(),
     screenshotUrl: z.string().trim().max(2000).optional(),
+    installmentNo: z.coerce.number().int().positive().max(1000).optional(),
   });
 
   // --- P4: list partial receipts + payment summary --------------------------
@@ -2798,9 +2796,12 @@ export function registerGmPoolRoutes(app: Express) {
         `SELECT r.id, r.gm_id AS "gmId", r.amount_usd AS "amountUsd", r.amount_pkr AS "amountPkr",
                 r.dollar_rate AS "dollarRate", r.receipt_date AS "receiptDate", r.method, r.reference,
                 r.notes, r.screenshot_url AS "screenshotUrl", r.collected_by AS "collectedBy", r.created_at AS "createdAt",
-                COALESCE(u.full_name, u.name, u.username) AS "collectedByName"
+                COALESCE(u.full_name, u.name, u.username) AS "collectedByName",
+                r.installment_no AS "installmentNo", lm.legacy_id AS "legacyId"
            FROM drm.gm_partial_receipts r
            LEFT JOIN drm.users u ON u.id::text = r.collected_by::text
+           LEFT JOIN migration_meta.migration_legacy_ids lm
+             ON lm.modern_table = 'gm_partial_receipts' AND lm.modern_id = r.id::text
           WHERE r.gm_id = $1 ORDER BY r.receipt_date ASC, r.created_at ASC`,
         [id],
       );
@@ -2819,13 +2820,16 @@ export function registerGmPoolRoutes(app: Express) {
       // (from gm_partial_receipts) across the scheduled installment rows in
       // the order they were added — row 1 is paid off first, then row 2, etc.
       const rawInstallments = Array.isArray(gm.rows[0].installments) ? gm.rows[0].installments : [];
-      let remainingPaid = summary.paid;
+      // A receipt is credited to the installment it was paid against
+      // (installment_no, or for migrated rows the matching legacy delay-row id).
+      // Only receipts with no known row — and any overpayment beyond a row's
+      // amount — are waterfalled across the rows that still have a balance.
+      const rowPaid = allocateInstallmentPaid(rawInstallments, receipts.rows);
       const installments = rawInstallments.map((row: any, idx: number) => {
         const dollar = Number(row.dollar || 0);
         const rateRaw = row.dollarRate != null ? Number(row.dollarRate) : null;
         let pkr = resolveInstallmentPkr(dollar, row.pkr, rateRaw);
-        const pay = Number(Math.max(0, Math.min(dollar, remainingPaid)).toFixed(2));
-        remainingPaid = Number((remainingPaid - pay).toFixed(2));
+        const pay = Number(Math.max(0, Math.min(dollar, rowPaid[idx])).toFixed(2));
         // Rows added before this field existed have no stored rate — derive a
         // display-only rate from pkr/dollar so the column isn't blank for them.
         const dollarRate = rateRaw != null ? rateRaw
@@ -2990,6 +2994,71 @@ export function registerGmPoolRoutes(app: Express) {
     },
   );
 
+  // --- Payment screenshot chosen on the Add GM / Edit GM form ---------------------------
+  // The form used to keep the file in state and never upload it, so the GM's Screenshot
+  // column stayed empty. Saved like the Dollar System attach (uploads/dollar-proofs ->
+  // gm_entries.payment_proof_url). Only the GM's creator or a managerial role.
+  router.post("/gm-pool/:id/payment-proof", async (req, res) => {
+    try {
+      if (!req.user) return sendError(res, 401, "UNAUTHENTICATED", "Authentication required");
+      const { id } = req.params;
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+        return sendError(res, 400, "INVALID_ID", "Invalid GM id");
+      }
+      const own = await pool.query(
+        `SELECT created_by FROM drm.gm_entries WHERE id = $1 AND coalesce(is_deleted, false) = false`,
+        [id],
+      );
+      if (!own.rowCount) return sendError(res, 404, "NOT_FOUND", "GM entry not found");
+      const role = normalizeRole((req.user as any).activeRoleId || (req.user as any).roleId || "");
+      const isOwner = String(own.rows[0].created_by || "") === String((req.user as any).userId || "");
+      if (!isOwner && !isManagerialRole(role) && role !== ROLES.ADMIN && role !== ROLES.SUPER_HOD) {
+        return sendError(res, 403, "FORBIDDEN", "Not allowed to attach a screenshot to this GM");
+      }
+      const multer = (await import("multer")).default;
+      const path = await import("path");
+      const fs = await import("fs");
+      const uploadDir = path.join(process.cwd(), "uploads", "dollar-proofs");
+      if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
+      const upload = multer({
+        storage: multer.diskStorage({
+          destination: (_req: any, _file: any, cb: any) => cb(null, uploadDir),
+          filename: (_req: any, file: any, cb: any) => {
+            const ext = (path.extname(file.originalname || "") || ".png").toLowerCase();
+            cb(null, `proof_${Date.now()}${ext}`);
+          },
+        }),
+        limits: { fileSize: 10 * 1024 * 1024 },
+        fileFilter: (_req: any, file: any, cb: any) => {
+          const ok = /^image\/(jpe?g|png|webp|gif)$/i.test(file.mimetype) || /\.(jpe?g|jfif|png|webp|gif)$/i.test(file.originalname || "");
+          cb(ok ? null : new Error("Only JPG, PNG or WEBP images are allowed"), ok);
+        },
+      });
+      upload.single("file")(req as any, res as any, async (err: any) => {
+        try {
+          if (err) {
+            const msg = err?.code === "LIMIT_FILE_SIZE" ? "Image is larger than 10 MB" : err.message;
+            return sendError(res, 400, "UPLOAD_FAILED", msg || "Upload failed");
+          }
+          const file = (req as any).file;
+          if (!file) return sendError(res, 400, "NO_FILE", "No file uploaded");
+          const proofUrl = `/uploads/dollar-proofs/${file.filename}`;
+          await pool.query(
+            `UPDATE drm.gm_entries SET payment_proof_url = $1, updated_at = now() WHERE id = $2`,
+            [proofUrl, id],
+          );
+          return sendSuccess(res, { url: proofUrl });
+        } catch (e) {
+          console.error("[gm-pool] payment-proof save error:", e);
+          if (!res.headersSent) sendError(res, 500, "SAVE_FAILED", "Failed to save screenshot");
+        }
+      });
+    } catch (err) {
+      console.error("[gm-pool] payment-proof upload error:", err);
+      if (!res.headersSent) sendError(res, 500, "UPLOAD_FAILED", "Upload failed");
+    }
+  });
+
   // --- Optional payment screenshot for installment receipts (same auth as partial receipt) ---
   router.post(
     "/gm-pool/partial-receipt-screenshot",
@@ -3073,8 +3142,8 @@ export function registerGmPoolRoutes(app: Express) {
         }
         const ins = await pool.query(
           `INSERT INTO drm.gm_partial_receipts
-             (gm_id, amount_usd, amount_pkr, dollar_rate, receipt_date, method, reference, notes, screenshot_url, collected_by)
-           VALUES ($1, $2, $3, $4, COALESCE($5, now()), $6, $7, $8, $9, $10) RETURNING *`,
+             (gm_id, amount_usd, amount_pkr, dollar_rate, receipt_date, method, reference, notes, screenshot_url, collected_by, installment_no)
+           VALUES ($1, $2, $3, $4, COALESCE($5, now()), $6, $7, $8, $9, $10, $11) RETURNING *`,
           [
             id,
             input.amountUsd,
@@ -3086,6 +3155,7 @@ export function registerGmPoolRoutes(app: Express) {
             input.notes ?? null,
             input.screenshotUrl ?? null,
             req.user.userId,
+            input.installmentNo ?? null,
           ],
         );
         const summary = await loadPartialSummary(id, target);

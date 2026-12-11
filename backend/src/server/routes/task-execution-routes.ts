@@ -6,7 +6,7 @@ import { pool } from "../db";
 import { taskTimeLogsRepository } from "../repositories/task-time-logs.repository";
 import { changeTaskStatus } from "./services/pms-transition.service";
 import { isManagerialRole } from "../utils/role-utils";
-import { taskLinkDuplicateMessage } from "../utils/task-link-utils";
+import { taskLinkDuplicateMessage, requiredLinksForTask } from "../utils/task-link-utils";
 import { notifyTaskSubmittedForReview } from "../utils/task-notifications";
 import { anyRoleCanExecutePmsTasks } from "@shared/pms-task-permissions";
 import { departmentTypeMatchesFamily } from "@shared/project-department-variants";
@@ -109,6 +109,12 @@ router.get("/my-executions", async (req: Request, res: Response) => {
          t.due_date as "dueDate",
          coalesce(c.company_name, p.name, 'N/A') as "companyName",
          p.name as "workSpace",
+         -- Total time worked: logged sessions (old-DRM time carried over included) + the running one.
+         (coalesce((select sum(coalesce(l.time_spent_seconds, l.duration_minutes * 60))
+                      from drm.task_time_logs l where l.task_id = t.id), 0)
+          + case when t.timer_started_at is not null
+                 then greatest(0, extract(epoch from (now() - t.timer_started_at)))::int else 0 end
+         )::int as "timeSpentSeconds",
          -- When the executive finished it (submitted to the manager / completed).
          case when t.status in ('READY_FOR_QA', 'Completed') then
            coalesce(
@@ -457,7 +463,7 @@ router.post("/:id/files", (req, res, next) => {
     if (!uid) return res.status(401).json({ error: "Not authenticated" });
     if (!assertTaskExecutionRole(req, res)) return;
 
-    const taskRes = await pool.query(`select id, assigned_to_user_id, status, notes from drm.tasks where id = $1`, [req.params.id]);
+    const taskRes = await pool.query(`select id, title, assigned_to_user_id, status, notes from drm.tasks where id = $1`, [req.params.id]);
     if (taskRes.rowCount === 0) return res.status(404).json({ error: "Task not found" });
     if (taskRes.rows[0].assigned_to_user_id !== uid) {
       return res.status(403).json({ error: "Only the assigned executive can submit files for this task." });
@@ -477,8 +483,7 @@ router.post("/:id/files", (req, res, next) => {
     // holding the URL) are capped at the manager's required count — mirrors
     // pms-tasks.tsx's AddLinksModal client-side cap, but authoritative here.
     if (files.length === 0) {
-      let requiredLinks = 0;
-      try { requiredLinks = Number(JSON.parse(taskRes.rows[0].notes || "{}")?.links) || 0; } catch { /* not JSON / no links field */ }
+      const requiredLinks = requiredLinksForTask(taskRes.rows[0].notes, taskRes.rows[0].title);
       if (requiredLinks > 0) {
         const countRes = await pool.query(
           `select count(*)::int as count from drm.task_files where task_id = $1 and file_url is null and description is not null and description <> ''`,
@@ -555,8 +560,7 @@ router.post("/:id/complete", async (req: Request, res: Response) => {
     // task.notes.links at assign-task time (product-posting-workflow-routes.ts).
     // Mirrors the client-side guard in pms-tasks.tsx, but authoritative here
     // since that one is UI-only and can't stop a direct API call.
-    let requiredLinks = 0;
-    try { requiredLinks = Number(JSON.parse(taskRow.notes || "{}")?.links) || 0; } catch { /* not JSON / no links field — no requirement */ }
+    const requiredLinks = requiredLinksForTask(taskRow.notes, taskRow.title);
     if (requiredLinks > 0) {
       const linkCountRes = await pool.query(
         `select count(*)::int as count from drm.task_files where task_id = $1 and file_url is null and description is not null and description <> ''`,

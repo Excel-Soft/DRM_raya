@@ -382,9 +382,20 @@ export function ProductPostingExecutiveWidget() {
                                                 })()}
                                             </td>
                                             <td className="px-4 py-2.5 text-gray-500 dark:text-zinc-400">
-                                                {task.timerStartedAt
-                                                    ? <span className="text-amber-600 font-semibold animate-pulse">Running</span>
-                                                    : "—"}
+                                                {(() => {
+                                                    const secs = Math.max(0, Number(task.timeSpentSeconds) || 0);
+                                                    const h = Math.floor(secs / 3600);
+                                                    const m = Math.floor((secs % 3600) / 60);
+                                                    const text = secs <= 0 ? "—" : h > 0 ? `${h}h ${m}m` : m > 0 ? `${m}m` : `${secs}s`;
+                                                    return task.timerStartedAt ? (
+                                                        <span className="flex flex-col leading-tight">
+                                                            <span className="font-semibold text-gray-700 dark:text-zinc-200">{text}</span>
+                                                            <span className="text-[11px] text-amber-600 font-semibold animate-pulse">Running</span>
+                                                        </span>
+                                                    ) : (
+                                                        <span className={secs > 0 ? "font-semibold text-gray-700 dark:text-zinc-200" : undefined}>{text}</span>
+                                                    );
+                                                })()}
                                             </td>
                                             <td className="px-4 py-2.5">
                                                 <div className="flex items-center justify-end gap-2">
@@ -393,7 +404,7 @@ export function ProductPostingExecutiveWidget() {
                                                         variant="ghost"
                                                         size="icon"
                                                         className="h-8 w-8 rounded-full hover:bg-emerald-50 p-0 transition-all active:scale-90"
-                                                        onClick={() => setLocation("/pms/tasks")}
+                                                        onClick={() => setLocation(task.projectId ? `/pms/tasks?projectId=${encodeURIComponent(task.projectId)}` : "/pms/tasks")}
                                                     >
                                                         <Eye className="w-4 h-4 text-[#00a65a] dark:text-zinc-400" />
                                                     </Button>

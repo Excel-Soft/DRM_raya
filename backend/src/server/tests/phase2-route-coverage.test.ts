@@ -49,7 +49,7 @@ describe("Middleware attached to every changed target route (static source check
     { file: "gm-pool-routes.ts", needle: 'router.get("/gm-pool/pending-account-manager", requireGmSalesActionPermission(GM_SALES_ACTION_KEYS.GM_APPROVE_ACCOUNTS)', label: "GET pending-account-manager" },
     { file: "gm-pool-routes.ts", needle: 'router.get("/gm-pool/pending-sales-manager", requireGmSalesActionPermission(GM_SALES_ACTION_KEYS.GM_APPROVE_SALES_MANAGER)', label: "GET pending-sales-manager" },
     { file: "gm-pool-routes.ts", needle: 'router.get("/gm-pool/loan-admin-queue", requireGmSalesActionPermission(GM_SALES_ACTION_KEYS.GM_APPROVE_ADMIN)', label: "GET loan-admin-queue" },
-    { file: "gm-pool-routes.ts", needle: "AND created_by = $3", label: "request-update creator scope" },
+    { file: "gm-pool-routes.ts", needle: "AND created_by = $4", label: "request-update creator scope" },
     { file: "gm-pool-routes.ts", needle: "AND created_by = $4", label: "request-withdraw creator scope" },
     { file: "gm-pool-routes.ts", needle: "AND created_by = $2 RETURNING id", label: "DELETE /gm-pool/:id creator scope" },
     // gm-bv-pool-routes.ts / repository

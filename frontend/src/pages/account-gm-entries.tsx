@@ -17,6 +17,7 @@ import {
   Search, Monitor, UserCog, X, Users, CheckCircle, XCircle, Wallet, Landmark
 } from "lucide-react";
 import { useState, useMemo } from "react";
+import { useSessionState } from "@/hooks/use-session-state";
 import { useToast } from "@/hooks/use-toast";
 import { cn } from "@/lib/utils";
 import { apiRequest, apiRequestJson, queryClient, mutationRequest } from "@/lib/queryClient";
@@ -150,16 +151,17 @@ export default function AccountGmEntries() {
 
   // ── top tab: Home | Loan | Partial Payment
   type TopTab = "home" | "loan" | "partial";
-  const [topTab, setTopTab] = useState<TopTab>("home");
+  const [topTab, setTopTab] = useSessionState<TopTab>("account-gm-entries:tab", "home");
 
   // ── status filter — match effective statuses from backend
   type StatusFilter = "Approved" | "HOD Rejected" | "Account Rejected";
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>("Approved");
+  const [statusFilter, setStatusFilter] = useSessionState<StatusFilter>("account-gm-entries:status", "Approved");
 
   // ── Controls
-  const [searchQuery, setSearchQuery] = useState("");
-  const [pageSize, setPageSize] = useState(30);
-  const [currentPage, setCurrentPage] = useState(1);
+  // Kept when leaving the page and coming back (sessionStorage).
+  const [searchQuery, setSearchQuery] = useSessionState("account-gm-entries:search", "");
+  const [pageSize, setPageSize] = useSessionState("account-gm-entries:pageSize", 30);
+  const [currentPage, setCurrentPage] = useSessionState("account-gm-entries:page", 1);
 
   // ── Dialogs
   const [dialogOpen, setDialogOpen] = useState(false);

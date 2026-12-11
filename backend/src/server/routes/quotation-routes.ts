@@ -854,7 +854,7 @@ export function registerQuotationRoutes(app: Express) {
       const client = await pool.connect();
       let downstreamKind: DownstreamKind | null = null;
       try {
-        const revalid = await revalidateStoredQuotationEligibility(client, req.params.id);
+        const revalid = await revalidateStoredQuotationEligibility(client, req.params.id, { skipFollowup: true });
         if (!revalid.ok) {
           return res.status(409).json({ error: revalid.code, message: revalid.message });
         }
@@ -1229,7 +1229,7 @@ export function registerQuotationRoutes(app: Express) {
         const client = await pool.connect();
         let downstreamKind: DownstreamKind | null = null;
         try {
-          const revalid = await revalidateStoredQuotationEligibility(client, req.params.id);
+          const revalid = await revalidateStoredQuotationEligibility(client, req.params.id, { skipFollowup: true });
           if (!revalid.ok) return res.status(409).json({ error: revalid.code, message: revalid.message });
           downstreamKind = await resolveDownstreamKindForQuotation(client, req.params.id);
         } finally {

@@ -17,7 +17,6 @@ export const LEGACY_LINK_STATUS_SQL = `
     WHEN ${LEGACY_LINK_IS_REJECTED_SQL}
     THEN 'rejected'
     WHEN lower(btrim(coalesce(l.qa_status, ''))) IN ('approved', '1', 'yes')
-      OR lower(btrim(coalesce(l.verify, ''))) IN ('1', 'yes', 'verified')
     THEN 'approved'
     WHEN lower(btrim(coalesce(l.send_to_qa, ''))) IN ('1', 'yes') THEN 'pending_qa'
     ELSE 'unsent'
@@ -244,6 +243,13 @@ export async function fetchLegacyPpLinksSummary(mode: "qa" | "reject", limit = 2
       WHERE coalesce(nullif(btrim(l.link), ''), nullif(btrim(l.detail), '')) IS NOT NULL
       GROUP BY btrim(l.pro_id), btrim(l.user_id)
       ${havingClause}
+    ),
+    assign_links AS (
+      SELECT btrim(ta.pro_id) AS pro_id, btrim(ta.user_id) AS user_id,
+             max(NULLIF(regexp_replace(coalesce(ta.links, ''), '[^0-9]', '', 'g'), '')::bigint) AS required_qty
+        FROM legacy_archive.webxl_task_assign ta
+       WHERE btrim(ta.pro_id) IN (SELECT pro_id FROM link_stats)
+       GROUP BY 1, 2
     )
     SELECT
       ls.pro_id,
@@ -255,8 +261,10 @@ export async function fetchLegacyPpLinksSummary(mode: "qa" | "reject", limit = 2
       um.modern_id::uuid AS tasker_id,
       ls.approved_qty,
       ls.unsent_qty,
-      ls.rejected_qty
+      ls.rejected_qty,
+      coalesce(al.required_qty, 0) AS required_qty
     FROM link_stats ls
+    LEFT JOIN assign_links al ON al.pro_id = ls.pro_id AND al.user_id = ls.user_id
     INNER JOIN migration_meta.migration_legacy_ids pm
       ON pm.modern_table = 'projects' AND btrim(pm.legacy_id) = ls.pro_id
     INNER JOIN drm.projects p ON p.id = pm.modern_id::uuid
@@ -279,7 +287,7 @@ export async function fetchLegacyPpLinksSummary(mode: "qa" | "reject", limit = 2
     companyName: r.company_name,
     taskerId: r.tasker_id,
     taskerName: r.tasker_name,
-    requiredQty: 0,
+    requiredQty: Number(r.required_qty) || 0,
     approvedQty: r.approved_qty,
     unsentQty: r.unsent_qty,
     rejectedQty: r.rejected_qty,

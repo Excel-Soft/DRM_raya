@@ -1293,7 +1293,18 @@ router.get("/verification/super-hod-update-requests", async (req, res) => {
         ge.notes as "notes",
         ge.installments as "installments",
         ge.update_request_status as "updateRequestStatus",
+        ge.update_request_note as "updateRequestNote",
         ge.update_requested_at as "createdAt",
+        ge.created_at as "gmCreatedAt",
+        ge.package_price_usd as "packagePrice",
+        ge.final_order_usd as "finalOrderUsd",
+        COALESCE(ge.canonical_gm_type,
+          CASE WHEN ge.is_loan THEN 'LOAN' WHEN ge.is_partial_payment THEN 'PARTIAL' ELSE 'FULL' END) as "gmPaymentType",
+        ge.approval_status as "approvalStatus",
+        ge.hod_status as "hodStatus",
+        ge.account_manager_status as "accountManagerStatus",
+        ge.dropout as "dropout",
+        ge.extension as "extension",
         COALESCE(u.full_name, u.username, u.email) as "requestedBy"
       FROM drm.gm_entries ge
       LEFT JOIN drm.users u ON ge.update_requested_by = u.id
@@ -1325,7 +1336,7 @@ router.post("/verification/update-requests/:id/approve", async (req, res) => {
       [id, req.user.userId]
     );
     if (!result.rowCount) return res.status(404).json({ success: false, message: "No pending update request found" });
-    return res.json({ success: true, message: "Update request approved. Sales Executive can now delete this entry." });
+    return res.json({ success: true, message: "Update request marked done." });
   } catch (error) {
     console.error("Super HOD update-request approve error:", error);
     return res.status(500).json({ success: false, message: "Failed to approve update request" });

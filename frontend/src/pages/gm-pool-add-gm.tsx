@@ -24,6 +24,7 @@ import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, Command
 import { Textarea } from "@/components/ui/textarea";
 import { useLocation } from "wouter";
 import { cn } from "@/lib/utils";
+import { RichTextNoteEditor, noteHtmlToText } from "@/components/rich-text-note";
 
 type GmPoolRow = {
   id: string;
@@ -425,6 +426,8 @@ export default function GmPoolAddGm() {
   const [withdrawId, setWithdrawId] = useState<string | null>(null);
   const [withdrawReason, setWithdrawReason] = useState("");
   const [deleteId, setDeleteId] = useState<string | null>(null);
+  const [updateRequestRow, setUpdateRequestRow] = useState<any | null>(null);
+  const [updateRequestNote, setUpdateRequestNote] = useState("");
   const [paymentProof, setPaymentProof] = useState<File | null>(null);
   const [loanRows, setLoanRows] = useState<
     Array<{ dollar: string; pkrAmount: string; chequeNo: string; payDate: string }>
@@ -1014,8 +1017,41 @@ export default function GmPoolAddGm() {
     setEditRow(null);
   };
 
+  // Upload the Payment Screenshot chosen on the form to the saved GM.
+  const uploadPaymentProof = async (gmId: string, file: File): Promise<boolean> => {
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await fetch(`/api/gm-pool/${gmId}/payment-proof`, {
+        method: "POST",
+        headers: { ...getAuthHeader() },
+        credentials: "include",
+        body: fd,
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        toast({
+          title: "Screenshot not uploaded",
+          description: body?.error?.message || body?.message || body?.error || "GM was saved, but the screenshot upload failed. Please try again.",
+          variant: "destructive",
+        });
+        return false;
+      }
+      return true;
+    } catch {
+      toast({ title: "Screenshot not uploaded", description: "GM was saved, but the screenshot upload failed.", variant: "destructive" });
+      return false;
+    }
+  };
+
   const createMutation = useMutation({
-    mutationFn: async (payload: any) => mutationRequest("POST", "/api/gm", payload),
+    mutationFn: async (payload: any) => {
+      const file = paymentProof;
+      const data: any = await mutationRequest("POST", "/api/gm", payload);
+      const gmId = data?.gm?.id || data?.data?.gm?.id || data?.id;
+      if (file && gmId) await uploadPaymentProof(String(gmId), file);
+      return data;
+    },
     onSuccess: () => {
       toast({ title: "GM entry created" });
       resetAddGmForm();
@@ -1185,11 +1221,14 @@ export default function GmPoolAddGm() {
 
   const editMutation = useMutation({
     mutationFn: async (payload: { id: string; body: any }) => {
-      return mutationRequest<{ success: boolean; resubmitted?: boolean; message?: string }>(
+      const file = paymentProof;
+      const data = await mutationRequest<{ success: boolean; resubmitted?: boolean; message?: string }>(
         "PATCH",
         `/api/gm-pool/${payload.id}`,
         payload.body,
       );
+      if (file) await uploadPaymentProof(payload.id, file);
+      return data;
     },
     onSuccess: (data) => {
       toast({
@@ -1210,7 +1249,7 @@ export default function GmPoolAddGm() {
   });
 
   const updateRequestMutation = useMutation({
-    mutationFn: async (id: string) => {
+    mutationFn: async ({ id, note }: { id: string; note: string }) => {
       const token = sessionStorage.getItem("token");
       const res = await fetch(`/api/gm-pool/${id}/request-update`, {
         method: "POST",
@@ -1219,6 +1258,7 @@ export default function GmPoolAddGm() {
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         credentials: "include",
+        body: JSON.stringify({ note }),
       });
       const text = await res.text();
       let data: any;
@@ -1228,6 +1268,8 @@ export default function GmPoolAddGm() {
     },
     onSuccess: () => {
       toast({ title: "Request Sent!", description: "Update request sent to Super HOD for approval." });
+      setUpdateRequestRow(null);
+      setUpdateRequestNote("");
       queryClient.invalidateQueries({ queryKey: ["/api/gm-pool"] });
     },
     onError: (err: any) => {
@@ -1589,7 +1631,7 @@ export default function GmPoolAddGm() {
                   <Label>Payment Screenshot</Label>
                   <Input
                     type="file"
-                    accept="image/*,.pdf"
+                    accept="image/png,image/jpeg,image/webp,.jfif"
                     onChange={(e) => {
                       const file = e.target.files?.[0];
                       setPaymentProof(file ?? null);
@@ -2040,8 +2082,14 @@ export default function GmPoolAddGm() {
                         "Pay Date",
                         "Update Request",
                         "Action",
-                      ].map((col) => (
-                        <TableHead key={col} className="whitespace-nowrap">
+                      ].map((col, i) => (
+                        <TableHead
+                          key={col}
+                          className={cn(
+                            "whitespace-nowrap",
+                            i === 0 && "sticky left-0 z-20 bg-white dark:bg-zinc-950 shadow-[1px_0_0_0_rgb(226,232,240)] dark:shadow-[1px_0_0_0_rgb(39,39,42)]",
+                          )}
+                        >
                           {col}
                         </TableHead>
                       ))}
@@ -2057,7 +2105,7 @@ export default function GmPoolAddGm() {
                     ) : (
                       displayedRows.map((row) => (
                         <TableRow key={row.id}>
-                          <TableCell className="font-mono text-xs font-semibold text-emerald-700 dark:text-emerald-400 whitespace-nowrap bg-emerald-50/30 dark:bg-emerald-950/30">
+                          <TableCell className="sticky left-0 z-10 font-mono text-xs font-semibold text-emerald-700 dark:text-emerald-400 whitespace-nowrap bg-[#f6fbf8] dark:bg-[#0b1a13] shadow-[1px_0_0_0_rgb(226,232,240)] dark:shadow-[1px_0_0_0_rgb(39,39,42)]">
                             {row.drmId || (row.id || "").slice(0, 8)}
                           </TableCell>
                           <TableCell>{row.memberId || "-"}</TableCell>
@@ -2196,10 +2244,19 @@ export default function GmPoolAddGm() {
 
                                 // Business Rule (applies to every role, including Admin/Super HOD):
                                 // Once a GM is submitted, Edit is hidden automatically. It ONLY
-                                // reappears if HOD/Super HOD rejects the GM (as "Resubmit to HOD"),
-                                // if a withdrawal request was approved, or if an update request was
-                                // approved.
-                                const canEdit = isRejected || isWithdrawnReset || row.updateRequestStatus === "super_hod_approved";
+                                // reappears if HOD/Super HOD rejects the GM (as "Resubmit to HOD")
+                                // or if a withdrawal request was approved. Changes to an approved GM
+                                // go through "Request Update": the user writes the changes in a
+                                // modal and the Super HOD applies them — the user never gets the
+                                // edit form for it.
+                                // The user sees the HOD badge: once it says "HOD Approved", the pencil
+                                // is always "Request Update" (modal, Super HOD applies the change),
+                                // even if a later step (account) rejected it. The edit form is only
+                                // for entries the HOD itself has not approved (HOD rejected) or a
+                                // withdrawn-and-reset entry.
+                                const hodShowsApproved = hodTone === "ok" && status !== "rejected_by_hod";
+                                const canEdit = !hodShowsApproved && (isRejected || isWithdrawnReset);
+                                const canRequestUpdate = hodShowsApproved && !isWithdrawnReset;
 
                                 // Editing a HOD-rejected entry (or a withdrawn-and-reset one) resubmits
                                 // it straight back to the HOD queue (server resets approval_status to
@@ -2209,14 +2266,24 @@ export default function GmPoolAddGm() {
 
                                 return (
                                   <div className="flex items-center gap-1.5 flex-wrap">
-                                    {/* Direct Edit (Pencil) */}
-                                    {canEdit && (
+                                    {/* Pencil: edit form (HOD rejected) or Request Update modal */}
+                                    {canEdit ? (
                                       <ActionIcon
                                         icon={Pencil}
                                         label={isHodRejected ? "Resubmit to HOD" : "Edit Entry"}
                                         onClick={() => handleOpenEdit(row)}
                                       />
-                                    )}
+                                    ) : canRequestUpdate && row.updateRequestStatus === "pending_super_hod" ? (
+                                      <span className="text-xs text-amber-600 font-bold bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
+                                        Pending Super HOD
+                                      </span>
+                                    ) : canRequestUpdate ? (
+                                      <ActionIcon
+                                        icon={Pencil}
+                                        label="Request Update"
+                                        onClick={() => { setUpdateRequestNote(""); setUpdateRequestRow(row); }}
+                                      />
+                                    ) : null}
 
                                     {/* Withdraw (Arrow): only once HOD has actually acted on the
                                         entry — approved or rejected — not while still pending. */}
@@ -2232,23 +2299,12 @@ export default function GmPoolAddGm() {
                                         first decision (plain "HOD Pending") — only reappears once the
                                         HOD has rejected the entry (or via the withdrawn-reset / update-
                                         request-approved flows, which already carried this behavior). */}
-                                    {!isHodApproved && (isRejected || isWithdrawnReset || row.updateRequestStatus === "super_hod_approved") && !(row.withdrawalStatus === "approved" && String(row.accountManagerStatus || "").toLowerCase() === "approved") ? (
+                                    {!isHodApproved && (isRejected || isWithdrawnReset) && !(row.withdrawalStatus === "approved" && String(row.accountManagerStatus || "").toLowerCase() === "approved") ? (
                                       <ActionIcon
                                         icon={Trash2}
                                         label="Delete Entry"
                                         onClick={() => setDeleteId(row.id)}
                                         variant="danger"
-                                      />
-                                    ) : row.updateRequestStatus === "pending_super_hod" ? (
-                                      <span className="text-xs text-amber-600 font-bold bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
-                                        Pending Super HOD
-                                      </span>
-                                    ) : isApproved && row.updateRequestStatus !== "super_hod_approved" ? (
-                                      <ActionIcon
-                                        icon={Pencil}
-                                        label="Request Update"
-                                        onClick={() => updateRequestMutation.mutate(row.id)}
-                                        variant="info"
                                       />
                                     ) : null}
                                   </div>
@@ -2358,6 +2414,45 @@ export default function GmPoolAddGm() {
       </Dialog>
 
       {/* Delete Confirmation */}
+      <Dialog
+        open={!!updateRequestRow}
+        onOpenChange={(open) => { if (!open && !updateRequestMutation.isPending) { setUpdateRequestRow(null); setUpdateRequestNote(""); } }}
+      >
+        <DialogContent className="max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>Request GM Update</DialogTitle>
+            <DialogDescription>
+              {updateRequestRow ? `${updateRequestRow.drmId || ""} — ${updateRequestRow.company || updateRequestRow.customerName || ""}` : ""}
+              <br />
+              Write exactly what needs to change (field, old value, new value, reason). The Super HOD will make the change based on this.
+            </DialogDescription>
+          </DialogHeader>
+          {updateRequestRow && (
+            <RichTextNoteEditor
+              key={updateRequestRow.id}
+              onChange={setUpdateRequestNote}
+              placeholder="e.g. Customer Dollar 1071.43 → 1106.14 because..."
+              minHeight={220}
+            />
+          )}
+          <DialogFooter>
+            <Button
+              variant="outline"
+              disabled={updateRequestMutation.isPending}
+              onClick={() => { setUpdateRequestRow(null); setUpdateRequestNote(""); }}
+            >
+              Cancel
+            </Button>
+            <Button
+              disabled={updateRequestMutation.isPending || !noteHtmlToText(updateRequestNote)}
+              onClick={() => updateRequestRow && updateRequestMutation.mutate({ id: updateRequestRow.id, note: updateRequestNote })}
+            >
+              {updateRequestMutation.isPending ? "Sending..." : "Send to Super HOD"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={!!deleteId} onOpenChange={(open) => !open && setDeleteId(null)}>
         <DialogContent className="max-w-md">
           <DialogHeader>

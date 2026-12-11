@@ -22,6 +22,7 @@ import {
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequestJson } from "@/lib/queryClient";
+import { ProjectDocsButton } from "@/components/project-docs-button";
 import { assertAllTaskLinksUnique, validateUniqueTaskLinks } from "@/lib/task-link-utils";
 
 // Same "links inside task.notes" parsing already used inline in the Working
@@ -52,7 +53,12 @@ function extractProvidedLinks(task: any): string[] {
 // available (e.g. legacy tasks where the manager pasted an actual URL into
 // the Links field instead of a count) — callers should hide the raw
 // description tail from the executive either way rather than show it.
+const SHOW_OVERTIME_BUTTON = false;
+
 function getRequiredLinksCount(task: any): number | null {
+    // Backend-resolved total (also covers old-DRM tasks, whose total is the task name, e.g. "200 products").
+    const resolved = Number(task?.requiredLinks);
+    if (Number.isFinite(resolved) && resolved > 0) return resolved;
     try {
         if (task?.notes) {
             const n = Number(JSON.parse(task.notes)?.links);
@@ -119,7 +125,10 @@ export default function PmsTasks() {
     const [selectedProjectId, setSelectedProjectId] = useState<string | null>(() =>
         new URLSearchParams(window.location.search).get("projectId")
     );
-    const [isDetailsModalOpen, setIsDetailsModalOpen] = useState(false);
+    // Opened from a dashboard eye button with ?projectId=… → show that project's tasks directly.
+    const [isDetailsModalOpen, setIsDetailsModalOpen] = useState<boolean>(() =>
+        !!new URLSearchParams(window.location.search).get("projectId")
+    );
     const [filesModalTask, setFilesModalTask] = useState<any>(null);
     const [finishingTaskId, setFinishingTaskId] = useState<string | null>(null);
     const [rejectionDetailTask, setRejectionDetailTask] = useState<any>(null);
@@ -411,12 +420,7 @@ export default function PmsTasks() {
     // sent via AddLinksModal — 0 required means no restriction (older tasks
     // assigned before this field existed, or a manager who left it blank).
     const finishingTask = displayTasks.find((t: any) => t.id === finishingTaskId);
-    const requiredLinksCount = (() => {
-        try {
-            const n = finishingTask?.notes ? Number(JSON.parse(finishingTask.notes)?.links) : 0;
-            return Number.isFinite(n) && n > 0 ? n : 0;
-        } catch { return 0; }
-    })();
+    const requiredLinksCount = getRequiredLinksCount(finishingTask) ?? 0;
     const submittedLinksCountForFinishingTask = (finishingTaskFilesRes?.data || []).filter((f) => !f.fileUrl && f.description).length;
     const linksRequirementMet = !isProductPostingExecutive || requiredLinksCount === 0 || submittedLinksCountForFinishingTask >= requiredLinksCount;
 
@@ -614,6 +618,8 @@ export default function PmsTasks() {
                                             </span>
                                         </TableCell>
                                         <TableCell className="px-4 py-4 text-center">
+                                            <div className="flex items-center justify-center gap-1">
+                                            <ProjectDocsButton projectId={row.id} title={row.company} />
                                             <Button
                                                 variant="ghost"
                                                 className="h-8 w-8 p-0 hover:bg-slate-100 rounded-full dark:hover:bg-zinc-800"
@@ -624,6 +630,7 @@ export default function PmsTasks() {
                                             >
                                                 <Eye className="h-4 w-4 text-emerald-500" />
                                             </Button>
+                                            </div>
                                         </TableCell>
                                     </TableRow>
                                 ))
@@ -648,7 +655,10 @@ export default function PmsTasks() {
                                         <div className="text-[11px] text-gray-500 dark:text-zinc-500 mb-1 line-clamp-1">{row.project}</div>
                                         <div className="flex justify-between items-center text-[10px] text-gray-400">
                                             <span className="font-medium text-emerald-600">{row.assign || "Not Assigned"}</span>
-                                            <span>Docs: {row.docUploaded ? "Yes" : "No"}</span>
+                                            <span className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                                                Docs: {row.docUploaded ? "Yes" : "No"}
+                                                <ProjectDocsButton projectId={row.id} title={row.company} className="h-6 px-1.5 text-[10px] gap-1" />
+                                            </span>
                                         </div>
                                     </div>
                                 ))}
@@ -1004,8 +1014,8 @@ export default function PmsTasks() {
                                                                     </span>
                                                                 )}
 
-                                                                {/* Overtime Button */}
-                                                                {task.status !== 'Completed' && task.status !== 'READY_FOR_QA' && (
+                                                                {/* Overtime Button — hidden for now (per instruction); flip SHOW_OVERTIME_BUTTON to bring it back. */}
+                                                                {SHOW_OVERTIME_BUTTON && task.status !== 'Completed' && task.status !== 'READY_FOR_QA' && (
                                                                     <button
                                                                         onClick={() => {
                                                                             setOvertimeTaskId(task.id);
@@ -1353,8 +1363,13 @@ function AddLinksModal({ task, onClose }: { task: any; onClose: () => void }) {
     // until the manager reviews it. Blocked / ToDo / InProgress (rework after
     // Manager, QA, or VM rejection) stays editable so the executive can fix links.
     const isLocked = task.status === "READY_FOR_QA" || task.status === "Completed";
-    const canEditExisting = !isLocked && submittedLinks.length > 0;
+    // Rework = the task came back (manager/QA rejected it, or a link was rejected): then every
+    // submitted link is shown for editing. Otherwise links already sent stay hidden — only the
+    // counts show, and the executive just adds the next ones.
+    const isRework = task.status === "Blocked" || submittedLinks.some((f) => f.qaStatus === "rejected");
+    const canEditExisting = !isLocked && submittedLinks.length > 0 && isRework;
     const requiredCount = getRequiredLinksCount(task);
+    const remainingCount = requiredCount !== null ? Math.max(0, requiredCount - submittedLinks.length) : null;
     const requirementMet = requiredCount !== null && submittedLinks.length >= requiredCount;
     const canAddMore = !isLocked && !requirementMet;
     const hasEditChanges = submittedLinks.some(
@@ -1369,7 +1384,24 @@ function AddLinksModal({ task, onClose }: { task: any; onClose: () => void }) {
                 </div>
 
                 <div className="p-8 space-y-6 bg-white overflow-y-auto dark:bg-zinc-900">
-                    <div>
+                    {requiredCount !== null && (
+                        <div className="grid grid-cols-3 gap-3">
+                            <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-center dark:border-zinc-700 dark:bg-zinc-800">
+                                <div className="text-[11px] font-bold uppercase tracking-wide text-slate-500">Total Links</div>
+                                <div className="text-[22px] font-extrabold text-slate-800 dark:text-zinc-100">{requiredCount}</div>
+                            </div>
+                            <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-center dark:border-emerald-900 dark:bg-emerald-950/30">
+                                <div className="text-[11px] font-bold uppercase tracking-wide text-emerald-700">Submitted</div>
+                                <div className="text-[22px] font-extrabold text-emerald-700">{submittedLinks.length}</div>
+                            </div>
+                            <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-center dark:border-amber-900 dark:bg-amber-950/30">
+                                <div className="text-[11px] font-bold uppercase tracking-wide text-amber-700">Remaining</div>
+                                <div className="text-[22px] font-extrabold text-amber-700">{remainingCount}</div>
+                            </div>
+                        </div>
+                    )}
+
+                    <div className={requiredCount !== null ? "hidden" : undefined}>
                         <h3 className="text-[13px] font-bold text-gray-700 dark:text-zinc-300 mb-2">Required Links</h3>
                         {getRequiredLinksCount(task) === null ? (
                             <p className="text-[13px] text-gray-400">No link requirement set by the manager.</p>
@@ -1422,21 +1454,7 @@ function AddLinksModal({ task, onClose }: { task: any; onClose: () => void }) {
                                             </div>
                                         ))}
                                     </div>
-                                ) : (
-                                    <div className="space-y-1">
-                                        {submittedLinks.map((f) => (
-                                            <a
-                                                key={f.id}
-                                                href={(f.description || "").startsWith("http") ? f.description! : `https://${f.description}`}
-                                                target="_blank"
-                                                rel="noopener noreferrer"
-                                                className="block text-[13px] text-emerald-600 hover:text-emerald-800 underline truncate"
-                                            >
-                                                {f.description}
-                                            </a>
-                                        ))}
-                                    </div>
-                                )}
+                                ) : null}
                             </>
                         )}
                     </div>

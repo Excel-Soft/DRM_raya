@@ -53,6 +53,7 @@ import {
   updateTaskTemplateSchema,
 } from "@shared/schema";
 import { z } from "zod";
+import { requiredLinksForTask } from "../utils/task-link-utils";
 
 /**
  * Collect every role identifier carried on the authenticated user, normalised
@@ -2733,6 +2734,7 @@ function getPeriodRange(periodRaw: string) {
         [projectId],
       );
       const legacyProId = map.rows[0]?.legacy_id;
+      for (const r of rows as any[]) r.requiredLinks = requiredLinksForTask(r.notes, r.title);
       if (!legacyProId) {
         return res.json(rows);
       }
@@ -2827,6 +2829,7 @@ function getPeriodRange(periodRaw: string) {
       );
 
       const merged = [...rows, ...legacy.rows];
+      for (const r of merged as any[]) r.requiredLinks = requiredLinksForTask(r.notes, r.title);
       merged.sort(
         (a, b) =>
           new Date(String(b.createdAt)).getTime() - new Date(String(a.createdAt)).getTime(),

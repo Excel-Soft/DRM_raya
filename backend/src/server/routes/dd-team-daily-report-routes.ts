@@ -17,6 +17,7 @@ import { notifyTaskAssignee } from "../utils/task-notifications";
 function periodStart(period: string): Date {
   const pk = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Karachi" }));
   pk.setHours(0, 0, 0, 0);
+  if (period === "yesterday") pk.setDate(pk.getDate() - 1);
   if (period === "week") pk.setDate(pk.getDate() - ((pk.getDay() + 6) % 7));
   if (period === "month") pk.setDate(1);
   return pk;
@@ -54,9 +55,20 @@ export function registerDdTeamDailyReportRoutes(app: Express) {
     try {
       if (!req.user) return res.status(401).json({ error: "Not authenticated" });
       const dep = /^\d+$/.test(String(req.query.dep || "")) ? String(req.query.dep) : "10";
-      const period = ["today", "week", "month"].includes(String(req.query.period)) ? String(req.query.period) : "today";
-      const start = periodStart(period);
+      // today | yesterday | week | month | live (old DRM: Daily / Yesterday / Weekly / Live)
+      const requested = String(req.query.period || "today");
+      const period = ["today", "yesterday", "week", "month", "live"].includes(requested) ? requested : "today";
+      const isLive = period === "live";
+      const dayLike = period === "today" || period === "yesterday" || isLive;
+      const start = periodStart(isLive ? "today" : period);
       const startYmd = ymd(start);
+      // Yesterday is one closed day: [yesterday, today).
+      const endYmd = period === "yesterday" ? ymd(periodStart("today")) : null;
+      // Old PP (role 35) Daily / Yesterday report listed tasks WORKED that day (last_update),
+      // every other case lists tasks ASSIGNED in the period (assign_date).
+      const byLastUpdate = dep === "9" && dayLike;
+      const legacyDate = byLastUpdate ? "coalesce(nullif(btrim(a.last_update), ''), a.assign_date)" : "a.assign_date";
+      const modernDate = byLastUpdate ? "t.updated_at" : "t.created_at";
 
       const { rows } = await pool.query(
         `WITH dep_svc AS MATERIALIZED (
@@ -76,7 +88,8 @@ export function registerDdTeamDailyReportRoutes(app: Express) {
              JOIN dep_svc sv ON sv.name = btrim(cp.project)
              LEFT JOIN legacy_archive.webxl_tasks_list tl ON tl._legacy_pk = btrim(a.task_id)
              JOIN migration_meta.migration_legacy_ids mli ON mli.entity_type = 'user' AND mli.legacy_id = btrim(a.user_id)
-            WHERE left(coalesce(a.assign_date, ''), 10) >= $2
+            WHERE left(coalesce(${legacyDate}, ''), 10) >= $2
+              AND ($3::text IS NULL OR left(coalesce(${legacyDate}, ''), 10) < $3::text)
          ),
          modern AS (
            SELECT t.id::text AS task_id, t.assigned_to_user_id::text AS user_id, COALESCE(p.customer_id, inv.customer_id)::text AS com_key,
@@ -92,19 +105,23 @@ export function registerDdTeamDailyReportRoutes(app: Express) {
              LEFT JOIN drm.product_posting_invoices inv ON inv.id = p.invoice_id
              LEFT JOIN drm.customers cu ON cu.id = COALESCE(p.customer_id, inv.customer_id)
             WHERE coalesce(t.is_deleted, false) = false AND t.assigned_to_user_id IS NOT NULL
-              AND t.created_at >= $2::date
+              AND ${modernDate} >= $2::date
+              AND ($3::date IS NULL OR ${modernDate} < $3::date)
               AND ($1 <> '10' OR ${sqlDepartmentFamilyIn("p.department_type", "dnd")})
               AND ($1 <> '9' OR ${sqlDepartmentFamilyIn("p.department_type", "product_posting")})
               AND $1 IN ('9', '10')
          ),
          all_tasks AS (SELECT *, 'legacy' AS src FROM legacy UNION ALL SELECT *, 'new' AS src FROM modern)
          SELECT at2.*, COALESCE(u.full_name, u.name, u.username) AS user_name,
-                att.check_in
+                att.check_in,
+                (SELECT min(la.created_at) FROM drm.login_audit la
+                  WHERE la.user_id::text = at2.user_id AND la.event = 'login_success'
+                    AND (la.created_at AT TIME ZONE 'Asia/Karachi')::date = (now() AT TIME ZONE 'Asia/Karachi')::date) AS first_login
            FROM all_tasks at2
            LEFT JOIN drm.users u ON u.id::text = at2.user_id
            LEFT JOIN drm.attendance att ON att.user_id::text = at2.user_id AND att.date::date = current_date
           ORDER BY user_name, at2.at`,
-        [dep, startYmd],
+        [dep, startYmd, endYmd],
       );
 
       const now = new Date();
@@ -120,16 +137,20 @@ export function registerDdTeamDailyReportRoutes(app: Express) {
       let totalTaskMin = 0;
       let totalFreeMin = 0;
       const people = Array.from(byUser.entries()).map(([userId, tasks]) => {
-        const checkIn: Date | null = tasks[0].check_in ? new Date(tasks[0].check_in) : null;
+        // Login time: attendance check-in, else the first successful app login today (old DRM: webxl_login).
+        const checkIn: Date | null = tasks[0].check_in ? new Date(tasks[0].check_in)
+          : tasks[0].first_login ? new Date(tasks[0].first_login) : null;
         let loginMin = SHIFT_START_MIN;
         if (checkIn) {
           const pk = new Date(checkIn.toLocaleString("en-US", { timeZone: "Asia/Karachi" }));
           loginMin = Math.max(SHIFT_START_MIN, pk.getHours() * 60 + pk.getMinutes());
         }
         // Today: time since login (or 09:00) capped at the shift; a week / month: full shifts per working day.
-        const worked = period === "today"
+        const worked = period === "today" || isLive
           ? (checkIn ? Math.min(Math.max(0, nowMin - loginMin), WORK_MINUTES) : 0)
-          : workingDaysSince(start) * WORK_MINUTES;
+          : period === "yesterday"
+            ? WORK_MINUTES
+            : workingDaysSince(start) * WORK_MINUTES;
         const spent = tasks.reduce((s, t) => s + (t.src === "new" ? Number(t.total_spent) || 0 : durMinutes(t.total_spent)), 0);
         const free = Math.max(0, worked - spent);
         const taskMin = tasks.reduce((s, t) => s + (Number(t.task_min) || 0), 0);
@@ -139,7 +160,7 @@ export function registerDdTeamDailyReportRoutes(app: Express) {
         return {
           userId,
           name: tasks[0].user_name || "Unknown",
-          loginTime: period === "today" && checkIn ? checkIn.toLocaleTimeString("en-US", { timeZone: "Asia/Karachi", hour: "2-digit", minute: "2-digit" }) : null,
+          loginTime: (period === "today" || isLive) && checkIn ? checkIn.toLocaleTimeString("en-US", { timeZone: "Asia/Karachi", hour: "2-digit", minute: "2-digit" }) : null,
           freeTime: hhmm(free),
           companies: new Set(tasks.map((t) => t.com_key || t.company)).size,
           projects: new Set(tasks.map((t) => t.project)).size,
@@ -160,6 +181,43 @@ export function registerDdTeamDailyReportRoutes(app: Express) {
           })),
         };
       });
+
+      if (isLive) {
+        // Live: every team member who has marked attendance today — free time, login time, shift hours.
+        const teamKey = dep === "9" ? "product_posting_manager" : "dd_manager";
+        const teamIds = await listDepartmentTeamIds(DEPARTMENT_TEAM_ROLES[teamKey]);
+        const { rows: present } = await pool.query(
+          `SELECT u.id::text AS id, COALESCE(u.full_name, u.name, u.username) AS name, min(la.created_at) AS check_in
+             FROM drm.users u
+             JOIN drm.login_audit la ON la.user_id = u.id AND la.event = 'login_success'
+              AND (la.created_at AT TIME ZONE 'Asia/Karachi')::date = (now() AT TIME ZONE 'Asia/Karachi')::date
+            WHERE u.id::text = ANY($1::text[])
+            GROUP BY u.id, u.full_name, u.name, u.username
+            ORDER BY 2`,
+          [teamIds],
+        );
+        const byId = new Map(people.map((p) => [p.userId, p]));
+        let liveFree = 0;
+        const live = present.map((r: any) => {
+          const p = byId.get(r.id);
+          const checkIn = new Date(r.check_in);
+          const pk = new Date(checkIn.toLocaleString("en-US", { timeZone: "Asia/Karachi" }));
+          const loginMin = Math.max(SHIFT_START_MIN, pk.getHours() * 60 + pk.getMinutes());
+          const worked = Math.min(Math.max(0, nowMin - loginMin), WORK_MINUTES);
+          const spent = p ? byUser.get(r.id)!.reduce((sm, t) => sm + (t.src === "new" ? Number(t.total_spent) || 0 : durMinutes(t.total_spent)), 0) : 0;
+          const free = Math.max(0, worked - spent);
+          liveFree += free;
+          return {
+            userId: r.id,
+            name: r.name || "Unknown",
+            freeTime: hhmm(free),
+            loginTime: checkIn.toLocaleTimeString("en-US", { timeZone: "Asia/Karachi", hour: "2-digit", minute: "2-digit" }),
+            workHours: hhmm(WORK_MINUTES),
+            tasks: p ? p.tasks.length : 0,
+          };
+        });
+        return res.json({ period, from: startYmd, totalTaskTime: hhmm(totalTaskMin), totalFree: hhmm(liveFree), people: [], live });
+      }
 
       res.json({ period, from: startYmd, totalTaskTime: hhmm(totalTaskMin), totalFree: hhmm(totalFreeMin), people });
     } catch (error) {

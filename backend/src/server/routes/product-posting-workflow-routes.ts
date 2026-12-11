@@ -711,8 +711,10 @@ const UUID_RX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
  * Per project: its creation date, and the invoice it was made from with the product quantity.
  * New projects use their own product_posting_invoices row. Old-DRM projects have no invoice id, so
  * (as in old DRM) the invoice is the latest one of the same company whose item is the project's
- * service, created before the project. Old posting invoices usually keep the product count in the
- * detail ("product posting 300 per month") with qty 1, so that number wins over unit_price x qty.
+ * service, created before the project. A qty above 1 is the product count. Otherwise old posting
+ * invoices keep the count in the detail ("product posting 300 per month") with qty 1, so that number
+ * wins over unit_price x qty. The detail text is often a stale template ("200 per month" on a
+ * qty-500 invoice), so it must never override a real qty.
  * legacy_archive is read only.
  */
 async function fetchPpQueueInvoiceInfo(projectIds: string[]): Promise<Map<string, PpQueueInvoiceInfo>> {
@@ -751,6 +753,7 @@ async function fetchPpQueueInvoiceInfo(projectIds: string[]): Promise<Map<string
                  )
                  SELECT pr.pro, m.invoice_id, m.inv_date,
                         coalesce(
+                          CASE WHEN m.qty ~ '^[0-9]+$' AND m.qty::int > 1 THEN m.qty::int END,
                           substring(m.detail from '(?i)posting\\s*([0-9]+)')::int,
                           CASE WHEN m.unit_price ~ '^[0-9]+([.][0-9]+)?$' AND m.qty ~ '^[0-9]+$'
                                THEN round(m.unit_price::numeric * m.qty::numeric)::int END,
@@ -895,7 +898,40 @@ router.get("/manager/queue", async (req: any, res: any) => {
             console.error("PP manager queue invoice info failed (non-fatal):", infoErr);
         }
 
-        // Tabs: pending (sales submitted, manager not verified) / approved (verified, no open work) /
+        // "Approved" = verified by the manager but NEVER assigned to anyone yet. A project that
+        // ever had a task (new app drm.tasks, or old DRM webxl_task_assign) has left Approved and
+        // lives in PMS from then on. Two set-based lookups (no per-row subqueries on legacy).
+        const everAssigned = new Set<string>();
+        try {
+            const ids = merged.map((d: any) => String(d?.project?.id || "")).filter(Boolean);
+            const proIds = Array.from(new Set(merged.map((d: any) => String(d?.project?.projectNumber || "").trim()).filter(Boolean)));
+            const [modernT, legacyT] = await Promise.all([
+                ids.length
+                    ? pool.query(
+                        `SELECT DISTINCT t.project_id::text AS id FROM drm.tasks t
+                          WHERE t.project_id::text = ANY($1::text[]) AND coalesce(t.is_deleted, false) = false`,
+                        [ids],
+                    )
+                    : Promise.resolve({ rows: [] as any[] }),
+                proIds.length
+                    ? pool.query(
+                        `SELECT DISTINCT btrim(a.pro_id) AS pro_id FROM legacy_archive.webxl_task_assign a
+                          WHERE a._source_table = 'webxl_task_assign' AND btrim(a.pro_id) = ANY($1::text[])`,
+                        [proIds],
+                    )
+                    : Promise.resolve({ rows: [] as any[] }),
+            ]);
+            const legacyPro = new Set(legacyT.rows.map((r: any) => String(r.pro_id)));
+            for (const r of modernT.rows) everAssigned.add(String(r.id));
+            for (const d of merged as any[]) {
+                const pn = String(d?.project?.projectNumber || "").trim();
+                if (pn && legacyPro.has(pn)) everAssigned.add(String(d.project.id));
+            }
+        } catch (assignErr) {
+            console.error("PP manager queue assigned lookup failed (non-fatal):", assignErr);
+        }
+
+        // Tabs: pending (sales submitted, manager not verified) / approved (verified, never assigned) /
         // assigned (open executive work). Delay = open work due within 3 days or already overdue.
         const delayCutoff = Date.now() + 3 * 24 * 60 * 60 * 1000;
         for (const d of merged) {
@@ -909,6 +945,8 @@ router.get("/manager/queue", async (req: any, res: any) => {
             else if (phase === "RETURNED_FOR_CHANGE") bucket = "pending";
             else if (PP_PENDING_PHASES.has(phase)) bucket = hasDocs ? "pending" : null;
             else bucket = "approved";
+            // Already assigned once (work done/closed) -> no longer "Approved"; it is in PMS now.
+            if (bucket === "approved" && everAssigned.has(String(d?.project?.id || ""))) bucket = null;
             d.bucket = bucket;
             const due = d.dueAt ? new Date(d.dueAt).getTime() : NaN;
             d.isDelay = bucket === "assigned" && Number.isFinite(due) && due <= delayCutoff;

@@ -1175,8 +1175,8 @@ export function registerSalesRoutes(app: Express) {
       const r = (userObj.role || (Array.isArray(userObj.roles) ? userObj.roles.join(" ") : "")).toLowerCase();
       const isManagerial = r.includes("admin") || r.includes("super_hod") || r.includes("hod") || r.includes("account");
 
-      const whereSqlPPI = isManagerial ? "" : "WHERE p.sales_exec_id::text = $1";
-      const whereSqlInv = isManagerial ? "" : "WHERE i.created_by_user_id::text = $1";
+      const whereSqlPPI = isManagerial ? "WHERE p.is_deleted = false" : "WHERE p.is_deleted = false AND p.sales_exec_id::text = $1";
+      const whereSqlInv = isManagerial ? "WHERE i.is_deleted = false" : "WHERE i.is_deleted = false AND i.created_by_user_id::text = $1";
       const params = isManagerial ? [] : [req.user.userId];
 
       const { rows } = await pool.query(`
@@ -1237,6 +1237,51 @@ export function registerSalesRoutes(app: Express) {
     } catch (error) {
       console.error("Error fetching invoice pool:", error);
       res.status(500).json({ error: "Failed to fetch invoice pool" });
+    }
+  });
+
+  // DELETE /api/sales/invoice-pool/:id — soft-delete a REJECTED invoice
+  // (Rejected tab only). The owner (creator / sales exec) or a managerial role
+  // may delete; the row is kept with is_deleted = true and hidden from the pool.
+  app.delete("/api/sales/invoice-pool/:id", async (req, res) => {
+    try {
+      if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+      const userObj = req.user as any;
+      const r = (userObj.role || (Array.isArray(userObj.roles) ? userObj.roles.join(" ") : "")).toLowerCase();
+      const isManagerial = r.includes("admin") || r.includes("super_hod") || r.includes("hod") || r.includes("account");
+      const id = String(req.params.id);
+      const uid = String(req.user.userId);
+
+      const ppi = await pool.query(
+        `SELECT id, status::text AS status, sales_exec_id::text AS owner, invoice_number
+           FROM drm.product_posting_invoices WHERE id::text = $1 AND is_deleted = false`,
+        [id],
+      );
+      const inv = ppi.rows[0] ? null : (await pool.query(
+        `SELECT id, status::text AS status, created_by_user_id::text AS owner, invoice_number
+           FROM drm.invoices WHERE id::text = $1 AND is_deleted = false`,
+        [id],
+      )).rows[0];
+      const row = ppi.rows[0] || inv;
+      if (!row) return res.status(404).json({ error: "Invoice not found" });
+      if (!isManagerial && row.owner !== uid) {
+        return res.status(403).json({ error: "You can only delete your own invoices" });
+      }
+      const status = String(row.status || "");
+      const isRejected = /reject/i.test(status) || status === "Cancelled";
+      if (!isRejected) {
+        return res.status(409).json({ error: "Only rejected invoices can be deleted" });
+      }
+      const table = ppi.rows[0] ? "drm.product_posting_invoices" : "drm.invoices";
+      await pool.query(
+        `UPDATE ${table} SET is_deleted = true, deleted_at = now(), deleted_by = $2 WHERE id::text = $1 AND is_deleted = false`,
+        [id, uid],
+      );
+      console.log(`[invoice-pool] soft-deleted rejected invoice ${row.invoice_number} (${table}) by ${uid}`);
+      return res.json({ success: true });
+    } catch (error) {
+      console.error("Error deleting invoice:", error);
+      return res.status(500).json({ error: "Failed to delete invoice" });
     }
   });
 

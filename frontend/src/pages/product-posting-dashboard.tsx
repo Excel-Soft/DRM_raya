@@ -54,6 +54,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { ProductPostingExecutiveWidget } from "@/components/product-posting-executive-widget";
 import { ProductPostingManagerWidget } from "@/components/product-posting-manager-widget";
 import { RoleGroupedUserSelect } from "@/components/role-grouped-user-select";
+import { DdTeamDailyReport, PP_TEAM_REPORT_PERIODS } from "@/components/dd-team-daily-report";
 import { departmentTypeMatchesFamily } from "@/lib/project-department-variants";
 
 // ── Types ───────────────────────────────────────────────────────────────────
@@ -180,7 +181,7 @@ const projectOverviewLinks: Record<string, Array<{ label: string; icon: any; hre
         { label: "Project List", icon: ClipboardList, href: "/pms/running-projects" },
         { label: "Add Penalty", icon: AlertCircle, href: "/drm/add-penalty" },
         { label: "Commission Verification", icon: DollarSign, href: "/sale/commission-verification" },
-        { label: "Overall Report", icon: FileText, href: "/reports" },
+        { label: "Overall Report", icon: FileText, href: "/drm/overall-report" },
         { label: "Complete Project D&D P&P", icon: Briefcase, href: "/pms/task-history", highlight: true },
     ],
     "General Services": [
@@ -311,6 +312,8 @@ export default function ProductPostingDashboard() {
     }, []);
 
     const [activeTab, setActiveTab] = useState<TabType>("waiting");
+    // Verification card shows either the project tabs or the Links for QA / Rejected Links tabs.
+    const [verifyPanel, setVerifyPanel] = useState<"projects" | "links">("projects");
     const [verificationPage, setVerificationPage] = useState(1);
     const [linkQaPage, setLinkQaPage] = useState(1);
     const [activityPeriod, setActivityPeriod] = useState(() => sessionStorage.getItem('globalTimePeriod') || "OverAll");
@@ -663,17 +666,35 @@ export default function ProductPostingDashboard() {
     const [selectedLinkIds, setSelectedLinkIds] = useState<Set<string>>(new Set());
     const [resubmitEdits, setResubmitEdits] = useState<Record<string, string>>({});
 
+    const fetchLinksSummary = (tab: "pending" | "rejected") =>
+        apiRequestJson(
+            "GET",
+            `/api/product-posting/manager/links/summary?mode=${tab === "rejected" ? "reject" : "qa"}&limit=200`,
+        );
     const { data: linksSummaryData, isLoading: isLoadingLinksSummary } = useQuery<{ success: boolean; data: any[] }>({
         queryKey: ["/api/product-posting/manager/links/summary", linkQaTab],
         enabled: !isExecutiveView,
         staleTime: 120_000,
-        queryFn: () =>
-            apiRequestJson(
-                "GET",
-                `/api/product-posting/manager/links/summary?mode=${linkQaTab === "rejected" ? "reject" : "qa"}&limit=50`,
-            ),
+        queryFn: () => fetchLinksSummary(linkQaTab),
     });
     const linksSummary = linksSummaryData?.data ?? [];
+    // Tab badges: both lists share the same cache keys as the table query above.
+    const { data: linksQaCountData } = useQuery<{ success: boolean; data: any[] }>({
+        queryKey: ["/api/product-posting/manager/links/summary", "pending"],
+        enabled: !isExecutiveView,
+        staleTime: 120_000,
+        queryFn: () => fetchLinksSummary("pending"),
+    });
+    const { data: linksRejectedCountData } = useQuery<{ success: boolean; data: any[] }>({
+        queryKey: ["/api/product-posting/manager/links/summary", "rejected"],
+        enabled: !isExecutiveView,
+        staleTime: 120_000,
+        queryFn: () => fetchLinksSummary("rejected"),
+    });
+    const linkTabCounts: Record<"pending" | "rejected", number | null> = {
+        pending: linksQaCountData ? (linksQaCountData.data ?? []).length : null,
+        rejected: linksRejectedCountData ? (linksRejectedCountData.data ?? []).length : null,
+    };
 
     const { data: taskLinksData, isLoading: isLoadingTaskLinks } = useQuery<{ success: boolean; data: any[] }>({
         queryKey: ["/api/product-posting/manager/links/by-task", linksModalTask?.taskId, linksModalTask?.legacyProId, linksModalTask?.legacyUserId],
@@ -1621,25 +1642,64 @@ export default function ProductPostingDashboard() {
 
                             {/* Verification & Assign Project */}
                             <Card>
-                                <CardHeader className="flex flex-row items-center justify-between gap-3 p-3">
+                                <CardHeader className="flex flex-col items-start gap-3 p-3">
                                     <CardTitle style={{ fontSize: "14px", fontWeight: 600 }}>
                                         Verification &amp; Assign Project
                                     </CardTitle>
-                                    <div className="flex items-center gap-2">
-                                        {(["waiting", "delay", "approved", "assigned"] as TabType[]).map(
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        {(["waiting", "approved"] as TabType[]).map(
                                             (tab) => (
                                                 <Button
                                                     key={tab}
                                                     size="sm"
                                                     className={cn(
                                                         "h-7 px-3",
-                                                        activeTab === tab
+                                                        verifyPanel === "projects" && activeTab === tab
                                                             ? "bg-[#00a65a] text-white hover:bg-[#00a65a]/90"
                                                             : "bg-transparent border text-foreground hover:bg-muted"
                                                     )}
                                                     style={{ fontSize: "12px" }}
-                                                    variant={activeTab === tab ? "default" : "outline"}
-                                                    onClick={() => setActiveTab(tab)}
+                                                    variant={verifyPanel === "projects" && activeTab === tab ? "default" : "outline"}
+                                                    onClick={() => { setVerifyPanel("projects"); setActiveTab(tab); }}
+                                                >
+                                                    {VERIFICATION_TAB_LABELS[tab]} ({dynamicTableData[tab].length})
+                                                </Button>
+                                            )
+                                        )}
+                                        {([
+                                            { key: "pending" as const, label: "Links for QA" },
+                                            { key: "rejected" as const, label: "Rejected Links" },
+                                        ]).map((t) => (
+                                            <Button
+                                                key={t.key}
+                                                size="sm"
+                                                className={cn(
+                                                    "h-7 px-3",
+                                                    verifyPanel === "links" && linkQaTab === t.key
+                                                        ? "bg-[#00a65a] text-white hover:bg-[#00a65a]/90"
+                                                        : "bg-transparent border text-foreground hover:bg-muted"
+                                                )}
+                                                style={{ fontSize: "12px" }}
+                                                variant={verifyPanel === "links" && linkQaTab === t.key ? "default" : "outline"}
+                                                onClick={() => { setVerifyPanel("links"); setLinkQaTab(t.key); }}
+                                            >
+                                                {t.label}{linkTabCounts[t.key] != null ? ` (${linkTabCounts[t.key]})` : ""}
+                                            </Button>
+                                        ))}
+                                        {(["delay"] as TabType[]).map(
+                                            (tab) => (
+                                                <Button
+                                                    key={tab}
+                                                    size="sm"
+                                                    className={cn(
+                                                        "h-7 px-3",
+                                                        verifyPanel === "projects" && activeTab === tab
+                                                            ? "bg-[#00a65a] text-white hover:bg-[#00a65a]/90"
+                                                            : "bg-transparent border text-foreground hover:bg-muted"
+                                                    )}
+                                                    style={{ fontSize: "12px" }}
+                                                    variant={verifyPanel === "projects" && activeTab === tab ? "default" : "outline"}
+                                                    onClick={() => { setVerifyPanel("projects"); setActiveTab(tab); }}
                                                 >
                                                     {VERIFICATION_TAB_LABELS[tab]} ({dynamicTableData[tab].length})
                                                 </Button>
@@ -1647,10 +1707,12 @@ export default function ProductPostingDashboard() {
                                         )}
                                     </div>
                                 </CardHeader>
+                                {verifyPanel === "projects" ? (
                                 <CardContent className="overflow-x-auto px-3 pb-3 pt-0">
                                     <table className="w-full" style={{ fontSize: "12px" }}>
                                         <thead>
                                             <tr className="bg-muted/50">
+                                                <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Sr No</th>
                                                 <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>No#</th>
                                                 <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Company</th>
                                                 <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Project</th>
@@ -1667,6 +1729,7 @@ export default function ProductPostingDashboard() {
                                             {isLoadingManagerQueue ? (
                                                 Array.from({ length: 4 }).map((_, idx) => (
                                                     <tr key={`skel-${idx}`}>
+                                                        <td className="px-3 py-3"><Skeleton className="h-4 w-6" /></td>
                                                         <td className="px-3 py-3"><Skeleton className="h-4 w-12" /></td>
                                                         <td className="px-3 py-3"><Skeleton className="h-4 w-32" /></td>
                                                         <td className="px-3 py-3"><Skeleton className="h-4 w-24" /></td>
@@ -1682,7 +1745,7 @@ export default function ProductPostingDashboard() {
                                             ) : currentTableRows.length === 0 ? (
                                                 <tr>
                                                     <td
-                                                        colSpan={showAssigneeCols ? 10 : 8}
+                                                        colSpan={showAssigneeCols ? 11 : 9}
                                                         className="px-3 py-4 text-center text-muted-foreground"
                                                         style={{ fontSize: "12px" }}
                                                     >
@@ -1695,6 +1758,9 @@ export default function ProductPostingDashboard() {
                                                         key={`${row.id}-${rowIdx}`}
                                                         className="last:border-0 hover:bg-muted/40 transition-colors"
                                                     >
+                                                        <td className="px-3 py-2 font-semibold" style={{ fontSize: "12px" }}>
+                                                            {(safeVerificationPage - 1) * VERIFICATION_PAGE_SIZE + rowIdx + 1}
+                                                        </td>
                                                         <td className="px-3 py-2 text-muted-foreground" style={{ fontSize: "12px" }}>
                                                             {row.no}
                                                         </td>
@@ -1799,46 +1865,12 @@ export default function ProductPostingDashboard() {
                                         onPageChange={setVerificationPage}
                                     />
                                 </CardContent>
-                            </Card>
-
-                            {/* Links for QA / Rejected Links — additive per-link QA review on
-                                top of the existing link-submission mechanism (drm.task_files),
-                                separate from the task-level Verification & Assign Project flow
-                                above, which is unchanged. Grouped summary row per (project,
-                                tasker) with a "View Links" action opening the full link list,
-                                matching the legacy layout exactly. */}
-                            <Card>
-                                <CardHeader className="flex flex-row items-center justify-between gap-3 p-3">
-                                    <CardTitle style={{ fontSize: "14px", fontWeight: 600 }}>
-                                        Links for QA
-                                    </CardTitle>
-                                    <div className="flex items-center gap-2">
-                                        {([
-                                            { key: "pending" as const, label: "Links for QA" },
-                                            { key: "rejected" as const, label: "Rejected Links" },
-                                        ]).map((t) => (
-                                            <Button
-                                                key={t.key}
-                                                size="sm"
-                                                className={cn(
-                                                    "h-7 px-4",
-                                                    linkQaTab === t.key
-                                                        ? "bg-[#00a65a] text-white hover:bg-[#00a65a]/90"
-                                                        : "bg-transparent border text-foreground hover:bg-muted"
-                                                )}
-                                                style={{ fontSize: "12px" }}
-                                                variant={linkQaTab === t.key ? "default" : "outline"}
-                                                onClick={() => setLinkQaTab(t.key)}
-                                            >
-                                                {t.label}
-                                            </Button>
-                                        ))}
-                                    </div>
-                                </CardHeader>
+                                ) : (
                                 <CardContent className="overflow-x-auto px-3 pb-3 pt-0">
                                     <table className="w-full" style={{ fontSize: "12px" }}>
                                         <thead>
                                             <tr className="bg-muted/50">
+                                                <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Sr No</th>
                                                 <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Company</th>
                                                 <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Project</th>
                                                 <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Tasker</th>
@@ -1855,14 +1887,17 @@ export default function ProductPostingDashboard() {
                                         </thead>
                                         <tbody>
                                             {isLoadingLinksSummary ? (
-                                                <tr><td colSpan={6} className="px-3 py-4 text-center text-muted-foreground" style={{ fontSize: "12px" }}>Loading...</td></tr>
+                                                Array.from({ length: 4 }).map((_, idx) => (
+                                                    <tr key={`lskel-${idx}`}><td colSpan={7} className="px-3 py-2"><Skeleton className="h-5 w-full" /></td></tr>
+                                                ))
                                             ) : linksSummary.length === 0 ? (
-                                                <tr><td colSpan={6} className="px-3 py-4 text-center text-muted-foreground" style={{ fontSize: "12px" }}>
+                                                <tr><td colSpan={7} className="px-3 py-4 text-center text-muted-foreground" style={{ fontSize: "12px" }}>
                                                     {linkQaTab === "pending" ? "No links waiting to be sent to QA." : "No rejected links."}
                                                 </td></tr>
                                             ) : (
-                                                pagedLinksSummary.map((row: any) => (
+                                                pagedLinksSummary.map((row: any, linkIdx: number) => (
                                                     <tr key={row.taskId || `${row.companyName}-${row.taskerName}`} className="last:border-0 hover:bg-muted/40 transition-colors">
+                                                        <td className="px-3 py-2 font-semibold" style={{ fontSize: "12px" }}>{(safeLinkQaPage - 1) * LINKS_QA_PAGE_SIZE + linkIdx + 1}</td>
                                                         <td className="px-3 py-2 font-semibold" style={{ fontSize: "12px" }}>{row.companyName}</td>
                                                         <td className="px-3 py-2" style={{ fontSize: "12px" }}>{row.projectName}</td>
                                                         <td className="px-3 py-2" style={{ fontSize: "12px" }}>{row.taskerName}</td>
@@ -1903,7 +1938,11 @@ export default function ProductPostingDashboard() {
                                         onPageChange={setLinkQaPage}
                                     />
                                 </CardContent>
+                                )}
                             </Card>
+
+                            {/* Team Daily / Yesterday / Weekly / Live report (old DRM monthlyComFiilterddPP, dep 9) */}
+                            <DdTeamDailyReport dep="9" periods={PP_TEAM_REPORT_PERIODS} />
 
                             {/* View Links / View Rejected Links modal — shows every submitted
                                 link for the chosen (project, tasker), with a checkbox to select

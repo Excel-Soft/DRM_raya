@@ -1,4 +1,5 @@
-import { useState, useMemo, useEffect } from "react";
+import { useState, useMemo, useEffect, useRef } from "react";
+import { useSessionState } from "@/hooks/use-session-state";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { format } from "date-fns";
 import { Button } from "@/components/ui/button";
@@ -210,9 +211,11 @@ function openUploadedFile(url: string, fileName?: string) {
 export default function OfficeExpenses() {
   const { toast } = useToast();
   const [dialogOpen, setDialogOpen] = useState(false);
-  const [currentPage, setCurrentPage] = useState(1);
-  const [tableSearch, setTableSearch] = useState("");
-  const [debouncedTableSearch, setDebouncedTableSearch] = useState("");
+  // Filters / search / page survive leaving the page and coming back (sessionStorage).
+  const [currentPage, setCurrentPage] = useSessionState("office-expenses:page", 1);
+  const [tableSearch, setTableSearch] = useSessionState("office-expenses:search", "");
+  const [debouncedTableSearch, setDebouncedTableSearch] = useState(() => tableSearch.trim());
+  const skipFirstSearchReset = useRef(true);
   // Server-side pagination: 50 most recent expenses per page.
   const rowsPerPage = 50;
 
@@ -222,27 +225,28 @@ export default function OfficeExpenses() {
   }, [tableSearch]);
 
   useEffect(() => {
+    if (skipFirstSearchReset.current) { skipFirstSearchReset.current = false; return; }
     setCurrentPage(1);
   }, [debouncedTableSearch]);
 
   // Temporary filter states (bound to inputs)
-  const [tempStartDate, setTempStartDate] = useState("");
-  const [tempEndDate, setTempEndDate] = useState("");
-  const [tempFilterOffice, setTempFilterOffice] = useState<string[]>(["all"]);
-  const [tempAccountingHead, setTempAccountingHead] = useState<string[]>(["all"]);
-  const [tempParentHead, setTempParentHead] = useState<string[]>(["all"]);
-  const [tempChildHead, setTempChildHead] = useState<string[]>(["all"]);
-  const [tempTransactionalHead, setTempTransactionalHead] = useState<string[]>(["all"]);
+  const [tempStartDate, setTempStartDate] = useSessionState("office-expenses:tempStart", "");
+  const [tempEndDate, setTempEndDate] = useSessionState("office-expenses:tempEnd", "");
+  const [tempFilterOffice, setTempFilterOffice] = useSessionState<string[]>("office-expenses:tempOffice", ["all"]);
+  const [tempAccountingHead, setTempAccountingHead] = useSessionState<string[]>("office-expenses:tempAcc", ["all"]);
+  const [tempParentHead, setTempParentHead] = useSessionState<string[]>("office-expenses:tempParent", ["all"]);
+  const [tempChildHead, setTempChildHead] = useSessionState<string[]>("office-expenses:tempChild", ["all"]);
+  const [tempTransactionalHead, setTempTransactionalHead] = useSessionState<string[]>("office-expenses:tempTrans", ["all"]);
   const [editingId, setEditingId] = useState<string | null>(null);
 
   // Applied filter states (used for fetching)
-  const [startDate, setStartDate] = useState("");
-  const [endDate, setEndDate] = useState("");
-  const [filterOffice, setFilterOffice] = useState<string[]>(["all"]);
-  const [filterAccountingHead, setFilterAccountingHead] = useState<string[]>(["all"]);
-  const [filterParentHead, setFilterParentHead] = useState<string[]>(["all"]);
-  const [filterChildHead, setFilterChildHead] = useState<string[]>(["all"]);
-  const [filterTransactionalHead, setFilterTransactionalHead] = useState<string[]>(["all"]);
+  const [startDate, setStartDate] = useSessionState("office-expenses:start", "");
+  const [endDate, setEndDate] = useSessionState("office-expenses:end", "");
+  const [filterOffice, setFilterOffice] = useSessionState<string[]>("office-expenses:office", ["all"]);
+  const [filterAccountingHead, setFilterAccountingHead] = useSessionState<string[]>("office-expenses:acc", ["all"]);
+  const [filterParentHead, setFilterParentHead] = useSessionState<string[]>("office-expenses:parent", ["all"]);
+  const [filterChildHead, setFilterChildHead] = useSessionState<string[]>("office-expenses:child", ["all"]);
+  const [filterTransactionalHead, setFilterTransactionalHead] = useSessionState<string[]>("office-expenses:trans", ["all"]);
 
   // Fetch current role to determine delete permissions
   const currentRole = sessionStorage.getItem("userRole") || "";

@@ -66,20 +66,42 @@ export const dailyClosingJob = catalogJob("daily_closing", async ({ now }) => {
           WHERE coalesce(is_deleted, false) = false AND created_at >= $1::date AND created_at < $2::date
             AND ${NOT_LEGACY("gm_entries", "gm_entries.id")}
        )
+       , ga AS (
+         -- Client payment is counted on the day Accounts approved the GM (see AB report client_stats).
+         SELECT * FROM drm.gm_entries
+          WHERE coalesce(is_deleted, false) = false
+            AND coalesce(account_manager_approved_at, created_at) >= $1::date AND coalesce(account_manager_approved_at, created_at) < $2::date
+            AND ${NOT_LEGACY("gm_entries", "gm_entries.id")}
+       )
        SELECT
-         (SELECT coalesce(sum(amount_pkr), 0) FROM g WHERE status::text IN ('Approved', 'Completed') AND payment_status IN ${CASH_STATUSES})::float8 AS client_pkr,
-         (SELECT coalesce(sum(amount_pkr), 0) FROM g WHERE status::text IN ('Approved', 'Completed') AND payment_status = 'Cash Received'
+         (SELECT coalesce(sum(amount_pkr), 0) FROM ga WHERE status::text IN ('Approved', 'Completed') AND payment_status IN ${CASH_STATUSES})::float8 AS client_pkr,
+         (SELECT coalesce(sum(amount_pkr), 0) FROM ga WHERE status::text IN ('Approved', 'Completed') AND payment_status = 'Cash Received'
              AND coalesce(is_loan, 0) = 0 AND coalesce(is_partial_payment, 0) = 0)::float8 AS full_cash,
-         (SELECT coalesce(sum(amount_pkr), 0) FROM g WHERE status::text IN ('Approved', 'Completed') AND payment_status = 'Online Paid'
+         (SELECT coalesce(sum(amount_pkr), 0) FROM ga WHERE status::text IN ('Approved', 'Completed') AND payment_status = 'Online Paid'
              AND coalesce(is_loan, 0) = 0 AND coalesce(is_partial_payment, 0) = 0)::float8 AS full_online,
          (SELECT coalesce(sum(amount_usd), 0) FROM g WHERE status::text = 'Pending')::float8 AS required_usd,
          (SELECT coalesce(sum(extra_discount_usd), 0) FROM g WHERE status::text IN ('Approved', 'Completed'))::float8 AS ex_received,
          (SELECT coalesce(sum(g.extra_discount_usd), 0) FROM g
             JOIN drm.ab_payments ap ON ap.gm_drm_id = g.drm_id AND coalesce(ap.is_deleted, false) = false AND ap.status = 'paid'
            WHERE coalesce(g.extra_discount_usd, 0) > 0)::float8 AS ex_paid,
-         (SELECT CASE WHEN coalesce(sum(amount_pkr), 0) > 0 THEN sum(amount_pkr) ELSE coalesce(sum(amount_usd * coalesce(dollar_rate, 0)), 0) END
-            FROM drm.gm_partial_receipts r WHERE receipt_date >= $1::date AND receipt_date < $2::date
+         -- Loan Recovered = receipts on LOAN GMs only; a Partial GM's installment is a client
+         -- payment (old partial_cash / partial_online), split by how it was received.
+         (SELECT coalesce(sum(CASE WHEN coalesce(r.amount_pkr, 0) > 0 THEN r.amount_pkr ELSE r.amount_usd * coalesce(r.dollar_rate, 0) END), 0)
+            FROM drm.gm_partial_receipts r JOIN drm.gm_entries lg ON lg.id::text = r.gm_id AND coalesce(lg.is_loan, 0) <> 0
+           WHERE r.receipt_date >= $1::date AND r.receipt_date < $2::date
+             AND coalesce(r.method, '') NOT IN ('Extra Discount Paid', 'Customer Paid')
              AND ${NOT_LEGACY("gm_partial_receipts", "r.id")})::float8 AS recovery_pkr,
+         (SELECT coalesce(sum(CASE WHEN coalesce(r.amount_pkr, 0) > 0 THEN r.amount_pkr ELSE r.amount_usd * coalesce(r.dollar_rate, 0) END)
+                   FILTER (WHERE coalesce(r.method, '') <> 'Online Paid'), 0)
+            FROM drm.gm_partial_receipts r JOIN drm.gm_entries lg ON lg.id::text = r.gm_id AND coalesce(lg.is_loan, 0) = 0
+           WHERE r.receipt_date >= $1::date AND r.receipt_date < $2::date
+             AND coalesce(r.method, '') NOT IN ('Extra Discount Paid', 'Customer Paid')
+             AND ${NOT_LEGACY("gm_partial_receipts", "r.id")})::float8 AS partial_cash,
+         (SELECT coalesce(sum(CASE WHEN coalesce(r.amount_pkr, 0) > 0 THEN r.amount_pkr ELSE r.amount_usd * coalesce(r.dollar_rate, 0) END)
+                   FILTER (WHERE r.method = 'Online Paid'), 0)
+            FROM drm.gm_partial_receipts r JOIN drm.gm_entries lg ON lg.id::text = r.gm_id AND coalesce(lg.is_loan, 0) = 0
+           WHERE r.receipt_date >= $1::date AND r.receipt_date < $2::date
+             AND ${NOT_LEGACY("gm_partial_receipts", "r.id")})::float8 AS partial_online,
          (SELECT coalesce(sum(dollar_amount), 0) FROM drm.dollar_buying b WHERE date >= $1::date AND date < $2::date AND ${NOT_LEGACY_BUY})::float8 AS buy_usd,
          (SELECT coalesce(sum(paid_pkr), 0) FROM drm.dollar_buying b WHERE date >= $1::date AND date < $2::date AND ${NOT_LEGACY_BUY})::float8 AS buy_paid_pkr,
          (SELECT coalesce(sum(dollar_amount) FILTER (WHERE martini = 'Not Show'), 0) FROM drm.dollar_buying b
@@ -120,7 +142,7 @@ export const dailyClosingJob = catalogJob("daily_closing", async ({ now }) => {
   const balanceLast = L.balanceLast.amount;
   const balance = balanceCurrent + balanceLast;
   const required = L.requiredFull.amount + L.requiredPartial.amount + v(app.required_usd);
-  const clientPkr = v(app.client_pkr) + Math.round(L.clientFull.amount + L.clientLoanFirst.amount + L.clientPartial.amount);
+  const clientPkr = v(app.client_pkr) + v(app.partial_cash) + v(app.partial_online) + Math.round(L.clientFull.amount + L.clientLoanFirst.amount + L.clientPartial.amount);
   const chequePkr = v(cheques.used) + L.chequeUsed.amount;
   const recoveryPkr = v(app.recovery_pkr) + L.loanRecovered.amount;
   const lastClosingPkr = v(cheques.closing_used) + L.closingChequeUsed.amount + r.lastClosingCash;
@@ -139,8 +161,8 @@ export const dailyClosingJob = catalogJob("daily_closing", async ({ now }) => {
   const fullPayment = v(old.full_cash) + v(app.full_cash);
   const fullOnline = v(old.full_online) + v(app.full_online);
   const advanceLoan = v(old.advance_loan);
-  const partialCash = v(old.partial_cash);
-  const partialOnline = v(old.partial_online);
+  const partialCash = v(old.partial_cash) + v(app.partial_cash);
+  const partialOnline = v(old.partial_online) + v(app.partial_online);
   const fullCash = fullPayment + advanceLoan + partialCash + partialOnline;
 
   const usd = (x: number) => `$ ${fmtMoney(r2(x))}`;

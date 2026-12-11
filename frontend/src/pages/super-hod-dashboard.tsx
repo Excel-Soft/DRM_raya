@@ -6,6 +6,7 @@ import { LoanAdminQueuePanel } from "@/components/gm/LoanAdminQueuePanel";
 import { PromotionBannerWidget } from "@/components/promotion-banner-widget";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { RichTextNoteView } from "@/components/rich-text-note";
 import { Progress } from "@/components/ui/progress";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -63,6 +64,7 @@ import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { cn } from "@/lib/utils";
 import { GmApprovalCard } from "@/components/gm-approval-card";
+import { CompanyHistoryLink } from "@/components/company-history-link";
 
 interface SuperHODStats {
     totalGMEntries: number;
@@ -642,7 +644,34 @@ export default function SuperHODDashboard() {
     };
 
     const handleSave = () => {
-        updateMutation.mutate(formData);
+        if (selectedRequest?.isGmApproval) {
+            updateMutation.mutate(formData);
+            return;
+        }
+        // super-hod-update accepts only these keys (strict) and coerces numbers, so send
+        // just the fields the Super HOD changed; an emptied number is never sent as 0.
+        const NUM = ["orderDollar", "customerDollar", "dollarRate", "pkr", "abDiscount", "extraDiscount", "extraPkrDiscount", "extraDiscountHod"];
+        const TXT = ["package", "entryType", "memberId", "orderId", "notes", "paymentStatus"];
+        const payload: Record<string, any> = {};
+        for (const k of NUM) {
+            const v = formData?.[k];
+            if (v === undefined || v === null || String(v).trim() === "") continue;
+            if (Number(v) !== Number(selectedRequest?.[k])) payload[k] = Number(v);
+        }
+        for (const k of TXT) {
+            const v = formData?.[k];
+            if (v === undefined || v === null) continue;
+            if (String(v) !== String(selectedRequest?.[k] ?? "")) payload[k] = String(v);
+        }
+        if (formData?.paymentStatus === undefined && formData?.status !== undefined
+            && String(formData.status) !== String(selectedRequest?.status ?? "")) {
+            payload.paymentStatus = String(formData.status);
+        }
+        if (Object.keys(payload).length === 0) {
+            toast({ title: "No changes", description: "Nothing was changed." });
+            return;
+        }
+        updateMutation.mutate(payload);
     };
 
     const [waitingPage, setWaitingPage] = useState(1);
@@ -1019,7 +1048,7 @@ export default function SuperHODDashboard() {
                                                             return paginated.map((row, i) => (
                                                             <TableRow key={row.id} className="bg-white border-b border-slate-100 hover:bg-slate-50 transition-colors dark:bg-zinc-900 dark:hover:bg-zinc-800 dark:border-zinc-800">
                                                                 <TableCell className="text-xs font-semibold text-slate-800 dark:text-zinc-100">{(currentPage - 1) * ITEMS_PER_PAGE + i + 1}</TableCell>
-                                                                <TableCell className="text-xs font-bold text-slate-800 dark:text-zinc-100">{row.company}</TableCell>
+                                                                <TableCell className="text-xs font-bold text-slate-800 dark:text-zinc-100"><CompanyHistoryLink name={row.company} /></TableCell>
                                                                 <TableCell className="text-xs font-medium text-slate-600 dark:text-zinc-300">{row.createdBy}</TableCell>
                                                                 <TableCell><Badge variant="outline" className="text-[10px] bg-amber-50 text-amber-600 border-amber-100 uppercase">Pending</Badge></TableCell>
                                                                 <TableCell className="text-xs text-slate-500 dark:text-zinc-400">{row.confirmedAt ? new Date(row.confirmedAt).toLocaleDateString() : "-"}</TableCell>
@@ -1069,7 +1098,7 @@ export default function SuperHODDashboard() {
                                                             return paginated.map((row, i) => (
                                                                 <TableRow key={row.id} className="bg-white border-b border-slate-100 hover:bg-slate-50 transition-colors dark:bg-zinc-900 dark:hover:bg-zinc-800 dark:border-zinc-800">
                                                                     <TableCell className="text-xs font-semibold text-slate-800 dark:text-zinc-100">{(waitingPage - 1) * ITEMS_PER_PAGE + i + 1}</TableCell>
-                                                                    <TableCell className="text-xs font-bold text-slate-800 dark:text-zinc-100">{row.companyName}</TableCell>
+                                                                    <TableCell className="text-xs font-bold text-slate-800 dark:text-zinc-100"><CompanyHistoryLink name={row.companyName} /></TableCell>
                                                                     <TableCell className="text-xs font-medium text-slate-600 dark:text-zinc-300">{row.drmId}</TableCell>
                                                                     <TableCell className="text-xs font-medium text-slate-600 dark:text-zinc-300">{row.createdByName}</TableCell>
                                                                     <TableCell><Badge variant="outline" className="text-[10px] bg-emerald-50 text-emerald-600 border-emerald-100 uppercase">{row.status}</Badge></TableCell>
@@ -1152,7 +1181,7 @@ export default function SuperHODDashboard() {
                                                                             <TableRow key={row.id} className="bg-white border-b border-slate-100 hover:bg-slate-50 transition-colors dark:bg-zinc-900 dark:hover:bg-zinc-800 dark:border-zinc-800">
                                                                                 <TableCell className="text-xs font-semibold text-slate-800 dark:text-zinc-100">{(gmPage - 1) * ITEMS_PER_PAGE + idx + 1}</TableCell>
                                                                                 <TableCell className="text-xs font-medium text-slate-600 dark:text-zinc-300">{row.drm_id || row.drmId}</TableCell>
-                                                                                <TableCell className="text-xs font-bold text-slate-800 dark:text-zinc-100">{row.company_name || row.company}</TableCell>
+                                                                                <TableCell className="text-xs font-bold text-slate-800 dark:text-zinc-100"><CompanyHistoryLink name={row.company_name || row.company} /></TableCell>
                                                                                 <TableCell className="text-xs font-medium text-slate-600 dark:text-zinc-300">{row.sales_person_name || row.salePerson}</TableCell>
                                                                                 <TableCell className="text-xs font-medium text-slate-600 dark:text-zinc-300">{row.added_by_name || row.servicePerson || "-"}</TableCell>
                                                                                 <TableCell className="text-xs font-medium text-slate-600 dark:text-zinc-300">{row.package_type || row.package}</TableCell>
@@ -1229,7 +1258,7 @@ export default function SuperHODDashboard() {
                                                                 <TableRow key={row.id} className="bg-white border-b border-slate-100 hover:bg-slate-50 transition-colors dark:bg-zinc-900 dark:hover:bg-zinc-800 dark:border-zinc-800">
                                                                     <TableCell className="text-xs font-semibold text-slate-800 dark:text-zinc-100">{(currentPage - 1) * ITEMS_PER_PAGE + idx + 1}</TableCell>
                                                                     <TableCell className="text-xs font-medium text-slate-600 dark:text-zinc-300">{row.drmId}</TableCell>
-                                                                    <TableCell className="text-xs font-bold text-slate-800 dark:text-zinc-100">{row.companyName}</TableCell>
+                                                                    <TableCell className="text-xs font-bold text-slate-800 dark:text-zinc-100"><CompanyHistoryLink name={row.companyName} /></TableCell>
                                                                     <TableCell className="text-xs font-medium text-slate-600 dark:text-zinc-300">{row.salePerson}</TableCell>
                                                                     <TableCell className="text-xs font-medium text-slate-600 dark:text-zinc-300">{row.package}</TableCell>
                                                                     <TableCell className="text-xs font-medium text-slate-600 dark:text-zinc-300">{row.type}</TableCell>
@@ -1667,7 +1696,8 @@ export default function SuperHODDashboard() {
                                 <div className="space-y-2">
                                     <Label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider dark:text-zinc-400">Customer PKR</Label>
                                     <Input
-                                        value={formData?.pkr || ""}
+                                        value={formData?.pkr ?? ""}
+                                            placeholder={formData?.customerDollar && formData?.dollarRate ? `empty (≈ ${Math.round(Number(formData.customerDollar) * Number(formData.dollarRate))})` : "empty"}
                                         onChange={(e) => handleFieldChange('pkr', e.target.value)}
                                         className="bg-slate-50 border-slate-200 h-10 text-xs font-semibold text-slate-700 dark:bg-zinc-900 dark:border-zinc-800 dark:text-zinc-400"
                                     />
@@ -1802,6 +1832,16 @@ export default function SuperHODDashboard() {
                         <div className="flex h-[80vh]">
                             {/* Main Form Area */}
                             <div className="flex-1 p-8 overflow-y-auto">
+                                <div className="mb-6 rounded-lg border border-amber-200 bg-amber-50 p-4 dark:border-amber-900 dark:bg-amber-950/30">
+                                    <div className="mb-2 text-[11px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-400">
+                                        Requested Changes{selectedRequest?.requestedBy ? ` — by ${selectedRequest.requestedBy}` : ""}
+                                    </div>
+                                    {selectedRequest?.updateRequestNote ? (
+                                        <RichTextNoteView html={selectedRequest.updateRequestNote} />
+                                    ) : (
+                                        <div className="text-sm text-slate-500 dark:text-zinc-400">No details were given with this request.</div>
+                                    )}
+                                </div>
                                 <div className="grid grid-cols-3 gap-6">
                                     {/* Row 1 */}
                                     <div className="space-y-2">
@@ -1932,7 +1972,7 @@ export default function SuperHODDashboard() {
                                     <div className="space-y-2">
                                         <Label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider dark:text-zinc-400">Accountant</Label>
                                         <Input
-                                            value={formData?.accountantStatus || "Pending"}
+                                            value={formData?.accountManagerStatus || formData?.accountantStatus || "Pending"}
                                             readOnly
                                             className="bg-slate-50 border-slate-200 h-10 text-xs font-semibold text-slate-700 dark:bg-zinc-900 dark:border-zinc-800 dark:text-zinc-400"
                                         />
@@ -1999,16 +2039,47 @@ export default function SuperHODDashboard() {
                                 <div className="space-y-3">
                                     <h3 className="text-sm font-black text-red-500 tracking-tight flex items-center gap-2">
                                         <AlertTriangle className="h-4 w-4" />
-                                        Changing Required
+                                        GM Details
                                     </h3>
                                     <div className="bg-slate-200/50 p-2 px-3 rounded text-[10px] font-black text-slate-500 inline-block uppercase tracking-tighter dark:text-zinc-400">
                                         Requested By: <span className="ml-1 text-slate-600 dark:text-zinc-300">{formData?.requestedBy || "N/A"}</span>
                                     </div>
                                 </div>
-                                <div className="p-6 bg-white rounded-2xl shadow-sm border border-slate-100 dark:bg-zinc-900 dark:border-zinc-800">
-                                    <p className="text-[12px] text-slate-600 font-bold leading-relaxed italic opacity-90 dark:text-zinc-300">
-                                        "{formData?.notes || "No additional notes provided for this update request."}"
-                                    </p>
+                                <div className="p-4 bg-white rounded-2xl shadow-sm border border-slate-100 dark:bg-zinc-900 dark:border-zinc-800 space-y-2 text-[12px]">
+                                    {([
+                                        ["DRM Id", selectedRequest?.drmId],
+                                        ["Sale Person", selectedRequest?.salesPersonName || selectedRequest?.salePerson],
+                                        ["GM Created", selectedRequest?.gmCreatedAt ? new Date(selectedRequest.gmCreatedAt).toLocaleDateString("en-GB") : null],
+                                        ["Request Sent", selectedRequest?.createdAt ? new Date(selectedRequest.createdAt).toLocaleString("en-GB") : null],
+                                        ["Payment Type", selectedRequest?.gmPaymentType ? ({ FULL: "Full GM", PARTIAL: "Partial GM", LOAN: "Loan GM" } as Record<string, string>)[String(selectedRequest.gmPaymentType).toUpperCase()] || selectedRequest.gmPaymentType : null],
+                                        ["Package Price", selectedRequest?.packagePrice != null ? `$${Number(selectedRequest.packagePrice).toFixed(2)}` : null],
+                                        ["HOD", selectedRequest?.hodStatus],
+                                        ["Account", selectedRequest?.accountManagerStatus],
+                                        ["Dropout", selectedRequest?.dropout],
+                                        ["Extension", selectedRequest?.extension],
+                                    ] as [string, any][]).map(([k, v]) => (
+                                        <div key={k} className="flex justify-between gap-3">
+                                            <span className="font-bold text-slate-500 dark:text-zinc-400">{k}</span>
+                                            <span className="text-right font-semibold text-slate-700 capitalize dark:text-zinc-200">{v ? String(v) : "—"}</span>
+                                        </div>
+                                    ))}
+                                    {Array.isArray(selectedRequest?.installments) && selectedRequest.installments.length > 0 && (
+                                        <div className="pt-2 border-t border-slate-100 dark:border-zinc-800">
+                                            <div className="mb-1 font-bold text-slate-500 dark:text-zinc-400">Installments</div>
+                                            {selectedRequest.installments.map((it: any, i: number) => (
+                                                <div key={i} className="flex justify-between gap-2 text-[11px] text-slate-600 dark:text-zinc-300">
+                                                    <span>${it?.dollar ?? it?.amountUsd ?? "-"} / Rs {it?.pkr ?? it?.pkrAmount ?? it?.amountPkr ?? "-"}</span>
+                                                    <span>{it?.payDate || "-"}</span>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    )}
+                                    {selectedRequest?.notes && (
+                                        <div className="pt-2 border-t border-slate-100 dark:border-zinc-800">
+                                            <div className="mb-1 font-bold text-slate-500 dark:text-zinc-400">GM Detail</div>
+                                            <div className="text-[11px] text-slate-600 whitespace-pre-wrap dark:text-zinc-300">{String(selectedRequest.notes)}</div>
+                                        </div>
+                                    )}
                                 </div>
 
                                 <div className="pt-8 opacity-40">

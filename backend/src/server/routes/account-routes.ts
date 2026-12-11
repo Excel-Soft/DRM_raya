@@ -51,6 +51,7 @@ import { AuditLogService } from "./services/audit-log.service";
 import { requireActionPermission, denyPendingManagementDecision } from "./middleware/action-permission.middleware";
 import { requireGmSalesActionPermission, GM_SALES_ACTION_KEYS } from "../utils/gm-sales-permissions";
 import { gmApprovalScopeClause, ensureLoanReceivableOnFinalApproval } from "./gm-pool-routes";
+import { countCollectedInstallments, loadInstallmentReceiptsByGm } from "../utils/gm-installment-allocation";
 import { getConfig, getConfigValue } from "./services/gm-sales-config.service";
 import { recordGmSalesAudit, GM_SALES_AUDIT_ACTIONS } from "./services/gm-sales-audit";
 import {
@@ -4003,6 +4004,13 @@ export function registerAccountRoutes(app: Express) {
         const start = new Date(Date.UTC(pk.getUTCFullYear(), pk.getUTCMonth(), pk.getUTCDate()) - PK_MS);
         return { start, end: new Date(start.getTime() + 24 * 3600 * 1000 - 1) };
       };
+      // Pakistan-time current month: 1st 00:00 PKT .. end of today PKT.
+      const pkMonthRange = () => {
+        const PK_MS = 5 * 3600 * 1000;
+        const pk = new Date(Date.now() + PK_MS);
+        const start = new Date(Date.UTC(pk.getUTCFullYear(), pk.getUTCMonth(), 1) - PK_MS);
+        return { start, end: pkDayRange().end };
+      };
       if (period === "monthly" || period === "today") {
         const now = new Date();
         if (period === "today") {
@@ -4010,12 +4018,10 @@ export function registerAccountRoutes(app: Express) {
           dateFrom = r.start;
           dateTo = r.end;
         } else {
-          // Old DRM account_dash.php "Monthly": created in the last 1 month, excluding today
-          // (today's invoices are on the Today tab).
-          const r = pkDayRange();
-          dateFrom = new Date(r.start.getTime());
-          dateFrom.setUTCMonth(dateFrom.getUTCMonth() - 1);
-          dateTo = new Date(r.start.getTime() - 1);
+          // "Monthly": the whole current month (PKT), 1st up to the end of today.
+          const r = pkMonthRange();
+          dateFrom = r.start;
+          dateTo = r.end;
           void now;
         }
       }
@@ -4210,14 +4216,19 @@ export function registerAccountRoutes(app: Express) {
 
       if (countsOnly) {
         const { start: todayStart, end: todayEnd } = pkDayRange();
+        const { start: monthStart } = pkMonthRange();
         const { rows: [c] } = await pool.query(
           `SELECT
              count(*) FILTER (WHERE "hodStatus" = 'Approved' AND "accountStatus" = 'Pending' AND "createdAt" >= now() - interval '90 days')::int AS "accountPending",
              count(*) FILTER (WHERE "hodStatus" = 'Pending')::int AS "hodPending",
-             -- Old DRM Today tab: every invoice created today, whatever its HOD state.
-             count(*) FILTER (WHERE "createdAt" >= $1::timestamptz AND "createdAt" <= $2::timestamptz)::int AS "today"
+             -- Today tab: today's invoices still pending at Account (any amount, 0 included).
+             count(*) FILTER (WHERE "createdAt" >= $1::timestamptz AND "createdAt" <= $2::timestamptz
+                                AND "accountStatus" = 'Pending')::int AS "today",
+             -- Monthly tab: this month's invoices, Account Pending or Approved.
+             count(*) FILTER (WHERE "createdAt" >= $3::timestamptz AND "createdAt" <= $2::timestamptz
+                                AND "accountStatus" IN ('Pending', 'Approved'))::int AS "monthly"
            FROM (${unionSql}) combined_results`,
-          [todayStart.toISOString(), todayEnd.toISOString()],
+          [todayStart.toISOString(), todayEnd.toISOString(), monthStart.toISOString()],
         );
         return res.json({ success: true, counts: c });
       }
@@ -4229,6 +4240,16 @@ export function registerAccountRoutes(app: Express) {
         listConds.push(`combined_results."createdAt" >= $${listParams.length - 1}::timestamptz AND combined_results."createdAt" <= $${listParams.length}::timestamptz`);
       }
       if (hodFilter) { listParams.push(hodFilter); listConds.push(`combined_results."hodStatus" = $${listParams.length}`); }
+      // Today = still pending at Account; Monthly = Account Pending or Approved (not Rejected).
+      if (period === "today") listConds.push(`combined_results."accountStatus" = 'Pending'`);
+      if (period === "monthly") listConds.push(`combined_results."accountStatus" IN ('Pending', 'Approved')`);
+      // Quick Approval search box: invoice number, company or sale person (within the tab).
+      const searchQ = String(req.query.q ?? "").trim().slice(0, 100);
+      if (searchQ) {
+        listParams.push(`%${searchQ.replace(/[\\%_]/g, (m) => "\\" + m)}%`);
+        const ph = `$${listParams.length}`;
+        listConds.push(`(combined_results."invoiceNumber" ILIKE ${ph} OR combined_results."company" ILIKE ${ph} OR combined_results."submittedByName" ILIKE ${ph})`);
+      }
       if (accountFilter) {
         listParams.push(accountFilter);
         // Last 90 days only: older old-DRM invoices still flagged 'Not Pay' (bulk of May–Jun
@@ -4246,7 +4267,9 @@ export function registerAccountRoutes(app: Express) {
       listParams.push(limit, offset);
       const { rows } = await pool.query(
         `SELECT * FROM (${unionSql}) combined_results${dateFilterSql}
-         ORDER BY COALESCE(combined_results."updatedAt", combined_results."createdAt") DESC NULLS LAST
+         ORDER BY ${period === "today" || period === "monthly"
+           ? `combined_results."createdAt" DESC NULLS LAST`
+           : `COALESCE(combined_results."updatedAt", combined_results."createdAt") DESC NULLS LAST`}
          LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
         listParams,
       );
@@ -5466,20 +5489,6 @@ export function registerAccountRoutes(app: Express) {
       const { rows } = await pool.query(`
         WITH gm_stats AS (
           SELECT
-            -- "Client Payment": real acc-pay status values actually written by the GM form
-            -- (gm-pool-add-gm.tsx) are 'Cash Received' / 'Online Paid' / 'Customer Paid' — this
-            -- mirrors the legacy acc_pay_status concept directly, unlike entry_type/gm_type
-            -- (renewal-classification columns that are unrelated to payment method).
-            COUNT(*) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid')) as client_count,
-            COALESCE(SUM(amount_pkr) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid')), 0) as client_amount,
-            -- Client Payment's 3-way split (Full / Loan-first / Partial), mirroring the legacy's
-            -- "Full payment" / "Loan First payment Received" / "Partial payment" breakdown rows.
-            COUNT(*) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid') AND (coalesce(is_loan,0) <> 0) = false AND (coalesce(is_partial_payment,0) <> 0) = false) as client_full_count,
-            COALESCE(SUM(amount_pkr) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid') AND (coalesce(is_loan,0) <> 0) = false AND (coalesce(is_partial_payment,0) <> 0) = false), 0) as client_full_amount,
-            COUNT(*) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid') AND coalesce(is_loan,0) <> 0) as client_loanfirst_count,
-            COALESCE(SUM(amount_pkr) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid') AND coalesce(is_loan,0) <> 0), 0) as client_loanfirst_amount,
-            COUNT(*) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid') AND (coalesce(is_loan,0) <> 0) = false AND coalesce(is_partial_payment,0) <> 0) as client_partial_count,
-            COALESCE(SUM(amount_pkr) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid') AND (coalesce(is_loan,0) <> 0) = false AND coalesce(is_partial_payment,0) <> 0), 0) as client_partial_amount,
             COUNT(*) FILTER (WHERE status IN ('Approved', 'Completed') AND coalesce(is_loan,0) <> 0) as loan_count,
             COALESCE(SUM(amount_pkr) FILTER (WHERE status IN ('Approved', 'Completed') AND coalesce(is_loan,0) <> 0), 0) as loan_amount,
             COALESCE(SUM(extra_discount_usd) FILTER (WHERE status IN ('Approved', 'Completed')), 0) as extra_discount,
@@ -5499,6 +5508,29 @@ export function registerAccountRoutes(app: Express) {
           FROM drm.gm_entries
           WHERE coalesce(is_deleted, false) = false ${dateWhere} ${NOT_LEGACY('gm_entries', 'gm_entries.id')}
         ),
+        -- Client Payment is counted on the day Accounts approved the GM (falls back to
+        -- created_at for rows approved before that column existed). Counting by created_at
+        -- lost GMs created one day and approved the next: not approved yet in the first
+        -- day's closing, and outside the next day's range — e.g. HMD IMPEX 10 -> 11 Dec.
+        client_stats AS (
+          SELECT
+            -- "Client Payment": real acc-pay status values actually written by the GM form
+            -- (gm-pool-add-gm.tsx) are 'Cash Received' / 'Online Paid' / 'Customer Paid' — this
+            -- mirrors the legacy acc_pay_status concept directly, unlike entry_type/gm_type
+            -- (renewal-classification columns that are unrelated to payment method).
+            COUNT(*) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid')) as client_count,
+            COALESCE(SUM(amount_pkr) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid')), 0) as client_amount,
+            -- Client Payment's 3-way split (Full / Loan-first / Partial), mirroring the legacy's
+            -- "Full payment" / "Loan First payment Received" / "Partial payment" breakdown rows.
+            COUNT(*) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid') AND (coalesce(is_loan,0) <> 0) = false AND (coalesce(is_partial_payment,0) <> 0) = false) as client_full_count,
+            COALESCE(SUM(amount_pkr) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid') AND (coalesce(is_loan,0) <> 0) = false AND (coalesce(is_partial_payment,0) <> 0) = false), 0) as client_full_amount,
+            COUNT(*) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid') AND coalesce(is_loan,0) <> 0) as client_loanfirst_count,
+            COALESCE(SUM(amount_pkr) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid') AND coalesce(is_loan,0) <> 0), 0) as client_loanfirst_amount,
+            COUNT(*) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid') AND (coalesce(is_loan,0) <> 0) = false AND coalesce(is_partial_payment,0) <> 0) as client_partial_count,
+            COALESCE(SUM(amount_pkr) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid') AND (coalesce(is_loan,0) <> 0) = false AND coalesce(is_partial_payment,0) <> 0), 0) as client_partial_amount
+          FROM drm.gm_entries
+          WHERE coalesce(is_deleted, false) = false ${dateWhere.replace(/created_at/g, "coalesce(account_manager_approved_at, created_at)")} ${NOT_LEGACY('gm_entries', 'gm_entries.id')}
+        ),
         -- "Loan Recovered": the legacy concept is money actually COLLECTED against an
         -- installment/delay schedule — in this app that's gm_partial_receipts (the real
         -- installment-collection ledger used by the GM Installments feature), not a
@@ -5510,7 +5542,23 @@ export function registerAccountRoutes(app: Express) {
             COALESCE(SUM(amount_pkr), 0) as recovery_pkr_raw,
             COALESCE(SUM(amount_usd * COALESCE(dollar_rate, 0)), 0) as recovery_pkr_derived
           FROM drm.gm_partial_receipts
-          WHERE 1=1 ${dateWhere.replace(/created_at/g, "receipt_date")} ${NOT_LEGACY('gm_partial_receipts', 'gm_partial_receipts.id')}
+          -- Old DRM: Extra Discount Paid / Customer Paid are not cash collected.
+          WHERE coalesce(method, '') NOT IN ('Extra Discount Paid', 'Customer Paid') ${dateWhere.replace(/created_at/g, "receipt_date")} ${NOT_LEGACY('gm_partial_receipts', 'gm_partial_receipts.id')}
+            -- Old DRM: Loan Recovered = Delay (loan) recoveries only. A Partial GM's
+            -- installment is a client payment (Client Payment -> Partial Payment).
+            AND EXISTS (SELECT 1 FROM drm.gm_entries lg WHERE lg.id::text = gm_partial_receipts.gm_id AND coalesce(lg.is_loan, 0) <> 0)
+        ),
+        -- Installments collected on Partial (non-loan) GMs in the range: old DRM's
+        -- partial_cash_in_hand_gm_pkr_by_date (delay_dollar_status='Installment', paid on
+        -- current_pay_date) — counted under Client Payment -> Partial Payment.
+        partial_rcpt_stats AS (
+          SELECT
+            COUNT(*) as partial_rcpt_count,
+            COALESCE(SUM(amount_usd), 0) as partial_rcpt_usd,
+            COALESCE(SUM(CASE WHEN coalesce(amount_pkr, 0) > 0 THEN amount_pkr ELSE amount_usd * COALESCE(dollar_rate, 0) END), 0) as partial_rcpt_pkr
+          FROM drm.gm_partial_receipts
+          WHERE coalesce(method, '') NOT IN ('Extra Discount Paid', 'Customer Paid') ${dateWhere.replace(/created_at/g, "receipt_date")} ${NOT_LEGACY('gm_partial_receipts', 'gm_partial_receipts.id')}
+            AND NOT EXISTS (SELECT 1 FROM drm.gm_entries lg WHERE lg.id::text = gm_partial_receipts.gm_id AND coalesce(lg.is_loan, 0) <> 0)
         ),
         -- "Cheque"/"Pending Cheque": sourced from the real /office/cheques ledger (drm.cheques),
         -- the same table that feature already manages — not a separate system. "Paid" mirrors
@@ -5609,7 +5657,7 @@ export function registerAccountRoutes(app: Express) {
           LEFT JOIN drm.ab_payments ap ON ap.gm_drm_id = g.drm_id AND coalesce(ap.is_deleted, false) = false
           WHERE coalesce(g.is_deleted, false) = false AND coalesce(g.extra_discount_usd, 0) > 0 ${dateWhereG} ${NOT_LEGACY('gm_entries', 'g.id')}
         )
-        SELECT * FROM gm_stats, recovery_stats, cheque_stats, buy_stats, martini_status_stats, balance_stats, temp_stats, refund_stats, advance_stats, extra_disc_paid;
+        SELECT * FROM gm_stats, client_stats, recovery_stats, partial_rcpt_stats, cheque_stats, buy_stats, martini_status_stats, balance_stats, temp_stats, refund_stats, advance_stats, extra_disc_paid;
       `, params);
 
       const stats = rows[0] || {};
@@ -5618,6 +5666,11 @@ export function registerAccountRoutes(app: Express) {
       const lClientCount = L.clientFull.count + L.clientLoanFirst.count + L.clientPartial.count;
       const lClientAmount = Math.round(L.clientFull.amount + L.clientLoanFirst.amount + L.clientPartial.amount);
       add("client_count", lClientCount); add("client_amount", lClientAmount);
+      // Partial GM installments received in the range (see partial_rcpt_stats).
+      const partialRcptCount = Number(stats.partial_rcpt_count || 0);
+      const partialRcptPkr = Math.round(Number(stats.partial_rcpt_pkr || 0) * 100) / 100;
+      add("client_count", partialRcptCount); add("client_amount", partialRcptPkr);
+      add("client_partial_count", partialRcptCount); add("client_partial_amount", partialRcptPkr);
       add("client_full_count", L.clientFull.count); add("client_full_amount", L.clientFull.amount);
       add("client_loanfirst_count", L.clientLoanFirst.count); add("client_loanfirst_amount", L.clientLoanFirst.amount);
       add("client_partial_count", L.clientPartial.count); add("client_partial_amount", L.clientPartial.amount);
@@ -6094,13 +6147,30 @@ export function registerAccountRoutes(app: Express) {
             : metric === "client-payment-loanfirst" ? " AND coalesce(is_loan,0) <> 0"
             : metric === "client-payment-partial" ? " AND (coalesce(is_loan,0) <> 0)=false AND coalesce(is_partial_payment,0) <> 0"
             : "";
+          // Partial GM installments received in the range also count here (old DRM
+          // partial_cash_in_hand_gm_pkr_by_date) — same rows as the AB report's partial_rcpt_stats.
+          const withInstallments = metric === "client-payment" || metric === "client-payment-partial";
           ({ rows } = await pool.query(`
-            SELECT drm_id, company_name, sales_person_name, payment_status, amount_usd, amount_pkr, created_at
-            FROM drm.gm_entries
-            WHERE coalesce(is_deleted,false)=false AND status IN ('Approved', 'Completed')
-              AND payment_status IN ('Cash Received','Online Paid','Customer Paid')
-              ${extra}
-              ${range("created_at")}
+            SELECT * FROM (
+              SELECT drm_id, company_name, sales_person_name, payment_status, amount_usd, amount_pkr,
+                     coalesce(account_manager_approved_at, created_at) AS created_at
+              FROM drm.gm_entries
+              WHERE coalesce(is_deleted,false)=false AND status IN ('Approved', 'Completed')
+                AND payment_status IN ('Cash Received','Online Paid','Customer Paid')
+                ${extra}
+                ${range("coalesce(account_manager_approved_at, created_at)")}
+              ${withInstallments ? `
+              UNION ALL
+              SELECT g.drm_id, g.company_name, g.sales_person_name,
+                     coalesce(pr.method, 'Installment') || ' (Installment' || coalesce(' #' || pr.installment_no, '') || ')',
+                     pr.amount_usd, CASE WHEN coalesce(pr.amount_pkr, 0) > 0 THEN pr.amount_pkr ELSE pr.amount_usd * coalesce(pr.dollar_rate, 0) END,
+                     pr.receipt_date
+              FROM drm.gm_partial_receipts pr
+              JOIN drm.gm_entries g ON g.id::text = pr.gm_id AND coalesce(g.is_loan, 0) = 0
+              WHERE coalesce(pr.method, '') NOT IN ('Extra Discount Paid', 'Customer Paid')
+                AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids lm WHERE lm.modern_table = 'gm_partial_receipts' AND lm.modern_id = pr.id::text)
+                ${range("pr.receipt_date")}` : ""}
+            ) x
             ORDER BY created_at DESC LIMIT 200
           `, params));
           break;
@@ -6146,8 +6216,8 @@ export function registerAccountRoutes(app: Express) {
           ({ rows } = await pool.query(`
             SELECT g.drm_id, g.company_name, pr.amount_usd, pr.amount_pkr, pr.method, pr.receipt_date
             FROM drm.gm_partial_receipts pr
-            LEFT JOIN drm.gm_entries g ON g.id::text = pr.gm_id
-            WHERE 1=1 ${range("pr.receipt_date")}
+            JOIN drm.gm_entries g ON g.id::text = pr.gm_id AND coalesce(g.is_loan, 0) <> 0
+            WHERE coalesce(pr.method, '') NOT IN ('Extra Discount Paid', 'Customer Paid') ${range("pr.receipt_date")}
             ORDER BY pr.receipt_date DESC LIMIT 200
           `, params));
           break;
@@ -6652,7 +6722,7 @@ export function registerAccountRoutes(app: Express) {
               AND g.status = 'Approved'
               AND (coalesce(g.is_partial_payment,0) <> 0) = false
               AND g.payment_status IS DISTINCT FROM 'Customer Paid'
-              AND g.created_at >= $1 AND g.created_at <= $2
+              AND coalesce(g.account_manager_approved_at, g.created_at) >= $1 AND coalesce(g.account_manager_approved_at, g.created_at) <= $2
               AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids lm WHERE lm.modern_table = 'gm_entries' AND lm.modern_id = g.id::text)
           ),
           client_partial AS (
@@ -7288,21 +7358,17 @@ export function registerAccountRoutes(app: Express) {
         };
       }
 
-      // Installments collected/total per Partial GM — same waterfall-allocation
-      // used for the Installments tab, kept consistent across both views.
+      // Installments collected/total per Partial GM — same per-row allocation as
+      // the Installments tab (shared util), so both views always agree.
+      const instReceiptsByGm = await loadInstallmentReceiptsByGm(
+        pool,
+        partialPayments.rows
+          .filter((r: any) => Array.isArray(r.installments) && r.installments.length && Number(r.partialPaidAmount || 0) > 0)
+          .map((r: any) => String(r.id)),
+      );
       const partialPaymentsWithInstallments = partialPayments.rows.map((row: any) => {
         const instArr = Array.isArray(row.installments) ? row.installments : [];
-        let remainingPaid = Number(row.partialPaidAmount || 0);
-        let installmentsCollected = 0;
-        for (const inst of instArr) {
-          const d = Number(inst?.dollar || 0);
-          if (d > 0 && remainingPaid >= d - 0.009) {
-            installmentsCollected++;
-            remainingPaid -= d;
-          } else {
-            break;
-          }
-        }
+        const installmentsCollected = countCollectedInstallments(instArr, instReceiptsByGm.get(String(row.id)) || []);
         if (!instArr.length && row.installmentsTotal != null) return row; // legacy pack already counted
         return { ...row, installmentsTotal: instArr.length, installmentsCollected };
       });

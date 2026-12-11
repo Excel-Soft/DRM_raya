@@ -145,6 +145,17 @@ export default function AccountManagerDashboard() {
     // Create Project queue must not hide it by default.
     const [filterType, setFilterType] = useState<'today' | 'account-pending' | 'hod-pending' | 'monthly' | 'monthly-task' | 'martini-status'>('today');
     const [createProjectPage, setCreateProjectPage] = useState(1);
+    // Account Quick Approval search (all tabs). Invoice tabs search on the server
+    // (they are paged there); Monthly Task / Martini filter their loaded rows.
+    const [quickSearch, setQuickSearch] = useState("");
+    const [quickSearchQ, setQuickSearchQ] = useState("");
+    useEffect(() => {
+        const t = setTimeout(() => {
+            setQuickSearchQ(quickSearch.trim());
+            setCreateProjectPage(1);
+        }, 350);
+        return () => clearTimeout(t);
+    }, [quickSearch]);
     const [invoicePage, setInvoicePage] = useState(1);
     const [createProjectOpen, setCreateProjectOpen] = useState(false);
     const [projectSubmitting, setProjectSubmitting] = useState(false);
@@ -650,7 +661,7 @@ export default function AccountManagerDashboard() {
         },
         enabled: filterType === "martini-status",
     });
-    const martiniRecords: any[] = martiniStatusQuery.data?.records || [];
+    const martiniRecordsAll: any[] = martiniStatusQuery.data?.records || [];
     const martiniTotals = martiniStatusQuery.data?.totals || { totalPkr: 0, totalPaid: 0, totalRemaining: 0, totalDollar: 0 };
 
     const martiniBuyerRefsQuery = useQuery({
@@ -717,16 +728,23 @@ export default function AccountManagerDashboard() {
         onError: (err: any) => toast({ title: "Error", description: err?.message || "Failed to record payment", variant: "destructive" }),
     });
 
-    const upcomingMonthlyTaskItems = monthlyTaskItems;
+    const quickSearchLower = quickSearchQ.toLowerCase();
+    const matchesQuickSearch = (...vals: any[]) =>
+        !quickSearchLower || vals.some((v) => v != null && String(v).toLowerCase().includes(quickSearchLower));
+    const upcomingMonthlyTaskItems = (monthlyTaskItems as any[]).filter((t: any) =>
+        matchesQuickSearch(t?.name, t?.branch, t?.dateLabel));
+    const martiniRecords: any[] = martiniRecordsAll.filter((r: any) =>
+        matchesQuickSearch(r?.buyer_name, r?.buyer_name_full, r?.buyer_reference, r?.legacy_history_id, r?.pay_status));
 
     // Create Project list — server-side pagination + monthly/today filters (old DRM:
     // MONTH(webxl_invoice.create_date) = MONTH(now())).
     const createProjectListQuery = useQuery({
-        queryKey: ["account-pending-quotations", "list", filterType, createProjectPage],
+        queryKey: ["account-pending-quotations", "list", filterType, createProjectPage, quickSearchQ],
         queryFn: async () => {
             const params = new URLSearchParams();
             params.set("limit", String(DASHBOARD_PAGE_SIZE));
             params.set("page", String(createProjectPage));
+            if (quickSearchQ) params.set("q", quickSearchQ);
             if (filterType === "monthly") params.set("period", "monthly");
             else if (filterType === "today") { params.set("period", "today"); }
             else if (filterType === "account-pending") { params.set("hod", "approved"); params.set("account", "pending"); }
@@ -753,7 +771,7 @@ export default function AccountManagerDashboard() {
         },
         refetchInterval: 30000,
     });
-    const createProjectCounts = createProjectCountsQuery.data?.counts || { today: 0, accountPending: 0, hodPending: 0 };
+    const createProjectCounts = createProjectCountsQuery.data?.counts || { today: 0, monthly: 0, accountPending: 0, hodPending: 0 };
 
     const dollarSystemQuery = useQuery({
         queryKey: ["account-dollar-system-list"],
@@ -1163,35 +1181,16 @@ export default function AccountManagerDashboard() {
                                         </span>
                                     </Button>
                                     <Button
-                                        variant={filterType === 'account-pending' ? 'default' : 'ghost'}
-                                        onClick={() => { setFilterType('account-pending'); setCreateProjectPage(1); }}
-                                        className={filterType === 'account-pending' ? 'bg-emerald-600 hover:bg-emerald-700 h-10 px-6 rounded-md' : 'text-slate-600 dark:text-slate-300 h-10 px-4'}
-                                    >
-                                        <span className="flex items-center gap-1.5">
-                                            Account Pending
-                                            <span className="flex items-center justify-center bg-amber-500 text-white min-w-[1.25rem] h-5 px-1 rounded-full text-[10px] font-bold">
-                                                {createProjectCounts.accountPending}
-                                            </span>
-                                        </span>
-                                    </Button>
-                                    <Button
-                                        variant={filterType === 'hod-pending' ? 'default' : 'ghost'}
-                                        onClick={() => { setFilterType('hod-pending'); setCreateProjectPage(1); }}
-                                        className={filterType === 'hod-pending' ? 'bg-emerald-600 hover:bg-emerald-700 h-10 px-6 rounded-md' : 'text-slate-600 dark:text-slate-300 h-10 px-4'}
-                                    >
-                                        <span className="flex items-center gap-1.5">
-                                            HOD Pending
-                                            <span className="flex items-center justify-center bg-rose-500 text-white min-w-[1.25rem] h-5 px-1 rounded-full text-[10px] font-bold">
-                                                {createProjectCounts.hodPending}
-                                            </span>
-                                        </span>
-                                    </Button>
-                                    <Button
                                         variant={filterType === 'monthly' ? 'default' : 'ghost'}
-                                        onClick={() => setFilterType('monthly')}
+                                        onClick={() => { setFilterType('monthly'); setCreateProjectPage(1); }}
                                         className={filterType === 'monthly' ? 'bg-emerald-600 hover:bg-emerald-700 h-10 px-6 rounded-md' : 'text-slate-600 dark:text-slate-300 h-10 px-4'}
                                     >
-                                        Monthly
+                                        <span className="flex items-center gap-1.5">
+                                            Monthly
+                                            <span className="flex items-center justify-center bg-sky-500 text-white min-w-[1.25rem] h-5 px-1 rounded-full text-[10px] font-bold">
+                                                {createProjectCounts.monthly ?? 0}
+                                            </span>
+                                        </span>
                                     </Button>
                                     <Button
                                         variant={filterType === 'monthly-task' ? 'default' : 'ghost'}
@@ -1215,6 +1214,18 @@ export default function AccountManagerDashboard() {
                                         {martiniBadgeCount}
                                     </div>
                                 </div>
+                            </div>
+                            <div className="w-full">
+                                <Input
+                                    value={quickSearch}
+                                    onChange={(e) => setQuickSearch(e.target.value)}
+                                    placeholder={
+                                        filterType === "monthly-task" ? "Search name or branch..."
+                                        : filterType === "martini-status" ? "Search buyer, reference or record ID..."
+                                        : "Search invoice #, company or sale person..."
+                                    }
+                                    className="h-9 w-full max-w-md"
+                                />
                             </div>
                         </CardHeader>
                         <CardContent className="p-0">
@@ -1350,9 +1361,11 @@ export default function AccountManagerDashboard() {
                                         </TableRow>
                                     ) : (
                                         martiniRecords.map((r: any) => {
-                                            const totalPkr = Number(r.pkr_amount || 0);
-                                            const paidPkr = Number(r.paid_pkr || 0);
-                                            const remainingPkr = Number(r.remaining_pkr || 0);
+                                            // Whole rupees only: paisa left over from the dollar-rate maths (e.g. 0.1) is ignored.
+                                            const totalPkr = Math.round(Number(r.pkr_amount || 0));
+                                            const paidPkr = Math.round(Number(r.paid_pkr || 0));
+                                            const rawRemaining = Number(r.remaining_pkr || 0);
+                                            const remainingPkr = rawRemaining < 1 ? 0 : Math.round(rawRemaining);
                                             const progress = totalPkr > 0 ? Math.min(100, Math.round((paidPkr / totalPkr) * 100)) : 0;
                                             const statusColor = r.pay_status === "Paid" ? "bg-emerald-500" : r.pay_status === "Delay" ? "bg-rose-500" : r.pay_status === "Not Show" ? "bg-slate-800" : r.pay_status === "Refund" ? "bg-slate-500" : r.pay_status === "Installment" ? "bg-amber-500" : "bg-slate-400";
                                             return (
@@ -1409,9 +1422,9 @@ export default function AccountManagerDashboard() {
                                     <tfoot>
                                         <TableRow className="bg-slate-50 dark:bg-zinc-900 font-bold">
                                             <TableCell colSpan={4}>Total</TableCell>
-                                            <TableCell className="text-right">PKR {martiniTotals.totalPkr.toLocaleString()}</TableCell>
-                                            <TableCell className="text-right text-emerald-600">PKR {martiniTotals.totalPaid.toLocaleString()}</TableCell>
-                                            <TableCell className="text-right text-rose-500">PKR {martiniTotals.totalRemaining.toLocaleString()}</TableCell>
+                                            <TableCell className="text-right">PKR {Math.round(Number(martiniTotals.totalPkr) || 0).toLocaleString()}</TableCell>
+                                            <TableCell className="text-right text-emerald-600">PKR {Math.round(Number(martiniTotals.totalPaid) || 0).toLocaleString()}</TableCell>
+                                            <TableCell className="text-right text-rose-500">PKR {Math.round(Number(martiniTotals.totalRemaining) || 0).toLocaleString()}</TableCell>
                                             <TableCell />
                                             <TableCell className="text-right">$ {martiniTotals.totalDollar.toLocaleString()}</TableCell>
                                             <TableCell colSpan={3} />

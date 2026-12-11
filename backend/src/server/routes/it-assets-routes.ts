@@ -81,6 +81,9 @@ const IT_WRITE_ROLES = [
   "domain_manager",
 ];
 
+// Editing / deleting a domain record is Admin / HOD only.
+const DOMAIN_EDIT_ROLES = ["admin", "super_admin", "super_hod", "hod"];
+
 function actorId(req: Request): string | null {
   return (req as any).user?.userId ?? null;
 }
@@ -491,7 +494,7 @@ router.post("/backups", requireRole(...IT_WRITE_ROLES), async (req, res) => {
   res.status(201).json(created);
 });
 
-router.patch("/domains/:id", requireRole(...IT_WRITE_ROLES), async (req, res) => {
+router.patch("/domains/:id", requireRole(...DOMAIN_EDIT_ROLES), async (req, res) => {
   const id = req.params.id;
   const existing = await itAssetsRepository.listDomains().then(rows => rows.find(r => r.id === id));
   if (!existing) return res.status(404).json({ error: "Domain not found" });
@@ -565,7 +568,7 @@ router.post("/domains/:id/followup", requireRole(...IT_WRITE_ROLES), async (req,
   res.status(201).json({ success: true, services, reservation: reservation || null });
 });
 
-router.delete("/domains/:id", requireRole(...IT_WRITE_ROLES), async (req, res) => {
+router.delete("/domains/:id", requireRole(...DOMAIN_EDIT_ROLES), async (req, res) => {
   const id = req.params.id;
   const existing = await itAssetsRepository.listDomains().then(rows => rows.find(r => r.id === id));
   if (!existing) return res.status(404).json({ error: "Domain not found" });
