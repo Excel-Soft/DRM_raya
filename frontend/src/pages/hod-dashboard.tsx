@@ -2508,9 +2508,9 @@ export default function HodDashboard() {
                       { label: "Daily Added GM Report", value: ">", nav: "/daily-reports/added-gm" },
                       { label: "Follow Up Report", value: ">", nav: "/reports/hod-follow-up" },
                       { label: "Follow-Up Meeting Report", value: ">", nav: "/reports/hod-meeting" },
-                      { label: "Quotation Report", value: ">", nav: "/reports/quotation-report" },
-                      { label: "IT Quotation Report", value: ">", nav: "/reports/it-quotation-report" },
-                      { label: "Renewals Without Quotation", value: ">", nav: "/reports/it-renewal-no-quotation" }
+                      { label: "Quotation Report", value: ">", nav: "/reports/quotation-report" }
+                      // IT Quotation Report / Renewals Without Quotation: hidden here for now (user, 2026-12-14);
+                      // still on the IT Manager dashboard.
                     ].map((item, idx) => (
                       <div
                         key={idx}
