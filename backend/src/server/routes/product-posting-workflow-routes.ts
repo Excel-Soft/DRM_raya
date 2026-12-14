@@ -324,8 +324,10 @@ router.get("/", async (req: any, res: any) => {
              LEFT JOIN drm.customers c ON c.id = p.customer_id`;
              
         let params = [];
+        // Cancelled / removed invoices (soft-deleted) are not listed.
+        query += ` WHERE coalesce(p.is_deleted, false) = false`;
         if (role === 'sales_executive') {
-            query += ` WHERE p.sales_exec_id = $1`;
+            query += ` AND p.sales_exec_id = $1`;
             params.push(userId);
         }
         

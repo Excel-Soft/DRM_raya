@@ -79,13 +79,28 @@ export const generateInvoicesAfterFinalGmApproval = async (gmId: string, actorUs
       SELECT 
         c.id as customer_id, 
         gm.company_name, 
-        gm.created_by 
+        gm.created_by,
+        -- Same New / Rc / Ec rule as the GM type shown elsewhere (dollar system receipts).
+        CASE
+          WHEN gm.renwal::text = '1' OR gm.entry_type = '1' OR gm.entry_type ILIKE 'New%' OR gm.gm_type::text = '1' OR gm.gm_type::text ILIKE 'New%' THEN 'New'
+          WHEN gm.renwal::text = '0' OR gm.entry_type = '0' OR gm.entry_type ILIKE 'Rc%' OR gm.gm_type::text = '0' OR gm.gm_type::text ILIKE 'Rc%' THEN 'Rc'
+          WHEN gm.renwal::text = '2' OR gm.entry_type = '2' OR gm.entry_type ILIKE 'Ec%' OR gm.gm_type::text = '2' OR gm.gm_type::text ILIKE 'Ec%' THEN 'Ec'
+          WHEN gm.renwal::text = '3' OR gm.entry_type = '3' OR gm.entry_type ILIKE 'Rc-Up%' OR gm.gm_type::text = '3' OR gm.gm_type::text ILIKE 'Rc-Up%' THEN 'Rc-Up'
+          ELSE 'Unknown'
+        END AS gm_kind
       FROM drm.gm_entries gm 
       LEFT JOIN drm.customers c ON gm.drm_id = c.drm_id 
       WHERE gm.id = $1
     `, [gmId]);
     if (rows.length === 0) return { synced: 0 };
     const gm = rows[0];
+
+    // Only a NEW customer (NC) GM gets the auto Minisite / Listing Page invoices (and so the
+    // projects made from them). Renewal (RC), expired (EC) and Rc-Up GMs do not.
+    if (gm.gm_kind !== "New") {
+      console.log(`[gm-invoice-generation] GM ${gmId} is ${gm.gm_kind}, not New: no auto invoices`);
+      return { synced: 0, skipped: "not_new" };
+    }
 
     await generateDefaultInvoicesForGm({
       gmId,
