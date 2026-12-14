@@ -42,6 +42,7 @@ type Period = "choose" | "TD" | "WC" | "MC" | "QC" | "YC" | "OverAll";
 interface SalesKpi {
     count: number;
     amount: number;
+    pkr?: number;
 }
 
 interface SalesOverviewData {
@@ -277,7 +278,7 @@ export default function ServiceExecutiveDashboard() {
                     </div>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 xl:grid-cols-4 2xl:grid-cols-8 gap-4">
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
                     {kpiCards.map(({ key, title, icon, color, iconBg }) => {
                         const kpiData = (salesData ?? emptySalesData)[key as keyof SalesOverviewData];
                         return (
@@ -286,6 +287,7 @@ export default function ServiceExecutiveDashboard() {
                                 title={title}
                                 count={isLoading ? 0 : (kpiData?.count ?? 0)}
                                 amount={isLoading ? 0 : (kpiData?.amount ?? 0)}
+                                pkr={isLoading ? 0 : (kpiData?.pkr ?? 0)}
                                 icon={icon}
                                 color={color}
                                 iconBg={iconBg}

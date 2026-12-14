@@ -4,6 +4,7 @@ import { z } from "zod";
 import { getPerformanceEvaluation } from "./performance-evaluation";
 import { authMiddleware } from "../middleware/auth.middleware";
 import { opportunitiesRepository } from "../repositories/opportunities.repository";
+import { computeExecutiveKpiCards } from "./service-executive-routes";
 import { activitiesRepository } from "../repositories/activities.repository";
 import { appointmentsRepository } from "../repositories/appointments.repository";
 import { targetsRepository } from "../repositories/targets.repository";
@@ -1387,76 +1388,10 @@ export function registerSalesRoutes(app: Express) {
       }
 
       const period = periodSchema.parse(req.query.period || "TD");
-      const { dateFrom, dateTo } = getDateRangeForPeriod(period);
-
-      // Get customer counts for the user within the period. Some customer-creation
-      // paths only set created_by (not owner_user_id) — fall back the same way
-      // crm-routes.ts's customer search already does, or leads created without an
-      // explicit owner silently never counted here.
-      const { rows } = await pool.query(
-        `SELECT coalesce(status, 'New') as status, count(*) as count
-         FROM drm.customers
-         WHERE coalesce(owner_user_id, created_by) = $1
-           AND created_at >= $2
-           AND created_at <= $3
-         GROUP BY coalesce(status, 'New')`,
-        [req.user.userId, dateFrom, dateTo]
-      );
-
-      let totalContact = 0;
-      let newCount = 0;
-      let renewCount = 0;
-      let expireCount = 0;
-
-      for (const r of rows) {
-        const cnt = Number(r.count) || 0;
-        totalContact += cnt;
-        if (r.status === 'New') newCount += cnt;
-        else if (r.status === 'Renew') renewCount += cnt;
-        else if (r.status === 'Expire') expireCount += cnt;
-      }
-
-      const totalAmount = await opportunitiesRepository.getTotalAmount(req.user.userId, dateFrom, dateTo);
-
-      logDebug("[sales/overview] totals", { total: totalContact, newCount, renewCount, expireCount, totalAmount });
-
-      // For now, use simplified calculations for other KPIs
-      // In production, these would be based on actual business logic
-      const salesData: SalesOverviewData = {
-        totalContact: {
-          count: totalContact,
-          amount: Math.round(parseFloat(totalAmount)),
-        },
-        new: {
-          count: newCount,
-          amount: Math.round(parseFloat(totalAmount) * 0.4), // ~40% of total
-        },
-        renew: {
-          count: renewCount,
-          amount: Math.round(parseFloat(totalAmount) * 0.35), // ~35% of total
-        },
-        expire: {
-          count: expireCount,
-          amount: 0,
-        },
-        vm: {
-          count: Math.round(totalContact * 0.2),
-          amount: Math.round(parseFloat(totalAmount) * 0.1),
-        },
-        kwa: {
-          count: Math.round(totalContact * 0.25),
-          amount: Math.round(parseFloat(totalAmount) * 0.08),
-        },
-        psa: {
-          count: Math.round(totalContact * 0.1),
-          amount: Math.round(parseFloat(totalAmount) * 0.05),
-        },
-        sponsor: {
-          count: Math.round(totalContact * 0.05),
-          amount: Math.round(parseFloat(totalAmount) * 0.02),
-        },
-      };
-
+      // Same real figures as the old DRM executive dashboard (GM entries owned by the user by
+      // renewal type / package, KWA / PSA / Sponsor records, assigned companies), each with
+      // its dollar and PKR amount. Replaces the earlier estimated percentages.
+      const salesData = await computeExecutiveKpiCards(req.user.userId, period);
       res.json(salesData);
     } catch (error) {
       if (error instanceof z.ZodError) {
