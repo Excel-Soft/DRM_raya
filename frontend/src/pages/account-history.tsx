@@ -75,6 +75,7 @@ const paymentFormSchema = z.object({
     paymentMethod: z.string().default("Cash"),
     detail: z.string().optional(),
     entryDate: z.string().optional(),
+    receiptNumber: z.string().max(60, "Max 60 characters").optional(),
 });
 
 type PaymentFormValues = z.infer<typeof paymentFormSchema>;
@@ -171,6 +172,7 @@ export default function AccountHistory() {
                 paymentMethod: data.paymentMethod,
                 notes: data.detail,
                 entryDate: data.entryDate,
+                receiptNumber: data.receiptNumber?.trim() || undefined,
                 receiptImage,
             });
             if (!res.ok) throw new Error("Failed to record payment");
@@ -208,7 +210,9 @@ export default function AccountHistory() {
 
     const openPaymentModal = (inv: Invoice) => {
         setSelectedInvoice(inv);
-        paymentForm.reset({ amount: "", paymentMethod: "Cash", detail: "", entryDate: new Date().toISOString().split('T')[0] });
+        // Today in Pakistan (the browser may not be on PKT).
+        const pkToday = new Date(Date.now() + 5 * 60 * 60 * 1000).toISOString().split('T')[0];
+        paymentForm.reset({ amount: "", paymentMethod: "Cash", detail: "", receiptNumber: "", entryDate: pkToday });
         setReceiptFile(null);
         setPaymentModalOpen(true);
     };
@@ -392,7 +396,7 @@ export default function AccountHistory() {
                                     <TableRow key={rec.id} className="hover:bg-slate-50/50 dark:hover:bg-zinc-800 border-slate-100 transition-colors dark:border-zinc-800">
                                         <TableCell className="text-[13px] font-bold text-slate-700 py-3 pl-4 dark:text-zinc-300">{inv ? getInvoiceTitle(inv) : "-"}</TableCell>
                                         <TableCell className="text-[13px] text-slate-600 py-3 dark:text-zinc-400">{inv?.invoiceNumber || "-"}</TableCell>
-                                        <TableCell className="text-[13px] text-slate-500 py-3 dark:text-zinc-400">{rec.id.slice(0, 8)}</TableCell>
+                                        <TableCell className="text-[13px] text-slate-500 py-3 dark:text-zinc-400">{(rec as any).receiptNumber || rec.id.slice(0, 8)}</TableCell>
                                         <TableCell className="text-[13px] font-bold text-emerald-600 py-3">{Number(rec.amount).toLocaleString()} {rec.currency}</TableCell>
                                         <TableCell className="text-[13px] text-slate-600 py-3 dark:text-zinc-400">{rec.remarks || "-"}</TableCell>
                                         <TableCell className="text-[13px] text-slate-500 py-3 dark:text-zinc-400">{formatSafeDate(rec.entryDate, "dd/MM/yyyy hh:mm a")}</TableCell>
@@ -466,7 +470,7 @@ export default function AccountHistory() {
                                 {invReceipts.map((rec) => (
                                     <TableRow key={rec.id} className="hover:bg-slate-50/50 dark:hover:bg-zinc-800 border-slate-100 dark:border-zinc-800">
                                         <TableCell className="text-[13px] font-bold text-slate-700 py-3 pl-4 dark:text-zinc-300">{title}</TableCell>
-                                        <TableCell className="text-[13px] text-slate-500 py-3 dark:text-zinc-400">{rec.id.slice(0, 8)}</TableCell>
+                                        <TableCell className="text-[13px] text-slate-500 py-3 dark:text-zinc-400">{(rec as any).receiptNumber || rec.id.slice(0, 8)}</TableCell>
                                         <TableCell className="text-[13px] font-bold text-emerald-600 py-3 text-right"><AmountCell amount={Number(rec.amount)} inv={inv} /></TableCell>
                                         <TableCell className="text-[13px] font-bold text-rose-600 py-3 text-right"><AmountCell amount={due} inv={inv} /></TableCell>
                                         <TableCell className="text-[13px] text-slate-600 py-3 dark:text-zinc-400">{rec.remarks || "-"}</TableCell>
@@ -534,17 +538,16 @@ export default function AccountHistory() {
 
                 {/* Make Payment Dialog */}
                 <Dialog open={paymentModalOpen} onOpenChange={setPaymentModalOpen}>
-                    <DialogContent className="sm:max-w-[450px] max-h-[90vh] flex flex-col border-none shadow-2xl p-0 overflow-hidden rounded-2xl">
-                        <DialogHeader className="bg-[#f8fafc] p-6 border-b border-gray-100 shrink-0 dark:bg-zinc-900 dark:border-zinc-800">
+                    <DialogContent className="sm:max-w-[820px] w-[95vw] max-h-[92vh] flex flex-col border-none shadow-2xl p-0 overflow-hidden rounded-2xl">
+                        <DialogHeader className="bg-[#f8fafc] px-6 py-4 border-b border-gray-100 shrink-0 dark:bg-zinc-900 dark:border-zinc-800">
                             <DialogTitle className="text-xl font-black text-[#1e293b] flex items-center gap-2 dark:text-zinc-100">
                                 <Wallet className="h-5 w-5 text-[#10b981] dark:text-zinc-100" />
                                 MAKE <span className="text-[#10b981] dark:text-zinc-100">PAYMENT</span>
                             </DialogTitle>
                         </DialogHeader>
-                        <div className="p-6 overflow-y-auto flex-1 min-h-0">
+                        <div className="px-6 py-5 overflow-y-auto flex-1 min-h-0">
                             <Form {...paymentForm}>
-                                <form onSubmit={paymentForm.handleSubmit(onSubmitPayment)} className="space-y-4">
-                                    <div className="grid grid-cols-2 gap-4">
+                                <form onSubmit={paymentForm.handleSubmit(onSubmitPayment)} className="grid grid-cols-1 md:grid-cols-2 md:grid-flow-row-dense gap-x-5 gap-y-4">
                                         <div className="space-y-2">
                                             <Label className="text-[10px] font-bold text-slate-500 uppercase tracking-widest dark:text-zinc-400">Company Name</Label>
                                             <Input value={companyId || ""} disabled className="h-11 border-slate-200 font-bold dark:border-zinc-800" />
@@ -553,7 +556,6 @@ export default function AccountHistory() {
                                             <Label className="text-[10px] font-bold text-slate-500 uppercase tracking-widest dark:text-zinc-400">Invoice #</Label>
                                             <Input value={selectedInvoice?.invoiceNumber || ""} disabled className="h-11 border-slate-200 font-bold dark:border-zinc-800" />
                                         </div>
-                                    </div>
 
                                     {(() => {
                                         const selectedFinancials = selectedInvoice ? computeInvoiceFinancials(selectedInvoice) : null;
@@ -620,13 +622,13 @@ export default function AccountHistory() {
                                     />
 
                                     {paymentThresholdPreview?.showBelowWarning && (
-                                        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-[11px] leading-relaxed text-amber-900 dark:border-amber-900/40 dark:bg-amber-950/40 dark:text-amber-100">
+                                        <div className="md:col-span-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-[11px] leading-relaxed text-amber-900 dark:border-amber-900/40 dark:bg-amber-950/40 dark:text-amber-100">
                                             After this payment, total received will be {formatPkr(paymentThresholdPreview.cumulativePkr)} — below 33% ({formatPkr(paymentThresholdPreview.minPkr)} of {formatPkr(paymentThresholdPreview.totalPkr)}).
                                             The project will <span className="font-bold">not</span> be created yet. Sales will be notified.
                                         </div>
                                     )}
                                     {paymentThresholdPreview?.showCreateHint && (
-                                        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-[11px] leading-relaxed text-emerald-900 dark:border-emerald-900/40 dark:bg-emerald-950/40 dark:text-emerald-100">
+                                        <div className="md:col-span-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-[11px] leading-relaxed text-emerald-900 dark:border-emerald-900/40 dark:bg-emerald-950/40 dark:text-emerald-100">
                                             This payment reaches 33% ({formatPkr(paymentThresholdPreview.cumulativePkr)} of {formatPkr(paymentThresholdPreview.totalPkr)}). Saving will create the PMS project and notify Sales.
                                         </div>
                                     )}
@@ -656,9 +658,23 @@ export default function AccountHistory() {
 
                                     <FormField
                                         control={paymentForm.control}
-                                        name="detail"
+                                        name="receiptNumber"
                                         render={({ field }) => (
                                             <FormItem>
+                                                <FormLabel className="text-[10px] font-bold text-slate-500 uppercase tracking-widest dark:text-zinc-400">Receipt Number (Optional)</FormLabel>
+                                                <FormControl>
+                                                    <Input placeholder="e.g. 10234" maxLength={60} {...field} className="h-11 border-slate-200 font-medium dark:border-zinc-800" />
+                                                </FormControl>
+                                                <FormMessage className="text-[10px]" />
+                                            </FormItem>
+                                        )}
+                                    />
+
+                                    <FormField
+                                        control={paymentForm.control}
+                                        name="detail"
+                                        render={({ field }) => (
+                                            <FormItem className="md:col-span-2">
                                                 <FormLabel className="text-[10px] font-bold text-slate-500 uppercase tracking-widest dark:text-zinc-400">Detail</FormLabel>
                                                 <FormControl>
                                                     <Textarea placeholder="Payment details..." {...field} className="min-h-[60px] border-slate-200 resize-none text-sm dark:border-zinc-800" />
@@ -668,7 +684,7 @@ export default function AccountHistory() {
                                         )}
                                     />
 
-                                    <div className="space-y-2">
+                                    <div className="space-y-2 md:col-span-2">
                                         <Label className="text-[10px] font-bold text-slate-500 uppercase tracking-widest dark:text-zinc-400">Screenshot (Optional)</Label>
                                         <Input
                                             type="file"
@@ -679,7 +695,7 @@ export default function AccountHistory() {
                                         {receiptFile && <p className="text-[11px] text-slate-400">{receiptFile.name}</p>}
                                     </div>
 
-                                    <DialogFooter className="pt-2 gap-2">
+                                    <DialogFooter className="md:col-span-2 pt-2 gap-2">
                                         <Button type="button" variant="ghost" onClick={() => setPaymentModalOpen(false)} className="h-10 text-xs font-bold text-slate-400">Close</Button>
                                         <Button type="submit" disabled={makePaymentMutation.isPending} className="h-10 px-6 text-xs bg-[#10b981] hover:bg-[#059669] text-white shadow-lg font-bold">
                                             {makePaymentMutation.isPending ? "Saving..." : "Save"}
@@ -721,7 +737,7 @@ export default function AccountHistory() {
                                             invoiceReceipts.map((rec) => (
                                                 <TableRow key={rec.id} className="hover:bg-slate-50/50 dark:hover:bg-zinc-800 border-slate-100 transition-colors dark:border-zinc-800">
                                                     <TableCell className="text-[13px] font-bold text-slate-700 py-3 pl-6 dark:text-zinc-300">{selectedInvoice?.invoiceNumber || "-"}</TableCell>
-                                                    <TableCell className="text-[13px] text-slate-500 py-3 dark:text-zinc-400">{rec.id.slice(0, 8)}</TableCell>
+                                                    <TableCell className="text-[13px] text-slate-500 py-3 dark:text-zinc-400">{(rec as any).receiptNumber || rec.id.slice(0, 8)}</TableCell>
                                                     <TableCell className="text-[13px] font-bold text-emerald-600 py-3">{Number(rec.amount).toLocaleString()} {rec.currency}</TableCell>
                                                     <TableCell className="text-[13px] text-slate-600 py-3 dark:text-zinc-400">{rec.remarks || "-"}</TableCell>
                                                     <TableCell className="text-[13px] text-slate-500 py-3 dark:text-zinc-400">{formatSafeDate(rec.entryDate, 'dd/MM/yyyy HH:mm:ss')}</TableCell>
@@ -757,7 +773,7 @@ export default function AccountHistory() {
                                 <div className="grid grid-cols-2 gap-4">
                                     <div>
                                         <Label className="text-[10px] font-bold text-slate-500 uppercase tracking-widest dark:text-zinc-400">Rec Id</Label>
-                                        <p className="text-sm font-bold text-slate-700 dark:text-zinc-300">{viewReceipt.id.slice(0, 20)}</p>
+                                        <p className="text-sm font-bold text-slate-700 dark:text-zinc-300">{(viewReceipt as any).receiptNumber || viewReceipt.id.slice(0, 20)}</p>
                                     </div>
                                     <div>
                                         <Label className="text-[10px] font-bold text-slate-500 uppercase tracking-widest dark:text-zinc-400">Amount</Label>
