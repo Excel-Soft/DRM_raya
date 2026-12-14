@@ -1,6 +1,7 @@
 import type { Express } from "express";
 import { z } from "zod";
 import { pool } from "../db";
+import { notifyUserIds, notifyHodsOfSubmission } from "../utils/action-notify";
 import type { PoolClient } from "pg";
 import type { DownstreamKind } from "../../shared/gm-package-catalog";
 import {
@@ -10,6 +11,7 @@ import {
   resolveDownstreamKindForQuotation,
   validateQuotationItemsForCustomer,
   findDuplicateQuotationForService,
+  inferDownstreamKindFromQuotation,
   duplicateQuotationMessage,
   type QuotationItemEligibility,
 } from "../services/sales-workflow.service";
@@ -115,6 +117,32 @@ const quotationBaseSchema = z
 type ParsedQuotation = z.infer<typeof quotationBaseSchema>;
 
 let ensureQuotationTablesPromise: Promise<void> | null = null;
+/** Bell notification to the quotation's creator about a HOD decision. */
+function notifyQuotationCreator(
+  row: any,
+  actorId: string | null | undefined,
+  decision: "approved" | "rejected" | "pending",
+  reason?: string | null,
+) {
+  if (!row?.created_by) return;
+  const company = row.company || "a company";
+  const message =
+    decision === "approved"
+      ? `Your quotation for '${company}' has been approved by HOD.`
+      : decision === "rejected"
+        ? `Your quotation for '${company}' was rejected by HOD${reason ? `: ${reason}` : "."}`
+        : `Your quotation for '${company}' was sent back to you as Pending by HOD. Please edit and resubmit it.`;
+  void notifyUserIds([row.created_by], {
+    actorId,
+    message,
+    type: decision === "approved" ? "SUCCESS" : decision === "rejected" ? "WARNING" : "INFO",
+    module: "quotations",
+    entityType: "quotation",
+    entityId: String(row.id),
+    targetUrl: "/sales/dashboard",
+  });
+}
+
 async function ensureQuotationTables() {
   if (ensureQuotationTablesPromise) return ensureQuotationTablesPromise;
   ensureQuotationTablesPromise = (async () => {
@@ -836,6 +864,16 @@ export function registerQuotationRoutes(app: Express) {
           where id = $1 returning *`,
         [req.params.id, req.user.userId],
       );
+      if (updated.rows[0]) {
+        void notifyHodsOfSubmission({
+          actorId: req.user.userId,
+          what: "quotation",
+          company: (updated.rows[0] as any).company,
+          module: "quotations",
+          entityType: "quotation",
+          entityId: String(req.params.id),
+        });
+      }
       res.json({ success: true, data: mapQuotationRow(updated.rows[0]) });
     } catch (err: any) {
       console.error("Error confirming quotation", err);
@@ -878,6 +916,7 @@ export function registerQuotationRoutes(app: Express) {
         // approved/rejected (e.g. from the Quotation Report) must not be re-processed.
         return res.status(409).json({ error: "ALREADY_PROCESSED", message: "This quotation was already approved or rejected (e.g. from Quotation Report). The list has been refreshed." });
       }
+      notifyQuotationCreator(updated.rows[0], req.user.userId, "approved");
       res.json({ success: true, data: mapQuotationRow(updated.rows[0]) });
     } catch (err: any) {
       console.error("Error approving quotation", err);
@@ -906,6 +945,7 @@ export function registerQuotationRoutes(app: Express) {
       if (!updated.rows[0]) {
         return res.status(409).json({ error: "ALREADY_PROCESSED", message: "This quotation was already approved or rejected (e.g. from Quotation Report). A rejected quotation is already on the sales executive's Rejected tab. The list has been refreshed." });
       }
+      notifyQuotationCreator(updated.rows[0], req.user.userId, "rejected", reason);
       res.json({ success: true, data: mapQuotationRow(updated.rows[0]) });
     } catch (err: any) {
       console.error("Error rejecting quotation", err);
@@ -937,6 +977,17 @@ export function registerQuotationRoutes(app: Express) {
           returning *`,
         [req.params.id, req.user.userId],
       );
+      if (updated.rows[0]) {
+        void notifyHodsOfSubmission({
+          actorId: req.user.userId,
+          what: "quotation",
+          company: (updated.rows[0] as any).company,
+          resubmitted: true,
+          module: "quotations",
+          entityType: "quotation",
+          entityId: String(req.params.id),
+        });
+      }
       res.json({ success: true, data: mapQuotationRow(updated.rows[0]) });
     } catch (err: any) {
       console.error("Error resubmitting quotation", err);
@@ -1008,6 +1059,7 @@ export function registerQuotationRoutes(app: Express) {
         else if (r.converted_gm_id) statusComment = "Converted to GM";
         else if (r.hod_status === "approved") statusComment = "Approved";
         else if (r.confirmed_at) statusComment = "Awaiting HOD";
+        const hodComment = typeof r.hod_comment === "string" && r.hod_comment.trim() ? r.hod_comment.trim() : null;
         return {
           rowNumber: idx + 1,
           id: r.id,
@@ -1016,6 +1068,8 @@ export function registerQuotationRoutes(app: Express) {
           serviceDetails: serviceSummary,
           date: r.converted_invoice_id || r.converted_gm_id ? r.converted_at : r.created_at,
           statusComment,
+          status: r.hod_status === "rejected" ? "Rejected" : statusComment,
+          hodComment,
           isConfirmed: !!r.confirmed_at,
           isApproved: r.hod_status === "approved",
           isRejected: r.hod_status === "rejected",
@@ -1035,10 +1089,8 @@ export function registerQuotationRoutes(app: Express) {
       // it belongs in the "converted" bucket too.
       const convertedInvoices = rows.filter((r) => r.isConverted || r.isGmConverted);
       const approved = rows.filter((r) => r.isApproved && !r.isConverted && !r.isGmConverted);
-      // HOD-rejected first, so the salesperson sees what needs Edit / Delete / Resubmit.
-      const pendingRejected = rows
-        .filter((r) => !r.isApproved && !r.isConverted && !r.isGmConverted)
-        .sort((x, y) => Number(y.isRejected) - Number(x.isRejected));
+      // Most recent first (rows already come ordered by created_at desc).
+      const pendingRejected = rows.filter((r) => !r.isApproved && !r.isConverted && !r.isGmConverted);
       res.json({
         success: true,
         approved: { count: approved.length, items: approved },
@@ -1062,22 +1114,44 @@ export function registerQuotationRoutes(app: Express) {
       await ensureQuotationTables();
       const result = await pool.query(
         `select q.id, q.company, q.confirmed_at, q.created_at, u.name as created_by_name, q.hod_comment,
-                coalesce(string_agg(distinct qi.detail, ', ') filter (where qi.detail is not null and qi.detail != ''), '') as service_details
+                coalesce(string_agg(distinct qi.detail, ', ') filter (where qi.detail is not null and qi.detail != ''), '') as service_details,
+                -- Company type: NC = never had a GM, RC = last GM within a year (active member),
+                -- EC = last GM older than a year (membership expired).
+                case when lg.last_gm is null then 'NC'
+                     when lg.last_gm >= now() - interval '1 year' then 'RC'
+                     else 'EC' end as company_type
            from quotations q
            left join quotation_items qi on qi.quotation_id = q.id
            left join drm.users u on u.id::text = q.created_by
+           left join lateral (
+             select max(g.created_at) as last_gm from drm.gm_entries g
+              where g.customer_id::text = q.customer_id::text and coalesce(g.is_deleted, false) = false
+                and coalesce(g.approval_status, '') not ilike '%reject%'
+           ) lg on true
           -- old-DRM quotations carry hod_status 'Pending' (= no HOD decision yet)
           where q.confirmed_at is not null and (q.hod_status is null or lower(q.hod_status) = 'pending')
-          group by q.id, u.name
+          group by q.id, u.name, lg.last_gm
           order by q.confirmed_at desc
           limit 200`,
       );
+      // GM (membership package) vs Service quotation — same classifier the GM/invoice flow uses.
+      const kinds = new Map<string, string | null>();
+      if (result.rows.length) {
+        const kc = await pool.connect();
+        try {
+          for (const r of result.rows) kinds.set(String(r.id), await inferDownstreamKindFromQuotation(kc, String(r.id)));
+        } finally {
+          kc.release();
+        }
+      }
       res.json({
         success: true,
         data: result.rows.map((r: any, idx: number) => ({
           rowNumber: idx + 1,
           id: r.id,
           company: r.company,
+          sourceKind: kinds.get(String(r.id)) === "gm" ? "GM" : kinds.get(String(r.id)) === "invoice" ? "Service" : null,
+          companyType: r.company_type,
           serviceDetails: r.service_details || "-",
           createdBy: r.created_by_name || "-",
           confirmedAt: r.confirmed_at,
@@ -1260,9 +1334,12 @@ export function registerQuotationRoutes(app: Express) {
           [req.params.id, req.user.userId, reason],
         );
       } else {
+        // Pending = send back to the salesperson: clear the HOD decision AND the submit
+        // (confirmed_at), so it sits in the user's Pending tab to edit / resubmit and does
+        // not reappear in the HOD dashboard queue (which lists confirmed + undecided).
         updated = await pool.query<QuotationRow>(
           `update quotations set hod_status = null, hod_reviewed_by = null, hod_reviewed_at = null, hod_comment = null,
-                  confirmed_at = coalesce(confirmed_at, now()), updated_at = now()
+                  confirmed_at = null, updated_at = now()
             where id = $1 and converted_invoice_id is null and converted_gm_id is null and converted_at is null
             returning *`,
           [req.params.id],
@@ -1271,6 +1348,12 @@ export function registerQuotationRoutes(app: Express) {
       if (!updated.rows[0]) {
         return res.status(409).json({ error: "LOCKED", message: "Cannot update status. Quotation is already converted to an active Invoice or GM." });
       }
+      notifyQuotationCreator(
+        updated.rows[0],
+        req.user.userId,
+        status as "approved" | "rejected" | "pending",
+        status === "rejected" ? updated.rows[0].hod_comment : null,
+      );
       res.json({ success: true, data: mapQuotationRow(updated.rows[0]) });
     } catch (err: any) {
       console.error("Error updating quotation report status", err);
