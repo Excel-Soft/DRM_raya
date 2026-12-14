@@ -243,7 +243,14 @@ router.get("/me", authMiddleware, async (req: Request, res: Response) => {
         ? user.roles.map((r) => normalizeRole(r))
         : [normalizeRole(user.role)];
 
-    const activeRole = resolveActiveRoleId(
+    // An impersonation token (admin "Acting as" a role) was issued only after the
+    // admin check in POST /api/admin/impersonate, and its role need not be one of the
+    // admin's own assigned roles — trust it instead of falling back to the primary
+    // role (which sent "AI Assistant Manager" to the Account Manager dashboard).
+    const impersonatedRole = (req.user as any)?.impersonatorId
+      ? normalizeRole(String((req.user as any)?.activeRoleId || (req.user as any)?.roleId || ""))
+      : "";
+    const activeRole = impersonatedRole || resolveActiveRoleId(
       (req.user as any)?.activeRoleId,
       user.role,
       userRoles,

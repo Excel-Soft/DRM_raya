@@ -338,7 +338,18 @@ export default function SuperAdminDashboard() {
             }
             const res = await apiRequest("PATCH", `/api/users/${id}`, cleanData);
             const json = await res.json();
-            if (!res.ok) throw new Error(json.error || "Update failed");
+            if (!res.ok) {
+                const err = json?.error;
+                const issue = Array.isArray(err?.details) ? err.details[0] : null;
+                const message = typeof err === "string"
+                    ? err
+                    : issue?.path === "password"
+                        ? "Password must be at least 6 characters"
+                        : issue?.message
+                            ? `${issue.path ? `${issue.path}: ` : ""}${issue.message}`
+                            : err?.message || json?.message || "Update failed";
+                throw new Error(message);
+            }
             return json;
         },
         onSuccess: () => {
@@ -963,6 +974,9 @@ const UserCard = ({ user, roles, onUpdate, onDelete, isUpdating }: { user: User,
             ...formData,
             roles: [...formData.roles],
             role: formData.roles[0],
+            // The field is pre-filled with the current password (often an old-DRM one shorter
+            // than the 6-character minimum): send it only when it was actually changed.
+            password: formData.password !== (user.password || "") ? formData.password : "",
         };
         onUpdate(user.id, dataToSend);
     };
