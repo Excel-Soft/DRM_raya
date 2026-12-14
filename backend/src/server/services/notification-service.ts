@@ -37,9 +37,32 @@ async function insertNotification(input: NotificationInput): Promise<void> {
   });
 }
 
+export type NotifyUsersOpts = Omit<NotificationInput, "userId"> & {
+  /** The person who did the action: never notified about their own action. */
+  actorId?: string | null;
+};
+
 export const NotificationService = {
   async notify(input: NotificationInput): Promise<void> {
     await insertNotification(input);
+  },
+
+  /**
+   * Bell notification to one or more users after an action (approve / reject / assign /
+   * submit ...). Empty / duplicate ids and the actor are skipped. Never throws: a failed
+   * notification must not fail the action that triggered it.
+   */
+  async notifyUsers(userIds: Array<string | null | undefined>, opts: NotifyUsersOpts): Promise<void> {
+    const actor = String(opts.actorId ?? "").trim();
+    const ids = Array.from(new Set(userIds.map((u) => String(u ?? "").trim()).filter((u) => u && u !== actor)));
+    const { actorId: _a, ...rest } = opts;
+    await Promise.all(
+      ids.map((userId) =>
+        insertNotification({ ...rest, userId }).catch((e) =>
+          console.error("[notify] failed:", (e as any)?.message ?? e),
+        ),
+      ),
+    );
   },
 
   async createNotification(input: NotificationInput): Promise<void> {

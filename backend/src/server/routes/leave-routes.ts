@@ -7,6 +7,7 @@ import { requireActionPermission } from "./middleware/action-permission";
 import { ActivityLogService } from "./services/activity-service";
 import { sendApiError, sendError, ApiError } from "../utils/api-error";
 import { ValidationService } from "./services/validation.service";
+import { notifyFromSql, notifyUserIds } from "../utils/action-notify";
 
 // Resolve the caller's effective (active) role from the auth payload.
 function callerRole(req: any): string {
@@ -297,6 +298,16 @@ export function registerLeaveRoutes(app: Express) {
         details: `Approved by role ${normalizeRole(callerRole(req))}`,
       });
 
+      {
+      const fmtD = (v: any) => { const d = v ? new Date(v) : null; return d && !isNaN(d.getTime()) ? d.toLocaleDateString("en-GB", { day: "2-digit", month: "short" }) : ""; };
+      const range = [fmtD((request as any).fromDate), fmtD((request as any).toDate)].filter(Boolean).join(" – ");
+      void notifyUserIds([(request as any).userId], {
+        actorId: userId,
+        message: `Your leave request${range ? ` (${range})` : ""} was approved.`,
+        type: "SUCCESS", module: "hr", entityType: "leave_request", entityId: req.params.id, targetUrl: "/hr/leave-request",
+      });
+      }
+
       res.json(request);
     } catch (error) {
       console.error("Error approving leave request:", error);
@@ -342,6 +353,16 @@ export function registerLeaveRoutes(app: Express) {
         resourceId: req.params.id,
         details: `Rejected by role ${normalizeRole(callerRole(req))}`,
       });
+
+      {
+      const fmtD = (v: any) => { const d = v ? new Date(v) : null; return d && !isNaN(d.getTime()) ? d.toLocaleDateString("en-GB", { day: "2-digit", month: "short" }) : ""; };
+      const range = [fmtD((request as any).fromDate), fmtD((request as any).toDate)].filter(Boolean).join(" – ");
+      void notifyUserIds([(request as any).userId], {
+        actorId: userId,
+        message: `Your leave request${range ? ` (${range})` : ""} was rejected${reason ? `: ${reason}` : "."}`,
+        type: "WARNING", module: "hr", entityType: "leave_request", entityId: req.params.id, targetUrl: "/hr/leave-request",
+      });
+      }
 
       res.json(request);
     } catch (error) {

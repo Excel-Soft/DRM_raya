@@ -66,6 +66,24 @@ import { cn } from "@/lib/utils";
 import { GmApprovalCard } from "@/components/gm-approval-card";
 import { CompanyHistoryLink } from "@/components/company-history-link";
 
+/** GM / Service origin and NC / RC / EC company type for pending quotations and invoices. */
+function SourceTypeBadges({ sourceKind, companyType }: { sourceKind?: string | null; companyType?: string | null }) {
+    return (
+        <>
+            {sourceKind && (
+                <span className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide border ${sourceKind === "GM" ? "bg-violet-100 text-violet-700 border-violet-200" : "bg-emerald-100 text-emerald-700 border-emerald-200"}`}>
+                    {sourceKind}
+                </span>
+            )}
+            {companyType && (
+                <span className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide border ${companyType === "NC" ? "bg-blue-100 text-blue-700 border-blue-200" : companyType === "RC" ? "bg-amber-100 text-amber-700 border-amber-200" : "bg-rose-100 text-rose-700 border-rose-200"}`} title={companyType === "NC" ? "New company" : companyType === "RC" ? "Renewal company" : "Expired company"}>
+                    {companyType}
+                </span>
+            )}
+        </>
+    );
+}
+
 interface SuperHODStats {
     totalGMEntries: number;
     pendingHOD: number;
@@ -299,6 +317,7 @@ function PendingApprovalsList() {
                                                 <Badge className="bg-blue-100 text-blue-700 border-blue-200">
                                                     {entry.source?.replace('_', ' ') || "Other"}
                                                 </Badge>
+                                                <SourceTypeBadges sourceKind={(entry as any).sourceKind} companyType={(entry as any).companyType} />
                                             </div>
                                             <p className="text-sm text-slate-600 mb-2 dark:text-zinc-300">
                                                 ID: <span className="font-mono font-medium">{entry.referenceId || entry.id}</span>
@@ -1100,7 +1119,7 @@ export default function SuperHODDashboard() {
                                                             return paginated.map((row, i) => (
                                                             <TableRow key={row.id} className="bg-white border-b border-slate-100 hover:bg-slate-50 transition-colors dark:bg-zinc-900 dark:hover:bg-zinc-800 dark:border-zinc-800">
                                                                 <TableCell className="text-xs font-semibold text-slate-800 dark:text-zinc-100">{(currentPage - 1) * ITEMS_PER_PAGE + i + 1}</TableCell>
-                                                                <TableCell className="text-xs font-bold text-slate-800 dark:text-zinc-100"><CompanyHistoryLink name={row.company} /></TableCell>
+                                                                <TableCell className="text-xs font-bold text-slate-800 dark:text-zinc-100"><div className="flex items-center gap-1.5 flex-wrap"><CompanyHistoryLink name={row.company} /><SourceTypeBadges sourceKind={row.sourceKind} companyType={row.companyType} /></div></TableCell>
                                                                 <TableCell className="text-xs font-medium text-slate-600 dark:text-zinc-300">{row.createdBy}</TableCell>
                                                                 <TableCell><Badge variant="outline" className="text-[10px] bg-amber-50 text-amber-600 border-amber-100 uppercase">Pending</Badge></TableCell>
                                                                 <TableCell className="text-xs text-slate-500 dark:text-zinc-400">{row.confirmedAt ? new Date(row.confirmedAt).toLocaleDateString() : "-"}</TableCell>

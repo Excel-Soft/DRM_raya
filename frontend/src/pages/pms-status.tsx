@@ -366,7 +366,8 @@ export default function PmsStatus() {
     // departments' own roles, per explicit product decision — every other
     // role (including admin) should not see it on this page.
     const canViewProjectDetails = ["it_manager", "it_executive", "seo_smm_manager", "seo_smm_executive",
-        "dd_manager", "dd_executive", "product_posting_manager", "product_posting_executive", "posting_executive"]
+        "dd_manager", "dd_executive", "product_posting_manager", "product_posting_executive", "posting_executive",
+        "ai_manager", "ai_assistant_manager", "ai_executive"]
         .includes(role);
 
     useEffect(() => {

@@ -32,14 +32,31 @@ const SERVICE_EXEC_GM_WITH_LEGACY_SQL = `
          CASE WHEN v._legacy_pk IS NOT NULL THEN coalesce(nullif(trim(v.renwal),''), '0')
               WHEN g.entry_type ~ '^[0-9]+$' THEN g.entry_type
               WHEN lower(coalesce(g.entry_type,'')) = 'new' THEN '1' END AS renwal,
-         coalesce(CASE WHEN v.price ~ '^-?[0-9.]+$' THEN v.price::numeric END,
-                  g.final_order_usd, g.package_price_usd, g.amount_usd, 0)::float AS price,
-         coalesce(nullif(v.package,''), g.package_type) AS package
+         -- Old 2022 rows with no dollar rate stored the price in PKR (e.g. 388000): convert
+         -- those to dollars with the rate, so the dollar totals are not inflated.
+         CASE WHEN x.pkr_price THEN CASE WHEN x.rate > 0 THEN x.raw_price / x.rate ELSE 0 END
+              ELSE x.raw_price END::float AS price,
+         coalesce(nullif(v.package,''), g.package_type) AS package,
+         -- PKR of the same figure: dollars x that GM's own rate (latest system rate if none).
+         CASE WHEN x.pkr_price THEN x.raw_price ELSE x.raw_price * x.rate END::float AS pkr
     FROM drm.gm_entries g
     LEFT JOIN migration_meta.migration_legacy_ids m
            ON m.modern_table = 'gm_entries' AND m.legacy_table = 'webxl_verify_gm' AND m.modern_id = g.id::text
     LEFT JOIN legacy_archive.webxl_verify_gm v
            ON v._source_table = 'webxl_verify_gm' AND v._legacy_pk = m.legacy_id
+    CROSS JOIN LATERAL (
+      SELECT y.raw_price, y.rate,
+             (y.own_rate IS NULL AND v._legacy_pk IS NOT NULL AND y.raw_price > 20000) AS pkr_price
+        FROM (SELECT coalesce(CASE WHEN v.price ~ '^-?[0-9.]+$' THEN v.price::numeric END,
+                              g.final_order_usd, g.package_price_usd, g.amount_usd, 0) AS raw_price,
+                     coalesce(CASE WHEN v.dollar_rate ~ '^[0-9.]+$' THEN nullif(v.dollar_rate::numeric, 0) END,
+                              nullif(g.dollar_rate, 0)) AS own_rate,
+                     coalesce(CASE WHEN v.dollar_rate ~ '^[0-9.]+$' THEN nullif(v.dollar_rate::numeric, 0) END,
+                              nullif(g.dollar_rate, 0),
+                              (SELECT r.dollar_rate FROM drm.gm_entries r
+                                WHERE r.dollar_rate > 0 AND coalesce(r.is_deleted, false) = false
+                                ORDER BY r.created_at DESC LIMIT 1), 0) AS rate) y
+    ) x
    WHERE coalesce(g.is_deleted,false) = false`;
 
 function pkToday(): string {
@@ -75,6 +92,120 @@ function oldDrmPeriodStart(periodRaw: string): { start: string; days: number } {
       days = 7;
   }
   return { start: base.toISOString().slice(0, 10), days };
+}
+
+/**
+ * Executive KPI cards (old DRM executive dashboard): GM entries owned by the executive by
+ * renewal type / package, KWA / PSA / Sponsor records, and assigned companies. Each card has
+ * the dollar amount and its PKR amount. Shared by the Service and Sales Executive dashboards.
+ */
+export async function computeExecutiveKpiCards(execId: string, periodRaw: string) {
+  const period = String(periodRaw || "WC").toUpperCase() === "ALL" ? "OVERALL" : String(periodRaw || "WC");
+  const { start: from } = oldDrmPeriodStart(period);
+  const to = "9999-12-31";
+
+  const gm = await pool.query(
+    `WITH gm AS (${SERVICE_EXEC_GM_WITH_LEGACY_SQL}
+       AND g.created_at >= $1::date AND g.created_at < ($2::date + 1)
+       -- owner (old verify_gm.user_id), not whoever typed the entry (add_by)
+       AND coalesce(g.sales_person_id, g.created_by)::text = $3)
+     SELECT count(*)::int AS total_n, coalesce(sum(price),0)::float AS total_a, coalesce(sum(pkr),0)::float AS total_p,
+            count(*) FILTER (WHERE renwal = '1')::int AS new_n, coalesce(sum(price) FILTER (WHERE renwal = '1'),0)::float AS new_a,
+            coalesce(sum(pkr) FILTER (WHERE renwal = '1'),0)::float AS new_p,
+            count(*) FILTER (WHERE renwal = '0')::int AS renew_n, coalesce(sum(price) FILTER (WHERE renwal = '0'),0)::float AS renew_a,
+            coalesce(sum(pkr) FILTER (WHERE renwal = '0'),0)::float AS renew_p,
+            count(*) FILTER (WHERE renwal = '2')::int AS exp_n, coalesce(sum(price) FILTER (WHERE renwal = '2'),0)::float AS exp_a,
+            coalesce(sum(pkr) FILTER (WHERE renwal = '2'),0)::float AS exp_p,
+            -- VM / KWE-KWA / PSA / Sponsor Brand come from the GM package type.
+            count(*) FILTER (WHERE lower(btrim(package)) LIKE 'verified supplier%' OR lower(package) LIKE '%year vm%')::int AS vm_n,
+            coalesce(sum(price) FILTER (WHERE lower(btrim(package)) LIKE 'verified supplier%' OR lower(package) LIKE '%year vm%'),0)::float AS vm_a,
+            coalesce(sum(pkr) FILTER (WHERE lower(btrim(package)) LIKE 'verified supplier%' OR lower(package) LIKE '%year vm%'),0)::float AS vm_p,
+            count(*) FILTER (WHERE lower(btrim(package)) LIKE 'kwa%' OR lower(btrim(package)) LIKE 'kap%')::int AS kwa_n,
+            coalesce(sum(price) FILTER (WHERE lower(btrim(package)) LIKE 'kwa%' OR lower(btrim(package)) LIKE 'kap%'),0)::float AS kwa_a,
+            coalesce(sum(pkr) FILTER (WHERE lower(btrim(package)) LIKE 'kwa%' OR lower(btrim(package)) LIKE 'kap%'),0)::float AS kwa_p,
+            count(*) FILTER (WHERE lower(btrim(package)) LIKE 'psa%')::int AS psa_n,
+            coalesce(sum(price) FILTER (WHERE lower(btrim(package)) LIKE 'psa%'),0)::float AS psa_a,
+            coalesce(sum(pkr) FILTER (WHERE lower(btrim(package)) LIKE 'psa%'),0)::float AS psa_p,
+            count(*) FILTER (WHERE lower(package) LIKE '%sponsor%')::int AS sp_n,
+            coalesce(sum(price) FILTER (WHERE lower(package) LIKE '%sponsor%'),0)::float AS sp_a,
+            coalesce(sum(pkr) FILTER (WHERE lower(package) LIKE '%sponsor%'),0)::float AS sp_p
+       FROM gm`,
+    [from, to, execId],
+  );
+
+  // Total Contact (old DRM): companies assigned to the executive
+  // (webxl_company.assignId), plus companies owned in the new app that
+  // never existed in the old DRM. Period = company create date.
+  let contactCount = 0;
+  let contactAmount: number | null = null;
+  try {
+    const legacyUser = await pool.query<{ legacy_id: string }>(
+      `SELECT m.legacy_id FROM migration_meta.migration_legacy_ids m
+        WHERE m.modern_table = 'users' AND m.legacy_table = 'webxl_user' AND m.modern_id = $1
+        LIMIT 1`,
+      [execId],
+    );
+    const legacyUserId = legacyUser.rows[0]?.legacy_id;
+    if (legacyUserId) {
+      const lc = await pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM legacy_archive.webxl_company
+          WHERE btrim("assignId") = $1 AND coalesce(create_date, '') >= $2`,
+        [String(legacyUserId).trim(), from],
+      );
+      contactCount += Number(lc.rows[0]?.n ?? 0);
+      // Old func.php userTotalAmount: payments of the assigned companies.
+      const lp = await pool.query<{ a: number }>(
+        `SELECT coalesce(sum(CASE WHEN p.amount ~ '^-?[0-9.]+$' THEN p.amount::numeric END), 0)::float AS a
+           FROM legacy_archive.webxl_payments p
+          WHERE btrim(p.com_id) IN (SELECT btrim(id) FROM legacy_archive.webxl_company WHERE btrim("assignId") = $1)
+            AND coalesce(p.create_date, '') >= $2`,
+        [String(legacyUserId).trim(), from],
+      );
+      contactAmount = Number(lp.rows[0]?.a ?? 0);
+    }
+    const mc = await pool.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM drm.customers c
+        WHERE c.owner_user_id = $1::uuid AND coalesce(c.is_deleted, false) = false
+          AND c.created_at >= $2::date
+          AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids m
+                           WHERE m.modern_table = 'customers' AND m.legacy_table = 'webxl_company'
+                             AND m.modern_id = c.id::text)`,
+      [execId, from],
+    );
+    contactCount += Number(mc.rows[0]?.n ?? 0);
+  } catch (e) {
+    console.error("[service/executive/stats] contact count failed", e);
+  }
+
+  // Old company payments (Total Contact) are PKR only: their dollar value uses the latest
+  // GM dollar rate in the system.
+  const rateRes = await pool.query<{ rate: number }>(
+    `SELECT dollar_rate::float AS rate FROM drm.gm_entries
+      WHERE dollar_rate IS NOT NULL AND dollar_rate > 0 AND coalesce(is_deleted, false) = false
+      ORDER BY created_at DESC LIMIT 1`,
+  );
+  const currentRate = Number(rateRes.rows[0]?.rate ?? 0);
+
+  const r = gm.rows[0] ?? {};
+  const card = (n: unknown, a: unknown, p?: unknown) => ({
+    count: Number(n ?? 0),
+    amount: Math.round(Number(a ?? 0)),
+    pkr: Math.round(p != null ? Number(p) : Number(a ?? 0) * currentRate),
+  });
+
+  return {
+    // Old company payments (webxl_payments.amount) are PKR; show their dollar value too.
+    totalContact: contactAmount != null
+      ? card(contactCount, currentRate > 0 ? contactAmount / currentRate : 0, contactAmount)
+      : card(contactCount, r.total_a, r.total_p),
+    new: card(r.new_n, r.new_a, r.new_p),
+    renew: card(r.renew_n, r.renew_a, r.renew_p),
+    expire: card(r.exp_n, r.exp_a, r.exp_p),
+    vm: card(r.vm_n, r.vm_a, r.vm_p),
+    kwa: card(r.kwa_n, r.kwa_a, r.kwa_p),
+    psa: card(r.psa_n, r.psa_a, r.psa_p),
+    sponsor: card(r.sp_n, r.sp_a, r.sp_p),
+  };
 }
 
 function executiveActivityPeriodRange(periodRaw: string): { from: Date; to: Date } {
@@ -163,118 +294,7 @@ export function registerServiceExecutiveRoutes(app: Express) {
   app.get("/api/service/executive/stats", serviceExecutiveGate, async (req: Request, res: Response) => {
     try {
       const execId = req.user!.userId || (req.user as any)!.id;
-      const period = String(req.query.period ?? "WC");
-      const { start: from } = oldDrmPeriodStart(period);
-      const to = "9999-12-31";
-
-      const gm = await pool.query(
-        `WITH gm AS (${SERVICE_EXEC_GM_WITH_LEGACY_SQL}
-           AND g.created_at >= $1::date AND g.created_at < ($2::date + 1)
-           -- owner (old verify_gm.user_id), not whoever typed the entry (add_by)
-           AND coalesce(g.sales_person_id, g.created_by)::text = $3)
-         SELECT count(*)::int AS total_n, coalesce(sum(price),0)::float AS total_a,
-                count(*) FILTER (WHERE renwal = '1')::int AS new_n, coalesce(sum(price) FILTER (WHERE renwal = '1'),0)::float AS new_a,
-                count(*) FILTER (WHERE renwal = '0')::int AS renew_n, coalesce(sum(price) FILTER (WHERE renwal = '0'),0)::float AS renew_a,
-                count(*) FILTER (WHERE renwal = '2')::int AS exp_n, coalesce(sum(price) FILTER (WHERE renwal = '2'),0)::float AS exp_a,
-                count(*) FILTER (WHERE package = 'Verified Supplier')::int AS vm_n,
-                coalesce(sum(price) FILTER (WHERE package = 'Verified Supplier'),0)::float AS vm_a
-           FROM gm`,
-        [from, to, execId],
-      );
-
-      const [userRow] = await db
-        .select({ name: users.name, fullName: users.fullName })
-        .from(users)
-        .where(eq(users.id, execId))
-        .limit(1);
-      const execName = userRow?.fullName || userRow?.name || "";
-
-      const kwaParams: unknown[] = [from, to];
-      let kwaScope = "";
-      if (execName) {
-        kwaParams.push(execName);
-        kwaScope = ` AND k.employee = $3`;
-      } else {
-        kwaScope = ` AND false`;
-      }
-      const kwa = await pool.query(
-        `SELECT lower(k.type) AS type, count(*)::int AS n, coalesce(sum(k.kwa),0)::float AS a
-           FROM drm.target_system_kwa_records k
-          WHERE k.created_at >= $1::date AND k.created_at < ($2::date + 1) ${kwaScope}
-          GROUP BY 1`,
-        kwaParams,
-      );
-      const kwaBy = (types: string[]) =>
-        kwa.rows
-          .filter((r: { type: string }) => types.includes(String(r.type)))
-          .reduce(
-            (acc: { count: number; amount: number }, r: { n: number; a: number }) => ({
-              count: acc.count + Number(r.n),
-              amount: acc.amount + Number(r.a),
-            }),
-            { count: 0, amount: 0 },
-          );
-
-      // Total Contact (old DRM): companies assigned to the executive
-      // (webxl_company.assignId), plus companies owned in the new app that
-      // never existed in the old DRM. Period = company create date.
-      let contactCount = 0;
-      let contactAmount: number | null = null;
-      try {
-        const legacyUser = await pool.query<{ legacy_id: string }>(
-          `SELECT m.legacy_id FROM migration_meta.migration_legacy_ids m
-            WHERE m.modern_table = 'users' AND m.legacy_table = 'webxl_user' AND m.modern_id = $1
-            LIMIT 1`,
-          [execId],
-        );
-        const legacyUserId = legacyUser.rows[0]?.legacy_id;
-        if (legacyUserId) {
-          const lc = await pool.query<{ n: number }>(
-            `SELECT count(*)::int AS n FROM legacy_archive.webxl_company
-              WHERE btrim("assignId") = $1 AND coalesce(create_date, '') >= $2`,
-            [String(legacyUserId).trim(), from],
-          );
-          contactCount += Number(lc.rows[0]?.n ?? 0);
-          // Old func.php userTotalAmount: payments of the assigned companies.
-          const lp = await pool.query<{ a: number }>(
-            `SELECT coalesce(sum(CASE WHEN p.amount ~ '^-?[0-9.]+$' THEN p.amount::numeric END), 0)::float AS a
-               FROM legacy_archive.webxl_payments p
-              WHERE btrim(p.com_id) IN (SELECT btrim(id) FROM legacy_archive.webxl_company WHERE btrim("assignId") = $1)
-                AND coalesce(p.create_date, '') >= $2`,
-            [String(legacyUserId).trim(), from],
-          );
-          contactAmount = Number(lp.rows[0]?.a ?? 0);
-        }
-        const mc = await pool.query<{ n: number }>(
-          `SELECT count(*)::int AS n FROM drm.customers c
-            WHERE c.owner_user_id = $1::uuid AND coalesce(c.is_deleted, false) = false
-              AND c.created_at >= $2::date
-              AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids m
-                               WHERE m.modern_table = 'customers' AND m.legacy_table = 'webxl_company'
-                                 AND m.modern_id = c.id::text)`,
-          [execId, from],
-        );
-        contactCount += Number(mc.rows[0]?.n ?? 0);
-      } catch (e) {
-        console.error("[service/executive/stats] contact count failed", e);
-      }
-
-      const r = gm.rows[0] ?? {};
-      const card = (n: unknown, a: unknown) => ({
-        count: Number(n ?? 0),
-        amount: Math.round(Number(a ?? 0)),
-      });
-
-      res.json({
-        totalContact: card(contactCount, contactAmount ?? r.total_a),
-        new: card(r.new_n, r.new_a),
-        renew: card(r.renew_n, r.renew_a),
-        expire: card(r.exp_n, r.exp_a),
-        vm: card(r.vm_n, r.vm_a),
-        kwa: card(kwaBy(["kwa"]).count, kwaBy(["kwa"]).amount),
-        psa: card(kwaBy(["psa"]).count, kwaBy(["psa"]).amount),
-        sponsor: card(kwaBy(["sponsor add"]).count, kwaBy(["sponsor add"]).amount),
-      });
+      res.json(await computeExecutiveKpiCards(execId, String(req.query.period ?? "WC")));
     } catch (err) {
       console.error(err);
       res.status(500).json({ error: "Failed to fetch stats" });

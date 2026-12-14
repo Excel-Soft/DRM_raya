@@ -10,6 +10,7 @@ import { AuditLogService } from "./services/audit-log.service";
 import { changeTaskStatus } from "./services/pms-transition.service";
 import { insertItDomainSchema, insertItBackupSchema } from "@shared/schema";
 import { pool } from "../db";
+import { notifyUserIds } from "../utils/action-notify";
 import { sqlDepartmentFamilyIn } from "@shared/project-department-variants";
 import { fetchLegacyItManagerPendingQueue } from "./services/it-manager-legacy-queue.service";
 
@@ -816,7 +817,7 @@ router.patch("/documents/:id/verify", requireRole(...IT_WRITE_ROLES), async (req
     }
 
     const docRes = await pool.query(
-      `update drm.project_documents set status = $1, updated_at = now() where id = $2 returning id, project_id`,
+      `update drm.project_documents set status = $1, updated_at = now() where id = $2 returning id, project_id, uploaded_by_user_id`,
       [status, req.params.id],
     );
     if (docRes.rowCount === 0) return res.status(404).json({ error: "Document not found" });
@@ -844,6 +845,18 @@ router.patch("/documents/:id/verify", requireRole(...IT_WRITE_ROLES), async (req
       after: { status, reason: reason || undefined },
       req,
     });
+    void (async () => {
+      const pr = await pool.query(`select name, owner_user_id from drm.projects where id = $1`, [docRes.rows[0].project_id]);
+      const name = pr.rows[0]?.name || "project";
+      await notifyUserIds([docRes.rows[0].uploaded_by_user_id, pr.rows[0]?.owner_user_id], {
+        actorId: actorId(req),
+        type: status === "APPROVED" ? "SUCCESS" : "WARNING",
+        message: status === "APPROVED"
+          ? `The document for project '${name}' was approved by the IT department.`
+          : `The document for project '${name}' was rejected by the IT department. Please upload it again. Reason: ${reason}`,
+        module: "pms", entityType: "project", entityId: String(docRes.rows[0].project_id), targetUrl: "/pms",
+      });
+    })().catch((e) => console.error("[IT] document verify notify failed", e));
     res.json({ success: true });
   } catch (error) {
     console.error("Error verifying IT document:", error);

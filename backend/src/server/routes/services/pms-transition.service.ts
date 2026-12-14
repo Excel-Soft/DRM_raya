@@ -2,6 +2,7 @@ import { pool } from "../../db";
 import { taskStatusHistoryRepository } from "../../repositories/task-status-history.repository";
 import { taskTimeLogsRepository } from "../../repositories/task-time-logs.repository";
 import { isManagerialRole } from "../../utils/role-utils";
+import { notifyRoles, notifyUserIds } from "../../utils/action-notify";
 
 // Real implementation — this used to be a no-op stub left over from an
 // aborted MVC restructure (every call silently resolved `undefined`), so
@@ -12,11 +13,9 @@ import { isManagerialRole } from "../../utils/role-utils";
 // in tests/pms-lifecycle.test.ts (ToDo -> InProgress -> READY_FOR_QA ->
 // Completed, with Blocked as the return-for-rework loop).
 //
-// NotificationService and AuditLogService (backend/src/server/routes/services/)
-// are ALSO stubs in this checkout, so this service deliberately doesn't call
-// them — the real, working "the other party finds out" mechanism today is
-// the task_status_history row written below, which the PMS Task History
-// page reads.
+// Status changes also send a bell notification to the other party
+// (notifyTaskTransition below, via utils/action-notify); callers that already
+// notify on their own pass notify: false. AuditLogService is still a stub.
 
 type SuccessResult = { success: true; task: any };
 type FailureResult = { success: false; status: number; error: string; code?: string };
@@ -45,6 +44,74 @@ interface ChangeTaskStatusInput {
   remarks?: string | null;
   evidenceCount?: number;
   req?: any;
+  /** false = the caller sends its own notification (e.g. POST /api/tasks/:id/complete). */
+  notify?: boolean;
+}
+
+/**
+ * Bell notification about a task to its executive (assignee), its manager (task owner, else the
+ * project owner / creator) and/or every user holding one of `roles`. `message` receives a label
+ * like "'Alibaba Minisite' (ACME)". The actor is never notified. Never throws.
+ */
+export async function notifyTaskParties(
+  taskId: string,
+  opts: {
+    assignee?: boolean;
+    manager?: boolean;
+    roles?: string[];
+    actorId?: string | null;
+    type?: string;
+    message: (label: string) => string;
+  },
+): Promise<void> {
+  try {
+    const { rows } = await pool.query(
+      `select t.id::text as id, t.title, t.owner_user_id::text as owner, t.assigned_to_user_id::text as assignee,
+              p.owner_user_id::text as project_owner, p.created_by::text as project_creator,
+              coalesce(nullif(trim(c.company_name), ''), nullif(trim(c.company), ''), p.name) as company
+         from drm.tasks t
+         left join drm.projects p on p.id::text = t.project_id::text
+         left join drm.customers c on c.id = p.customer_id
+        where t.id::text = $1::text`,
+      [taskId],
+    );
+    const t = rows[0];
+    if (!t) return;
+    const label = `'${t.title || "Task"}'${t.company ? ` (${t.company})` : ""}`;
+    const base = {
+      actorId: opts.actorId ?? null,
+      type: opts.type ?? "INFO",
+      message: opts.message(label),
+      module: "pms",
+      entityType: "task",
+      entityId: t.id,
+      targetUrl: "/pms",
+    };
+    const ids: Array<string | null> = [];
+    if (opts.assignee) ids.push(t.assignee);
+    if (opts.manager) ids.push(t.owner || t.project_owner || t.project_creator);
+    if (ids.length) await notifyUserIds(ids, base);
+    if (opts.roles?.length) await notifyRoles(opts.roles, base);
+  } catch (e) {
+    console.error("[pms-transition] notifyTaskParties failed:", (e as any)?.message ?? e);
+  }
+}
+
+/** Status change -> the other party: submitted -> manager; approved / returned / handed back -> executive. */
+async function notifyTaskTransition(taskId: string, fromStatus: string, toStatus: string, actorUserId: string, reason?: string | null) {
+  const why = reason && String(reason).trim() ? ` Reason: ${String(reason).trim()}` : "";
+  const actorId = actorUserId;
+  if (toStatus === "READY_FOR_QA") {
+    await notifyTaskParties(taskId, { manager: true, actorId, message: (l) => `Task ${l} was submitted and is waiting for your review.` });
+  } else if (toStatus === "Completed") {
+    await notifyTaskParties(taskId, { assignee: true, actorId, type: "SUCCESS", message: (l) => `Your task ${l} was approved and marked completed.` });
+  } else if (toStatus === "Blocked") {
+    await notifyTaskParties(taskId, { assignee: true, actorId, type: "WARNING", message: (l) => `Your task ${l} was returned for changes.${why}` });
+  } else if (toStatus === "ToDo" && fromStatus === "Blocked") {
+    await notifyTaskParties(taskId, { assignee: true, actorId, message: (l) => `Task ${l} was handed back to you. Please start it again.` });
+  } else if (toStatus === "InProgress" && fromStatus === "Blocked") {
+    await notifyTaskParties(taskId, { manager: true, actorId, message: (l) => `Task ${l} was resumed after the changes.` });
+  }
 }
 
 export async function changeTaskStatus(input: ChangeTaskStatusInput): Promise<TransitionResult> {
@@ -133,6 +200,8 @@ export async function changeTaskStatus(input: ChangeTaskStatusInput): Promise<Tr
     notes: historyNotes,
   } as any);
 
+  if (input.notify !== false) void notifyTaskTransition(taskId, fromStatus, toStatus, actorUserId, reason);
+
   return { success: true, task: updatedTask };
 }
 
@@ -176,5 +245,15 @@ export async function changeProjectStatus(
     `update drm.projects set status = $1, updated_at = now() where id = $2 returning *`,
     [toStatus, projectId],
   );
+  // tell the project owner (sales person) the project status changed
+  void notifyUserIds([project.owner_user_id], {
+    actorId: actorUserId,
+    type: "INFO",
+    message: `Project '${updatedRows[0]?.name || "Project"}' status changed from ${project.status || "-"} to ${toStatus}.`,
+    module: "pms",
+    entityType: "project",
+    entityId: String(projectId),
+    targetUrl: "/pms",
+  });
   return { success: true, project: updatedRows[0] };
 }

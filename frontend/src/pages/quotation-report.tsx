@@ -130,9 +130,13 @@ export default function QuotationReport() {
   // Old DRM status dropdown: any of Pending / Approved / Rejected until the quotation is
   // used for an invoice / GM. Rejected asks for a reason (dialog below).
   async function changeStatus(row: QuotationReportRow, next: "Pending" | "Approved" | "Rejected") {
-    if (next === currentStatus(row) && (next !== "Pending" || row.confirmed)) return;
+    // Pending on a submitted (awaiting HOD) quotation still acts: it goes back to the user.
+    if (next === currentStatus(row) && (next !== "Pending" || !row.confirmed)) return;
     if (next === "Rejected") { setRejectRow(row); setRejectReason(""); return; }
-    if (!window.confirm(`Set quotation for ${row.companyName} to ${next}?`)) return;
+    const ask = next === "Pending"
+      ? `Send quotation for ${row.companyName} back to the sales user as Pending? It will leave the HOD queue until they resubmit it.`
+      : `Set quotation for ${row.companyName} to ${next}?`;
+    if (!window.confirm(ask)) return;
     setActingId(row.id);
     try {
       await postStatus(row, next);

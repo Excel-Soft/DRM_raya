@@ -22,8 +22,10 @@ const LEDGER_INVOICES_CTE = `
       FROM drm.invoices i
       LEFT JOIN migration_meta.migration_legacy_ids m
              ON m.modern_table = 'invoices' AND m.modern_id = i.id AND m.entity_type = 'invoice'
+     -- Cancelled invoices are not owed: keep them out of the ledger totals and due.
+     WHERE i.status::text <> 'Cancelled'
   ),
-  inv_pay AS (
+  inv_pay_native AS (
     SELECT inv.*,
       CASE WHEN inv.legacy_id IS NOT NULL THEN
              ${LEDGER_NUM("l.pay")} + coalesce((
@@ -45,79 +47,123 @@ const LEDGER_INVOICES_CTE = `
       END AS pay
       FROM inv
       LEFT JOIN legacy_archive.webxl_invoice l ON l._source_table = 'webxl_invoice' AND l._legacy_pk = inv.legacy_id
+  ),
+  -- Ledger is shown in PKR: USD app invoices are converted at their own dollar rate.
+  inv_pay AS (
+    SELECT n.id, n.customer_id, n.customer_name, n.status, n.created_at, n.created_by_user_id, n.legacy_id,
+           'PKR'::text AS cur,
+           round(n.subtotal * x.r) AS subtotal, round(n.total * x.r) AS total, -- less than 1 rupee (or, for USD invoices, 1 cent) left is conversion rounding of a
+           -- USD invoice paid in PKR: treat it as fully paid
+           CASE WHEN abs(n.total - n.pay) * x.r < greatest(1, x.r * 0.01) THEN round(n.total * x.r) ELSE round(n.pay * x.r) END AS pay
+      FROM inv_pay_native n
+      CROSS JOIN LATERAL (SELECT CASE WHEN n.cur = 'USD' THEN coalesce(nullif(n.dollar_rate, 0), 280) ELSE 1 END AS r) x
   )`;
 
-// GET /api/reports/ledger (Company Ledger Summary)
-// One row per company: sum of its invoices' sub total / discount / grand total / pay,
-// Due = grand total - pay, Date = latest invoice, sale person = latest invoice's creator.
-companyLedgerRouter.get("/api/reports/ledger", requireFinancialPermission(FINANCIAL_ACTIONS.accountLedgerView, { roles: FINANCIAL_VIEW_ROLES }), async (req, res) => {
-  try {
-    const { company, contact, ntn, from } = req.query as Record<string, string | undefined>;
-    const pageNum = Math.max(1, parseInt(String(req.query.page ?? "1"), 10) || 1);
-    const limit = Math.min(200, Math.max(1, parseInt(String(req.query.pageSize ?? "15"), 10) || 15));
-    const offset = (pageNum - 1) * limit;
+type LedgerFilters = { company?: string; contact?: string; ntn?: string; from?: string };
 
-    const params: any[] = [];
-    const where: string[] = ["coalesce(btrim(ip.customer_name), '') <> ''"];
-    if (company && company.trim()) {
-      params.push(`%${company.trim()}%`);
-      where.push(`(ip.customer_name ILIKE $${params.length} OR c.company_name ILIKE $${params.length})`);
-    }
-    if (contact && contact.trim()) {
-      params.push(`%${contact.trim().replace(/\s+/g, "")}%`);
-      where.push(`(replace(coalesce(c.phone, ''), ' ', '') ILIKE $${params.length}
-                   OR replace(coalesce(c.mobile, ''), ' ', '') ILIKE $${params.length}
-                   OR coalesce(c.phone_normalized, '') ILIKE $${params.length})`);
-    }
-    if (ntn && ntn.trim()) {
-      params.push(`%${ntn.trim()}%`);
-      where.push(`(c.ntn ILIKE $${params.length} OR c.cnic ILIKE $${params.length})`);
-    }
-    if (from && /^\d{4}-\d{2}-\d{2}$/.test(String(from))) {
-      params.push(from);
-      where.push(`ip.created_at >= $${params.length}::date`);
-    }
+// Runs the Company Ledger summary (one row per company). limit null = all rows (CSV export).
+// JIT is off: the planner over-estimates this query and spent ~2s compiling it.
+async function runLedgerQuery(f: LedgerFilters, limit: number | null, offset: number) {
+  const params: any[] = [];
+  const where: string[] = ["coalesce(btrim(ip.customer_name), '') <> ''"];
+  let needCustomer = false;
+  if (f.company && f.company.trim()) {
+    params.push(`%${f.company.trim()}%`);
+    where.push(`(ip.customer_name ILIKE $${params.length} OR c.company_name ILIKE $${params.length})`);
+    needCustomer = true;
+  }
+  if (f.contact && f.contact.trim()) {
+    params.push(`%${f.contact.trim().replace(/\s+/g, "")}%`);
+    where.push(`(replace(coalesce(c.phone, ''), ' ', '') ILIKE $${params.length}
+                 OR replace(coalesce(c.mobile, ''), ' ', '') ILIKE $${params.length}
+                 OR coalesce(c.phone_normalized, '') ILIKE $${params.length})`);
+    needCustomer = true;
+  }
+  if (f.ntn && f.ntn.trim()) {
+    params.push(`%${f.ntn.trim()}%`);
+    where.push(`(c.ntn ILIKE $${params.length} OR c.cnic ILIKE $${params.length})`);
+    needCustomer = true;
+  }
+  if (f.from && /^\d{4}-\d{2}-\d{2}$/.test(String(f.from))) {
+    params.push(f.from);
+    where.push(`ip.created_at >= $${params.length}::date`);
+  }
+  let page = "";
+  if (limit != null) {
+    params.push(limit, offset);
+    page = `LIMIT $${params.length - 1} OFFSET $${params.length}`;
+  }
 
-    const sqlText = `
-      WITH ${LEDGER_INVOICES_CTE},
-      grp AS (
-        SELECT coalesce(ip.customer_id::text, 'name:' || lower(btrim(ip.customer_name))) AS gkey,
-               (array_agg(ip.customer_name ORDER BY ip.created_at DESC))[1] AS company_name,
-               (array_agg(ip.id ORDER BY ip.created_at DESC))[1] AS last_invoice_id,
-               (array_agg(ip.created_by_user_id ORDER BY ip.created_at DESC))[1] AS last_user_id,
-               max(ip.customer_id::text) AS customer_id,
-               sum(ip.subtotal) AS sub_total,
-               sum(greatest(ip.subtotal - ip.total, 0)) AS discount,
-               sum(ip.total) AS grand_total,
-               sum(ip.pay) AS pay,
-               max(ip.created_at) AS last_date,
-               count(*)::int AS invoice_count
-          FROM inv_pay ip
-          LEFT JOIN drm.customers c ON c.id = ip.customer_id
-         WHERE ${where.join(" AND ")}
-         GROUP BY 1
-      )
+  const sqlText = `
+    WITH ${LEDGER_INVOICES_CTE},
+    grp AS (
+      SELECT coalesce(ip.customer_id::text, 'name:' || lower(btrim(ip.customer_name))) AS gkey,
+             (array_agg(ip.customer_name ORDER BY ip.created_at DESC))[1] AS company_name,
+             (array_agg(ip.id ORDER BY ip.created_at DESC))[1] AS last_invoice_id,
+             (array_agg(ip.created_by_user_id ORDER BY ip.created_at DESC))[1] AS last_user_id,
+             (array_agg(ip.customer_id) FILTER (WHERE ip.customer_id IS NOT NULL))[1] AS customer_id,
+             sum(ip.subtotal) AS sub_total,
+             sum(greatest(ip.subtotal - ip.total, 0)) AS discount,
+             sum(ip.total) AS grand_total,
+             sum(ip.pay) AS pay,
+             max(ip.created_at) AS last_date,
+             count(*)::int AS invoice_count
+        FROM inv_pay ip
+        ${needCustomer ? "LEFT JOIN drm.customers c ON c.id = ip.customer_id" : ""}
+       WHERE ${where.join(" AND ")}
+       GROUP BY 1
+    ),
+    pg AS (
       SELECT g.*, g.grand_total - g.pay AS due,
-             coalesce(c.account_name, c.person_name) AS account_name,
-             coalesce(u.full_name, u.username) AS sale_person,
              count(*) OVER ()::int AS total_rows,
              sum(g.grand_total) OVER () AS all_grand_total,
              sum(g.pay) OVER () AS all_pay,
              sum(g.grand_total - g.pay) OVER () AS all_due
         FROM grp g
-        LEFT JOIN drm.customers c ON c.id::text = g.customer_id
-        LEFT JOIN drm.users u ON u.id = g.last_user_id
        ORDER BY g.last_date DESC
-       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
-    const { rows } = await pool.query(sqlText, [...params, limit, offset]);
+       ${page}
+    )
+    SELECT pg.*,
+           coalesce(c.account_name, c.person_name) AS account_name,
+           coalesce(u.full_name, u.username) AS sale_person
+      FROM pg
+      LEFT JOIN drm.customers c ON c.id = pg.customer_id
+      LEFT JOIN drm.users u ON u.id = pg.last_user_id
+     ORDER BY pg.last_date DESC`;
 
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SET LOCAL jit = off");
+    const { rows } = await client.query(sqlText, params);
+    await client.query("COMMIT");
+    return rows;
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+// GET /api/reports/ledger (Company Ledger Summary)
+// One row per company: sum of its invoices' sub total / discount / grand total / pay (PKR,
+// whole rupees), Due = grand total - pay, Date = latest invoice, sale person = latest invoice's creator.
+companyLedgerRouter.get("/api/reports/ledger", requireFinancialPermission(FINANCIAL_ACTIONS.accountLedgerView, { roles: FINANCIAL_VIEW_ROLES }), async (req, res) => {
+  try {
+    const filters = req.query as LedgerFilters;
+    const pageNum = Math.max(1, parseInt(String(req.query.page ?? "1"), 10) || 1);
+    const limit = Math.min(200, Math.max(1, parseInt(String(req.query.pageSize ?? "15"), 10) || 15));
+    const offset = (pageNum - 1) * limit;
+
+    const rows = await runLedgerQuery(filters, limit, offset);
     let totalRows = rows[0]?.total_rows ?? 0;
     let summaryRow = rows[0];
     if (!rows.length && offset > 0) {
       // Page past the end: still report totals.
-      const r2 = await pool.query(sqlText, [...params, 1, 0]);
-      totalRows = r2.rows[0]?.total_rows ?? 0;
-      summaryRow = r2.rows[0];
+      const r2 = await runLedgerQuery(filters, 1, 0);
+      totalRows = r2[0]?.total_rows ?? 0;
+      summaryRow = r2[0];
     }
 
     const results = rows.map((r: any) => ({
@@ -161,6 +207,34 @@ companyLedgerRouter.get("/api/reports/ledger", requireFinancialPermission(FINANC
   }
 });
 
+// GET /api/reports/ledger/export-csv: same rows and filters as the list, all pages.
+companyLedgerRouter.get("/api/reports/ledger/export-csv", requireFinancialPermission(FINANCIAL_ACTIONS.accountLedgerView, { roles: FINANCIAL_VIEW_ROLES }), async (req, res) => {
+  try {
+    const rows = await runLedgerQuery(req.query as LedgerFilters, null, 0);
+    const cell = (v: unknown) => {
+      let t = v == null ? "" : String(v);
+      // Text starting with = + - @ would run as a spreadsheet formula.
+      if (/^[=+\-@\t\r]/.test(t) && !/^-?\d+(\.\d+)?$/.test(t)) t = "'" + t;
+      return /[",\r\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
+    };
+    const header = ["Date", "Company", "Account Name", "Sale Person", "Invoices", "Sub Total (PKR)", "Discount (PKR)", "Grand Total (PKR)", "Pay (PKR)", "Due (PKR)"];
+    const lines = [header.map(cell).join(",")];
+    for (const r of rows as any[]) {
+      lines.push([
+        new Date(r.last_date).toISOString().slice(0, 10), r.company_name, r.account_name ?? "", r.sale_person ?? "",
+        r.invoice_count, r.sub_total, r.discount, r.grand_total, r.pay, r.due,
+      ].map(cell).join(","));
+    }
+    const stamp = new Date().toISOString().slice(0, 10);
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="company-ledger-${stamp}.csv"`);
+    res.send("﻿" + lines.join("\r\n"));
+  } catch (err) {
+    console.error("Error exporting company ledger CSV:", err);
+    res.status(500).json({ error: "Failed to export company ledger" });
+  }
+});
+
 // GET /api/account/history/:companyId  (company name; old: account-history=<com_id>)
 // Invoices of the company + their receipts (Invoice Payment credits, and the old-DRM
 // payments copied into the ledger as category 'Invoice').
@@ -184,6 +258,7 @@ companyLedgerRouter.get("/api/account/history/:companyId", requireFinancialPermi
                 ON m.modern_table = 'invoices' AND m.modern_id = i.id AND m.entity_type = 'invoice'
          LEFT JOIN drm.users u ON u.id = i.created_by_user_id
         WHERE lower(btrim(i.customer_name)) = lower($1)
+          AND i.status::text <> 'Cancelled'
         ORDER BY i.created_at DESC`,
       [companyName],
     );
@@ -196,7 +271,7 @@ companyLedgerRouter.get("/api/account/history/:companyId", requireFinancialPermi
       const payRes = await pool.query(
         `SELECT id, entry_type AS "entryType", amount, currency, description, category, date,
                 reference_id AS "referenceId", reference_type AS "referenceType", entry_date AS "entryDate",
-                remarks, created_at AS "createdAt", status
+                remarks, created_at AS "createdAt", status, receipt_number AS "receiptNumberCol"
            FROM drm.ledger_entries
           WHERE reference_id = ANY($1::text[]) AND entry_type = 'Credit'
             AND category IN ('Invoice Payment', 'Invoice')
@@ -227,7 +302,7 @@ companyLedgerRouter.get("/api/account/history/:companyId", requireFinancialPermi
           currency: legacy ? "PKR" : p.currency,
           description,
           receiptImage,
-          receiptNumber: recNo && recNo !== "0" ? recNo : null,
+          receiptNumber: p.receiptNumberCol || (recNo && recNo !== "0" ? recNo : null),
           remarks: legacy ? (method || p.remarks) : p.remarks,
         };
       });
@@ -288,6 +363,8 @@ companyLedgerRouter.post("/api/account/payment", requireFinancialPermission(FINA
     }
     
     const { invoiceId, amount, paymentMethod, notes, entryDate, receiptImage } = req.body;
+    // Optional receipt number typed by the account manager (drm.ledger_entries.receipt_number).
+    const receiptNumber = typeof req.body?.receiptNumber === "string" ? req.body.receiptNumber.trim().slice(0, 60) : "";
 
     if (!invoiceId || !amount) {
       return res.status(400).json({ error: "Missing required fields" });
@@ -328,6 +405,9 @@ companyLedgerRouter.post("/api/account/payment", requireFinancialPermission(FINA
       status: "Posted",
       remarks: paymentMethod || null
     }).returning();
+    if (receiptNumber && newEntry[0]?.id) {
+      await pool.query(`UPDATE drm.ledger_entries SET receipt_number = $1 WHERE id = $2`, [receiptNumber, newEntry[0].id]);
+    }
 
     let projectCreated = false;
     let thresholdMet = false;

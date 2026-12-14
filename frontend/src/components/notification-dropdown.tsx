@@ -41,6 +41,15 @@ export function NotificationDropdown() {
         notifications.filter((n: any) => (n.readStatus || n.read_status) === "UNREAD").length,
     [notifications]);
 
+    const markAllReadMutation = useMutation({
+        mutationFn: async () => {
+            await apiRequest("PUT", "/api/notifications/read-all");
+        },
+        onSuccess: () => {
+            queryClient.invalidateQueries({ queryKey: ["/api/notifications"] });
+        },
+    });
+
     const markAsReadMutation = useMutation({
         mutationFn: async (id: string) => {
             await apiRequest("PUT", `/api/notifications/${id}/read`);
@@ -71,7 +80,17 @@ export function NotificationDropdown() {
                 <div className="p-4 border-b bg-slate-50/50 dark:bg-zinc-900 dark:border-zinc-800 flex items-center justify-between">
                     <DropdownMenuLabel className="p-0 text-base font-bold text-slate-900 dark:text-zinc-100">Notifications</DropdownMenuLabel>
                     {unreadCount > 0 && (
-                        <Badge variant="outline" className="text-[10px] bg-white dark:bg-zinc-900">{unreadCount} New</Badge>
+                        <div className="flex items-center gap-2">
+                            <Badge variant="outline" className="text-[10px] bg-white dark:bg-zinc-900">{unreadCount} New</Badge>
+                            <button
+                                type="button"
+                                onClick={(e) => { e.preventDefault(); e.stopPropagation(); markAllReadMutation.mutate(); }}
+                                disabled={markAllReadMutation.isPending}
+                                className="text-[11px] font-semibold text-blue-600 hover:underline disabled:opacity-50"
+                            >
+                                Mark all read
+                            </button>
+                        </div>
                     )}
                 </div>
                 <div className="max-h-[450px] overflow-y-auto">
@@ -138,14 +157,14 @@ export function NotificationDropdown() {
                     )}
                 </div>
                 <div className="p-2 border-t bg-slate-50/30 text-center">
-                    <button
-                        className="text-[11px] font-bold text-blue-600 hover:text-blue-700 transition-colors py-1 px-4 rounded-md hover:bg-blue-50"
-                        onClick={() => {
-                            // Logic to mark all as read could go here
-                        }}
-                    >
-                        View All Activity
-                    </button>
+                    <DropdownMenuItem asChild onSelect={() => setLocation("/notifications")}>
+                        <button
+                            type="button"
+                            className="mx-auto flex justify-center text-[11px] font-bold text-blue-600 hover:text-blue-700 transition-colors py-1 px-4 rounded-md hover:bg-blue-50 focus:bg-blue-50 cursor-pointer"
+                        >
+                            View All Activity
+                        </button>
+                    </DropdownMenuItem>
                 </div>
             </DropdownMenuContent>
         </DropdownMenu>

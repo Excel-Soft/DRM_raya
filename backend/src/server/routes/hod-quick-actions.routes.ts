@@ -2,6 +2,7 @@ import { Router, type Request, type Response } from "express";
 import { z } from "zod";
 import { pool } from "../db";
 import { isHodAllowed, normalizeRole } from "../utils/role-utils";
+import { notifyFromSql, notifyUserIds } from "../utils/action-notify";
 
 // Ensure audit table exists (id serial is acceptable for audit log)
 const ensureAuditTable = pool.query(`
@@ -87,6 +88,10 @@ export function registerHodQuickActionRoutes(router: Router) {
         [id, req.user!.userId],
       );
       await logAction(req.user!.userId, "approve_leave", { leaveId: id });
+      void notifyFromSql(`select user_id as uid from drm.leave_requests where id::text = $1::text`, [id], {
+        actorId: req.user!.userId, message: "Your leave request was approved.", type: "SUCCESS",
+        module: "hr", entityType: "leave_request", entityId: id, targetUrl: "/hr/leave-request",
+      });
       return send(res, 200, { success: true, message: "Leave approved" });
     } catch (error) {
       logErr("[HOD QA] approve leave error", error);
@@ -104,6 +109,10 @@ export function registerHodQuickActionRoutes(router: Router) {
         [id, req.user!.userId, reason],
       );
       await logAction(req.user!.userId, "reject_leave", { leaveId: id, reason });
+      void notifyFromSql(`select user_id as uid from drm.leave_requests where id::text = $1::text`, [id], {
+        actorId: req.user!.userId, message: `Your leave request was rejected${reason ? `: ${reason}` : "."}`, type: "WARNING",
+        module: "hr", entityType: "leave_request", entityId: id, targetUrl: "/hr/leave-request",
+      });
       return send(res, 200, { success: true, message: "Leave rejected" });
     } catch (error) {
       logErr("[HOD QA] reject leave error", error);

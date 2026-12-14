@@ -2693,9 +2693,9 @@ export async function getGmSystemLegacyReport(
         ORDER BY k.com_id, k._legacy_pk::bigint
      ),
      pk AS (
-       SELECT DISTINCT ON (lower(rtrim(p.name))) lower(rtrim(p.name)) AS name_key, p.price
-         FROM legacy_archive.webxl_ab_packages p
-        ORDER BY lower(rtrim(p.name)), p._legacy_pk::bigint
+       SELECT DISTINCT ON (lower(rtrim(p.name))) lower(rtrim(p.name)) AS name_key, p.price::text AS price
+         FROM drm.ab_packages p
+        ORDER BY lower(rtrim(p.name)), p.is_deleted, p.legacy_pk::bigint NULLS LAST, p.created_at
      )
      SELECT b._legacy_pk AS legacy_id, b.com_id, b.member_id, b.package, b.amount, b.discount,
             b.extra_discount, b.status, b.renwal, b.pay_date, b.create_request, b.create_date,
@@ -2754,9 +2754,9 @@ export async function getGmSystemLegacyReport(
           ORDER BY k.com_id, k._legacy_pk::bigint
        ),
        pk AS (
-         SELECT DISTINCT ON (lower(rtrim(p.name))) lower(rtrim(p.name)) AS name_key, p.price
-           FROM legacy_archive.webxl_ab_packages p
-          ORDER BY lower(rtrim(p.name)), p._legacy_pk::bigint
+         SELECT DISTINCT ON (lower(rtrim(p.name))) lower(rtrim(p.name)) AS name_key, p.price::text AS price
+           FROM drm.ab_packages p
+          ORDER BY lower(rtrim(p.name)), p.is_deleted, p.legacy_pk::bigint NULLS LAST, p.created_at
        )
        SELECT (SELECT row_to_json(s) FROM stats s) AS stats,
               COALESCE(
@@ -2821,7 +2821,7 @@ export async function getGmSystemLegacyReport(
       // First webxl_kwa row of the company: type Kwa -> KWA column, Psa -> PSA.
       kwa: r.kwa_type === "Kwa" ? r.kwa_value : null,
       psa: r.kwa_type === "Psa" ? r.kwa_value : null,
-      // P.A = webxl_ab_packages.price for the package name.
+      // P.A = drm.ab_packages.price (copy of webxl_ab_packages) for the package name.
       packagePriceUsd: numOrNull(r.package_price),
       amount: numOrNull(r.amount),
       discount: numOrNull(r.discount),
@@ -2946,10 +2946,10 @@ export async function getGmSystemLegacyReport(
             LIMIT 1
          ) kw ON true
          LEFT JOIN LATERAL (
-           SELECT p.price
-             FROM legacy_archive.webxl_ab_packages p
+           SELECT p.price::text AS price
+             FROM drm.ab_packages p
             WHERE lower(rtrim(p.name)) = lower(rtrim(b.package))
-            ORDER BY p._legacy_pk::bigint
+            ORDER BY p.is_deleted, p.legacy_pk::bigint NULLS LAST, p.created_at
             LIMIT 1
          ) pk ON true`,
       [legacyUserIds, city, pkg, startYmd, endYmd, usePagination],
@@ -3098,8 +3098,8 @@ export async function getGmSystemLegacyReport(
 // (webxl_ab_packages + names actually used on old GMs) and branches.
 export async function getGmSystemFilterOptions(): Promise<{ packages: string[]; cities: string[] }> {
   const { rows } = await pool.query<{ kind: string; value: string }>(
-    `SELECT DISTINCT 'package' AS kind, rtrim(name) AS value FROM legacy_archive.webxl_ab_packages
-      WHERE COALESCE(rtrim(name), '') <> ''
+    `SELECT DISTINCT 'package' AS kind, rtrim(name) AS value FROM drm.ab_packages
+      WHERE is_deleted = false AND COALESCE(rtrim(name), '') <> ''
      UNION
      SELECT DISTINCT 'package', rtrim(package) FROM legacy_archive.webxl_verify_gm
       WHERE COALESCE(rtrim(package), '') NOT IN ('', '0')

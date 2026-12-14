@@ -175,6 +175,8 @@ const ProductPostingDashboard = lazy(() => import("@/pages/product-posting-dashb
 const QAManagerDashboard = lazy(() => import("@/pages/qa-manager-dashboard"));
 const VerificationManagerDashboard = lazy(() => import("@/pages/verification-manager-dashboard"));
 const SeoSmmManagerDashboard = lazy(() => import("@/pages/seo-smm-manager-dashboard"));
+const AiManagerDashboard = lazy(() => import("@/pages/ai-manager-dashboard"));
+const AiExecutiveDashboard = lazy(() => import("@/pages/ai-executive-dashboard"));
 const LeadManagerDashboard = lazy(() => import("@/pages/lead-manager-dashboard"));
 const LeadExecutiveDashboard = lazy(() => import("@/pages/lead-executive-dashboard"));
 const SoftwareManagerDashboard = lazy(() => import("@/pages/software-manager-dashboard"));
@@ -195,6 +197,7 @@ const HodMeetingReport = lazy(() => import("@/pages/hod-meeting-report"));
 const QuotationReport = lazy(() => import("@/pages/quotation-report"));
 const ItQuotationReport = lazy(() => import("@/pages/it-quotation-report"));
 const ItRenewalNoQuotationReport = lazy(() => import("@/pages/it-renewal-no-quotation-report"));
+const NotificationsPage = lazy(() => import("@/pages/notifications"));
 const ReportsProjects = lazy(() => import("@/pages/reports-projects"));
 const ReportsDayTarget = lazy(() => import("@/pages/reports-day-target"));
 const PostingDataLinkReport = lazy(() => import("@/pages/posting-data-link-report"));
@@ -349,6 +352,9 @@ function Router() {
       <Route path="/verification/manager" component={VerificationManagerDashboard} />
       <Route path="/verification/customers" component={CustomersVerification} />
       <Route path="/dashboard/seo-smm" component={SeoSmmManagerDashboard} />
+      <Route path="/dashboard/ai-manager" component={AiManagerDashboard} />
+      <Route path="/dashboard/ai-assistant-manager" component={AiManagerDashboard} />
+      <Route path="/dashboard/ai-executive" component={AiExecutiveDashboard} />
       <Route path="/dashboard/dd-executive" component={DDExecutiveDashboard} />
       <Route path="/dashboard/developer" component={DeveloperDashboard} />
       <Route path="/product-posting" component={ProductPostingDashboard} />
@@ -469,6 +475,7 @@ function Router() {
       <Route path="/reports/quotation-report" component={QuotationReport} />
       <Route path="/reports/it-quotation-report" component={ItQuotationReport} />
       <Route path="/reports/it-renewal-no-quotation" component={ItRenewalNoQuotationReport} />
+      <Route path="/notifications" component={NotificationsPage} />
       <Route path="/reports/projects" component={ReportsProjects} />
       <Route path="/reports/day-target" component={ReportsDayTarget} />
 

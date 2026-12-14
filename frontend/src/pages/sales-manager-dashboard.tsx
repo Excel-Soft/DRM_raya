@@ -1,3 +1,4 @@
+import { DashboardPromotionAside } from "@/components/dashboard-promotion-aside";
 import { useMemo, useState } from "react";
 import {
     Popover,
@@ -969,41 +970,7 @@ export default function SalesManagerDashboard() {
                     </div>
 
                     <div className="space-y-3 min-w-0 dashboard-col">
-                        <Card className="overflow-hidden dashboard-card border-none shadow-sm">
-                            <CardContent className="p-0">
-                                <div className="relative h-48 bg-white border border-slate-100 rounded-lg overflow-hidden dark:bg-zinc-900 dark:border-zinc-800">
-                                    <img
-                                        src={currentPromo?.bannerUrl || "/webexcels-logo.png"}
-                                        alt={currentPromo?.title || "Decoration"}
-                                        className={cn(
-                                            "absolute inset-0 w-full h-full",
-                                            currentPromo?.bannerUrl ? "object-cover opacity-90" : "object-contain p-8 opacity-20 contrast-125 bg-slate-50 dark:bg-zinc-950"
-                                        )}
-                                    />
-                                    <div className="absolute inset-0 bg-gradient-to-t from-emerald-900/40 to-transparent flex items-end p-4">
-                                        <p className="text-white font-bold text-lg drop-shadow-md">
-                                            {currentPromo?.title || "Innovative Business Solutions"}
-                                        </p>
-                                    </div>
-                                    {activePromotions.length > 1 && (
-                                        <>
-                                            <div
-                                                onClick={() => setPromoIndex((i) => (i - 1 + activePromotions.length) % activePromotions.length)}
-                                                className="absolute top-1/2 -translate-y-1/2 left-2 flex h-8 w-8 items-center justify-center rounded-full bg-black/20 text-white backdrop-blur-sm cursor-pointer hover:bg-black/40"
-                                            >
-                                                <ChevronRight className="h-5 w-5 rotate-180" />
-                                            </div>
-                                            <div
-                                                onClick={() => setPromoIndex((i) => (i + 1) % activePromotions.length)}
-                                                className="absolute top-1/2 -translate-y-1/2 right-2 flex h-8 w-8 items-center justify-center rounded-full bg-black/20 text-white backdrop-blur-sm cursor-pointer hover:bg-black/40"
-                                            >
-                                                <ChevronRight className="h-5 w-5" />
-                                            </div>
-                                        </>
-                                    )}
-                                </div>
-                            </CardContent>
-                        </Card>
+                        <DashboardPromotionAside />
 
                         <Card className="shadow-sm border-slate-100 dark:border-zinc-800">
                             <CardHeader className={denseHeaderPlain}>

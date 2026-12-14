@@ -6,6 +6,8 @@ interface SalesKpiCardProps {
   title: string;
   count: number;
   amount: number;
+  /** Optional PKR figure; shown under the dollar amount when provided. */
+  pkr?: number | null;
   icon: LucideIcon;
   className?: string;
   color?: string;
@@ -17,6 +19,7 @@ export function SalesKpiCard({
   title,
   count,
   amount,
+  pkr,
   icon: Icon,
   className,
   color = "text-slate-600",
@@ -59,12 +62,18 @@ export function SalesKpiCard({
                     {count}
                   </div>
                   <div
-                    className={cn("text-xs font-bold tracking-wide flex items-center gap-1 mt-1", color)}
+                    className={cn("text-lg font-black tracking-tight flex items-baseline gap-1 mt-1.5 leading-none", color)}
                     data-testid={`text-amount-${title.toLowerCase().replace(/[\s\/]/g, '-')}`}
                   >
-                    <span className="opacity-60">$</span>
+                    <span className="text-sm opacity-70">$</span>
                     {formatCurrency(amount)}
                   </div>
+                  {pkr != null && (
+                    <div className="text-sm font-bold text-slate-600 dark:text-zinc-300 tracking-tight leading-none mt-1">
+                      <span className="text-[10px] opacity-70 mr-1">PKR</span>
+                      {formatCurrency(Math.round(pkr))}
+                    </div>
+                  )}
                 </>
               )}
             </div>

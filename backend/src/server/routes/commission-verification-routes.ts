@@ -16,6 +16,7 @@ import { pool } from "../db";
 import { normalizeRole, isManagerialRole } from "../utils/role-utils";
 import { ActivityLogService } from "./services/activity-service";
 import { safePage, safePageSize } from "../utils/sql-safety";
+import { notifyFromSql, notifyUserIds } from "../utils/action-notify";
 
 const FULL_ACCESS_ROLES = ["admin", "super_hod"]; // super_admin normalizes to admin
 const HR_ROLES = ["hr", "hr_manager"];
@@ -314,6 +315,11 @@ export async function registerCommissionVerificationRoutes(app: Express) {
         [rows[0].id],
       );
       await audit(req, "drm.commission_verification.create", rows[0]?.id, { targetUserId: userId, status: "pending" });
+      void notifyUserIds([userId], {
+        actorId: String(getUserId(req)),
+        message: `A commission verification${b.period ? ` for ${String(b.period)}` : ""} was added for you and is pending approval.`,
+        type: "INFO", module: "commission", entityType: "commission_verification", entityId: rows[0]?.id, targetUrl: "/drm/commission-verification",
+      });
       res.status(201).json({ success: true, commissionVerification: created.rows[0] });
     } catch (err) {
       console.error("[commission-verification] create error", err);
@@ -356,6 +362,10 @@ export async function registerCommissionVerificationRoutes(app: Express) {
         [id],
       );
       await audit(req, "drm.commission_verification.approve", id, { status: "approved" });
+      void notifyFromSql(`select user_id as uid from drm.commission_verifications where id::text = $1::text`, [id], {
+        actorId: String(getUserId(req)), message: "Your commission verification was approved.", type: "SUCCESS",
+        module: "commission", entityType: "commission_verification", entityId: id, targetUrl: "/drm/commission-verification",
+      });
       res.json({ success: true, commissionVerification: updated.rows[0] });
     } catch (err) {
       console.error("[commission-verification] approve error", err);
@@ -401,6 +411,10 @@ export async function registerCommissionVerificationRoutes(app: Express) {
         [id],
       );
       await audit(req, "drm.commission_verification.reject", id, { status: "rejected", reason });
+      void notifyFromSql(`select user_id as uid from drm.commission_verifications where id::text = $1::text`, [id], {
+        actorId: String(getUserId(req)), message: `Your commission verification was rejected: ${reason}`, type: "WARNING",
+        module: "commission", entityType: "commission_verification", entityId: id, targetUrl: "/drm/commission-verification",
+      });
       res.json({ success: true, commissionVerification: updated.rows[0] });
     } catch (err) {
       console.error("[commission-verification] reject error", err);

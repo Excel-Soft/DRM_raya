@@ -124,11 +124,10 @@ async function fetchMergedPortfolios(): Promise<any[]> {
 
     const legacyResult = await pool.query(`
         with cats as (
-            select
-                _legacy_pk::text as id,
-                trim(name) as name,
-                trim(coalesce(ref_id, '0')) as ref_id
-            from legacy_archive.webxl_portfolio_categories
+            -- Editable copy of webxl_portfolio_categories (renames show on old items;
+            -- deleted categories still name the items that used them).
+            select coalesce(legacy_pk, id::text) as id, name
+            from drm.portfolio_categories
         )
         select
             ('legacy-portfolio-' || p._legacy_pk) as id,
@@ -263,7 +262,7 @@ router.get("/", async (_req, res) => {
 
 router.get("/test", (req, res) => res.json({ ok: true }));
 
-// Main / sub categories from legacy portfolio taxonomy (webxl_portfolio_categories)
+// Main / sub categories (drm.portfolio_categories, edited on the Attributes page)
 router.get("/categories", async (_req, res) => {
     try {
         const { rows } = await pool.query<{
@@ -271,9 +270,12 @@ router.get("/categories", async (_req, res) => {
             name: string;
             ref_id: string | null;
         }>(`
-          SELECT _legacy_pk, trim(name) AS name, trim(coalesce(ref_id, '0')) AS ref_id
-            FROM legacy_archive.webxl_portfolio_categories
-           ORDER BY _legacy_pk::int
+          SELECT coalesce(c.legacy_pk, c.id::text) AS _legacy_pk, c.name,
+                 coalesce((SELECT coalesce(pp.legacy_pk, pp.id::text) FROM drm.portfolio_categories pp
+                            WHERE pp.id = c.parent_id), '0') AS ref_id
+            FROM drm.portfolio_categories c
+           WHERE c.is_deleted = false
+           ORDER BY c.legacy_pk::int NULLS LAST, c.created_at
         `);
 
         const mainCategories = rows

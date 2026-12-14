@@ -231,8 +231,7 @@ const quickEntries: { label: string; to: string; countKey?: string }[] = [
   { label: "Activet Team", to: "/users", countKey: "activeTeam" },
   { label: "Follow Up Report For Admin", to: "/reports/hod-follow-up" },
   { label: "Admin Follow-Up Meeting Report", to: "/reports/hod-meeting" },
-  { label: "IT Quotation Report", to: "/reports/it-quotation-report" },
-  { label: "Renewals Without Quotation", to: "/reports/it-renewal-no-quotation" },
+  // IT Quotation Report / Renewals Without Quotation: hidden here for now (user, 2026-12-14).
 ];
 
 const denseHeader = "flex flex-row items-center justify-between gap-3 p-4 sm:p-5";

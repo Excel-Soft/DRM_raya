@@ -24,10 +24,10 @@ export type HodProjectDeadlineRow = {
 
 function dailyReportPeriodSql(period: string): { sql: string; days: number } {
   const p = period.toLowerCase();
-  if (p === "weekly" || p === "wk") return { sql: "CURRENT_DATE - INTERVAL '30 days'", days: 30 };
-  if (p === "monthly" || p === "mo") return { sql: "CURRENT_DATE - INTERVAL '90 days'", days: 90 };
+  if (p === "weekly" || p === "wk") return { sql: "((now() AT TIME ZONE 'Asia/Karachi')::date) - INTERVAL '30 days'", days: 30 };
+  if (p === "monthly" || p === "mo") return { sql: "((now() AT TIME ZONE 'Asia/Karachi')::date) - INTERVAL '90 days'", days: 90 };
   // "daily" / today: recent activity window (legacy data rarely has same-calendar-day updates)
-  return { sql: "CURRENT_DATE - INTERVAL '7 days'", days: 7 };
+  return { sql: "((now() AT TIME ZONE 'Asia/Karachi')::date) - INTERVAL '7 days'", days: 7 };
 }
 
 function deadlineWindowSql(filter: string): { lower: string; upper: string } {

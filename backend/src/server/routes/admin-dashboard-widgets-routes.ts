@@ -38,11 +38,11 @@ export function registerAdminDashboardWidgetRoutes(app: Express) {
              FROM drm.gm_entries g
              LEFT JOIN drm.users u ON u.id = g.sales_person_id
             WHERE coalesce(g.is_deleted, false) = false
-              AND g.created_at >= ${gmPeriod === "month" ? "date_trunc('month', current_date)" : "current_date"}
+              AND g.created_at >= ${gmPeriod === "month" ? "(date_trunc('month', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')" : "(date_trunc('day', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')"}
             ORDER BY g.created_at DESC
             LIMIT 300`,
         ),
-        complaintsQuery("t.created_at >= current_date"),
+        complaintsQuery("t.created_at >= (date_trunc('day', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')"),
         complaintsQuery("t.status::text = 'Open'"),
         pool.query(
           `SELECT e.id, e.receiver, e.type, e.create_at AS "createdAt",
@@ -52,7 +52,7 @@ export function registerAdminDashboardWidgetRoutes(app: Express) {
                ON mc.entity_type = 'customer' AND mc.legacy_table = 'webxl_company' AND mc.legacy_id = e.com_id::text
              LEFT JOIN drm.customers c ON c.id::text = mc.modern_id
              LEFT JOIN legacy_archive.webxl_user us ON us._source_table = 'webxl_user' AND us._legacy_pk = e.user_id::text
-            WHERE left(e.create_at::text, 10) = to_char(current_date, 'YYYY-MM-DD')
+            WHERE left(e.create_at::text, 10) = to_char(((now() AT TIME ZONE 'Asia/Karachi')::date), 'YYYY-MM-DD')
             ORDER BY e.create_at DESC LIMIT 200`,
         ),
         // Old userMonthlyAchiveTarget50Kor100Kor150K2: sum of this month's payments on
@@ -64,7 +64,7 @@ export function registerAdminDashboardWidgetRoutes(app: Express) {
                ON mc.entity_type = 'customer' AND mc.legacy_table = 'webxl_company' AND mc.legacy_id = p.com_id::text
              JOIN drm.customers c ON c.id::text = mc.modern_id
              JOIN drm.users u ON u.id = c.owner_user_id
-            WHERE left(p.create_date::text, 7) = to_char(current_date, 'YYYY-MM')
+            WHERE left(p.create_date::text, 7) = to_char(((now() AT TIME ZONE 'Asia/Karachi')::date), 'YYYY-MM')
             GROUP BY 1
            HAVING sum(${LNUM("p.amount")}) >= 50000
             ORDER BY 2 DESC`,

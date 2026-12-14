@@ -32,6 +32,9 @@ export const ROLE_HOME_PATH: Record<string, string> = {
   it_executive: "/dashboard/it-executive",
   seo_smm_manager: "/dashboard/seo-smm",
   seo_smm_executive: "/dashboard/seo-smm-executive",
+  ai_manager: "/dashboard/ai-manager",
+  ai_assistant_manager: "/dashboard/ai-assistant-manager",
+  ai_executive: "/dashboard/ai-executive",
   complaint_manager: "/dashboard/complaint-manager",
 };
 
@@ -57,6 +60,9 @@ const ROLE_DASHBOARD_PATHS = new Set<string>([
   "/dashboard/developer",
   "/dashboard/dd-manager",
   "/dashboard/dd-executive",
+  "/dashboard/ai-manager",
+  "/dashboard/ai-assistant-manager",
+  "/dashboard/ai-executive",
   "/dashboard/reception",
   "/dashboard/software-manager",
   "/dashboard/software-executive",

@@ -374,14 +374,14 @@ export function registerDdManagerRoutes(app: Express) {
                          count(*) FILTER (WHERE t.status IN ('READY_FOR_QA', 'Completed'))::int AS done,
                          COALESCE(sum(substring(coalesce(t.notes, '') from '"duration"\\s*:\\s*"?([0-9]+)')::int), 0)::int AS assigned_min
                     FROM drm.tasks t
-                   WHERE coalesce(t.is_deleted, false) = false AND t.created_at >= current_date
+                   WHERE coalesce(t.is_deleted, false) = false AND t.created_at >= (date_trunc('day', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')
                      AND t.assigned_to_user_id IN (SELECT id FROM team)
                    GROUP BY 1
                 ),
                 spent AS (
                   SELECT tl.user_id, COALESCE(sum(tl.duration_minutes), 0)::int AS spent_min
                     FROM drm.task_time_logs tl
-                   WHERE tl.created_at >= current_date AND tl.user_id IN (SELECT id FROM team)
+                   WHERE tl.created_at >= (date_trunc('day', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi') AND tl.user_id IN (SELECT id FROM team)
                    GROUP BY 1
                 ),
                 legacy AS (
@@ -394,7 +394,7 @@ export function registerDdManagerRoutes(app: Express) {
                     FROM legacy_archive.webxl_task_assign a
                     JOIN migration_meta.migration_legacy_ids mli
                       ON mli.entity_type = 'user' AND mli.legacy_id = trim(a.user_id)
-                   WHERE left(coalesce(a.assign_date, ''), 10) = to_char(current_date, 'YYYY-MM-DD')
+                   WHERE left(coalesce(a.assign_date, ''), 10) = to_char(((now() AT TIME ZONE 'Asia/Karachi')::date), 'YYYY-MM-DD')
                      AND mli.modern_id IN (SELECT id::text FROM team)
                    GROUP BY 1
                 )
@@ -697,7 +697,7 @@ export function registerDdManagerRoutes(app: Express) {
             const attendanceResult = await pool.query(`
                 SELECT status, check_in as "timeIn"
                 FROM drm.attendance
-                WHERE user_id::text = $1::text AND date::date = CURRENT_DATE
+                WHERE user_id::text = $1::text AND date::date = ((now() AT TIME ZONE 'Asia/Karachi')::date)
                 LIMIT 1
             `, [userId]);
             const attendanceRow = attendanceResult.rows[0];

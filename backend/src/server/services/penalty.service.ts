@@ -6,6 +6,7 @@
  * naming are consistent across HR features. Soft-delete via deleted_at; deleted
  * rows never appear in listings/details.
  */
+import { legacyNotHiddenSql } from "../utils/attribute-legacy";
 import { pool } from "../db";
 import { NotificationService } from "./notification-service";
 
@@ -38,8 +39,9 @@ export async function getPenaltyHeadCatalog(): Promise<{ name: string; amount: n
   try {
     const legacy = await pool.query(
       `select trim(head) as name, nullif(trim(amount), '') as amount
-         from legacy_archive.webxl_penalty_head
+         from legacy_archive.webxl_penalty_head ph
         where nullif(trim(head), '') is not null
+          and ${legacyNotHiddenSql("webxl_penalty_head", "ph")}
         order by _legacy_pk::int asc`,
     );
     for (const r of legacy.rows) {
@@ -52,7 +54,7 @@ export async function getPenaltyHeadCatalog(): Promise<{ name: string; amount: n
   try {
     const modern = await pool.query(
       `select trim(name) as name, amount from drm.attributes
-        where category = 'Penalty Head' and parent_id is null and nullif(trim(name), '') is not null
+        where category = 'Penalty Head' and parent_id is null and deleted_at is null and nullif(trim(name), '') is not null
         order by created_at asc`,
     );
     for (const r of modern.rows) {

@@ -36,11 +36,12 @@ import {
   ShieldCheck
 } from "lucide-react";
 
-type Period = "TD" | "WC" | "MC" | "QC" | "YC";
+type Period = "TD" | "WC" | "MC" | "QC" | "YC" | "ALL";
 
 interface SalesKpi {
   count: number;
   amount: number;
+  pkr?: number;
 }
 
 interface SalesOverviewData {
@@ -60,10 +61,11 @@ const periodOptions = [
   { value: "MC", label: "Month Cumulative" },
   { value: "QC", label: "Quarter Cumulative" },
   { value: "YC", label: "Year Cumulative" },
+  { value: "ALL", label: "Overall" },
 ];
 
 export default function SalesExecutiveDashboard() {
-  const [period, setPeriod] = useState<Period>("TD");
+  const [period, setPeriod] = useState<Period>("ALL"); // default: Overall (all-time totals)
   const [followStartDate, setFollowStartDate] = useState<string>("");
   const [followEndDate, setFollowEndDate] = useState<string>("");
   const [appliedStartDate, setAppliedStartDate] = useState<string>("");
@@ -248,7 +250,7 @@ export default function SalesExecutiveDashboard() {
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 2xl:grid-cols-8 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {kpiCards.map(({ key, title, icon, color, iconBg }) => {
             const kpiData = (salesData ?? emptySalesData)[key as keyof SalesOverviewData];
             return (
@@ -257,6 +259,7 @@ export default function SalesExecutiveDashboard() {
                 title={title}
                 count={kpiData?.count ?? 0}
                 amount={kpiData?.amount ?? 0}
+                pkr={kpiData?.pkr ?? 0}
                 icon={icon}
                 color={color}
                 iconBg={iconBg}

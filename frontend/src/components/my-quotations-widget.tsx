@@ -3,7 +3,18 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "wouter";
 import { apiRequest } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
-import { Loader2 } from "lucide-react";
+import {
+  Eye,
+  Pencil,
+  Trash2,
+  Send,
+  CheckCircle2,
+  FilePlus2,
+  Receipt,
+  MessageSquareText,
+} from "lucide-react";
+import { TableRowsSkeleton } from "@/components/skeletons";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { QuotationDocumentDialog } from "@/components/invoice/QuotationDocumentDialog";
 import { InvoiceDocumentDialog } from "@/components/invoice/InvoiceDocumentDialog";
 
@@ -15,6 +26,8 @@ type QuotationRow = {
   serviceDetails: string;
   date: string;
   statusComment: string;
+  status?: string;
+  hodComment?: string | null;
   isConfirmed: boolean;
   isRejected: boolean;
   isApproved?: boolean;
@@ -53,6 +66,43 @@ function formatServiceDetails(raw: string): string {
 function isServiceDeptRole(): boolean {
   const role = (sessionStorage.getItem("userRole") || "").toLowerCase().replace(/\s+/g, "_");
   return role === "service_executive" || role === "service_manager";
+}
+
+const COMMENT_PREVIEW_LEN = 10;
+
+function IconBtn({
+  title,
+  onClick,
+  disabled,
+  className,
+  children,
+}: {
+  title: string;
+  onClick: () => void;
+  disabled?: boolean;
+  className: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      title={title}
+      aria-label={title}
+      onClick={onClick}
+      disabled={disabled}
+      className={`inline-flex h-8 w-8 items-center justify-center rounded-md text-white transition-all disabled:opacity-50 shrink-0 ${className}`}
+    >
+      {children}
+    </button>
+  );
+}
+
+function statusClass(item: QuotationRow): string {
+  if (item.isRejected) return "bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300";
+  if (item.isConverted || item.isGmConverted) return "bg-indigo-50 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300";
+  if (item.isApproved) return "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300";
+  if (item.isConfirmed) return "bg-sky-50 text-sky-700 dark:bg-sky-950/40 dark:text-sky-300";
+  return "bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300";
 }
 
 export function MyQuotationsWidget() {
@@ -143,6 +193,7 @@ export function MyQuotationsWidget() {
   const [page, setPage] = useState(1);
   const [viewQuotationId, setViewQuotationId] = useState<string | null>(null);
   const [viewInvoiceId, setViewInvoiceId] = useState<string | null>(null);
+  const [commentView, setCommentView] = useState<{ company: string; comment: string } | null>(null);
   useEffect(() => setPage(1), [activeTab]);
   const totalPages = Math.max(1, Math.ceil(allActiveItems.length / PAGE_SIZE));
   const currentPage = Math.min(page, totalPages);
@@ -200,26 +251,51 @@ export function MyQuotationsWidget() {
               <th className="px-6 py-3 font-semibold">Company</th>
               <th className="px-6 py-3 font-semibold max-w-[280px]">Service Details</th>
               <th className="px-6 py-3 font-semibold">Date</th>
-              <th className="px-6 py-3 font-semibold">Status / Comment</th>
+              <th className="px-6 py-3 font-semibold">Status</th>
+              <th className="px-6 py-3 font-semibold">Comment</th>
+              <th className="px-6 py-3 font-semibold">Action</th>
             </tr>
           </thead>
           <tbody>
             {isLoading ? (
-              <tr>
-                <td colSpan={5} className="text-center py-8 text-muted-foreground">
-                  <Loader2 className="h-5 w-5 animate-spin inline" />
-                </td>
-              </tr>
+              <TableRowsSkeleton rows={5} cols={7} />
             ) : activeItems.length === 0 ? (
               <tr>
-                <td colSpan={5} className="text-center py-8 text-slate-400 dark:text-zinc-500">
+                <td colSpan={7} className="text-center py-8 text-slate-400 dark:text-zinc-500">
                   No {activeLabel} Found
                 </td>
               </tr>
             ) : (
-              activeItems.map((item) => (
+              activeItems.map((item, idx) => {
+                const comment = (item.hodComment ?? "").trim();
+                const viewBtn = (
+                  <IconBtn title="View Quotation" onClick={() => setViewQuotationId(item.id)} className="bg-slate-600 hover:bg-slate-700">
+                    <Eye className="h-4 w-4" />
+                  </IconBtn>
+                );
+                const editBtn = (
+                  <IconBtn title="Edit Quotation" onClick={() => setLocation(`/sales/quotation?id=${item.id}`)} className="bg-amber-500 hover:bg-amber-600">
+                    <Pencil className="h-4 w-4" />
+                  </IconBtn>
+                );
+                const deleteBtn = (
+                  <IconBtn
+                    title="Delete Quotation"
+                    disabled={deleteMutation.isPending}
+                    onClick={() => {
+                      const what = item.isRejected ? "the rejected quotation" : "the quotation";
+                      if (window.confirm(`Delete ${what} for ${item.company}? This cannot be undone.`)) {
+                        deleteMutation.mutate(item.id);
+                      }
+                    }}
+                    className="bg-rose-600 hover:bg-rose-700"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </IconBtn>
+                );
+                return (
                 <tr key={item.id} className="border-t border-slate-100 dark:border-zinc-800/50">
-                  <td className="px-6 py-3 text-slate-500 dark:text-zinc-400">{item.rowNumber}</td>
+                  <td className="px-6 py-3 text-slate-500 dark:text-zinc-400">{pageStart + idx + 1}</td>
                   <td className="px-6 py-3 font-medium text-slate-700 dark:text-zinc-200">{item.company}</td>
                   <td
                     className="px-6 py-3 text-slate-600 dark:text-zinc-300 max-w-[320px] truncate"
@@ -229,140 +305,104 @@ export function MyQuotationsWidget() {
                   </td>
                   <td className="px-6 py-3 text-slate-500 dark:text-zinc-400">{fmtDate(item.date)}</td>
                   <td className="px-6 py-3">
-                    {activeTab === "pendingRejected" && item.isRejected ? (
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="text-rose-600 dark:text-rose-400">{item.statusComment}</span>
-                        <button
-                          onClick={() => setViewQuotationId(item.id)}
-                          className="bg-slate-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-slate-700 transition-all shrink-0"
-                        >
-                          View
-                        </button>
-                        <button
-                          onClick={() => resubmitMutation.mutate(item.id)}
-                          disabled={resubmitMutation.isPending}
-                          className="bg-amber-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-amber-700 transition-all disabled:opacity-50 shrink-0"
-                        >
-                          Resubmit
-                        </button>
-                        <button
-                          onClick={() => setLocation(`/sales/quotation?id=${item.id}`)}
-                          className="bg-amber-500 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-amber-600 transition-all shrink-0"
-                        >
-                          Edit
-                        </button>
-                        <button
-                          onClick={() => {
-                            if (window.confirm(`Delete the rejected quotation for ${item.company}? This cannot be undone.`)) {
-                              deleteMutation.mutate(item.id);
-                            }
-                          }}
-                          disabled={deleteMutation.isPending}
-                          className="bg-rose-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-rose-700 transition-all disabled:opacity-50 shrink-0"
-                        >
-                          Delete
-                        </button>
-                      </div>
-                    ) : activeTab === "pendingRejected" && !item.isConfirmed ? (
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <button
-                          onClick={() => setViewQuotationId(item.id)}
-                          className="bg-slate-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-slate-700 transition-all shrink-0"
-                        >
-                          View
-                        </button>
-                        <button
-                          onClick={() => confirmMutation.mutate(item.id)}
-                          disabled={confirmMutation.isPending}
-                          className="bg-emerald-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-emerald-700 transition-all disabled:opacity-50"
-                        >
-                          Done
-                        </button>
-                        <button
-                          onClick={() => setLocation(`/sales/quotation?id=${item.id}`)}
-                          className="bg-amber-500 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-amber-600 transition-all"
-                        >
-                          Edit
-                        </button>
-                        <button
-                          onClick={() => {
-                            if (window.confirm(`Delete the quotation for ${item.company}? This cannot be undone.`)) {
-                              deleteMutation.mutate(item.id);
-                            }
-                          }}
-                          disabled={deleteMutation.isPending}
-                          className="bg-rose-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-rose-700 transition-all disabled:opacity-50"
-                        >
-                          Delete
-                        </button>
-                      </div>
-                    ) : activeTab === "approved" ? (
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="text-emerald-600 dark:text-emerald-400">{item.statusComment}</span>
-                        <button
-                          onClick={() => setViewQuotationId(item.id)}
-                          className="bg-slate-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-slate-700 transition-all shrink-0"
-                        >
-                          View Quotation
-                        </button>
-                        {item.downstreamKind === "gm" && item.customerId && !item.isGmConverted && (
-                          <button
-                            onClick={() => {
-                              const rc = isServiceDeptRole() ? "&renewalRc=1" : "";
-                              setLocation(
-                                `/gm-pool/add-gm?quotationId=${encodeURIComponent(item.id)}&customerId=${encodeURIComponent(item.customerId!)}${rc}`,
-                              );
-                            }}
-                            className="bg-sky-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-sky-700 transition-all shrink-0"
-                          >
-                            Create GM
-                          </button>
-                        )}
-                        {item.downstreamKind === "invoice" && item.customerId && !item.isConverted && (
-                          <button
-                            onClick={() =>
-                              setLocation(
-                                `/sales/create-invoice/${item.customerId}?quotationId=${item.id}`,
-                              )
-                            }
-                            className="bg-indigo-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-indigo-700 transition-all shrink-0"
-                          >
-                            Create Invoice
-                          </button>
-                        )}
-                      </div>
-                    ) : activeTab === "convertedInvoices" ? (
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="text-slate-600 dark:text-zinc-300">{item.statusComment}</span>
-                        <button
-                          onClick={() => setViewQuotationId(item.id)}
-                          className="bg-slate-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-slate-700 transition-all shrink-0"
-                        >
-                          View Quotation
-                        </button>
-                        {item.invoiceId && (
-                          <button
-                            onClick={() => setViewInvoiceId(item.invoiceId!)}
-                            className="bg-emerald-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-emerald-700 transition-all shrink-0"
-                          >
-                            View Invoice
-                          </button>
-                        )}
-                      </div>
+                    <span className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold ${statusClass(item)}`}>
+                      {item.status ?? item.statusComment}
+                    </span>
+                  </td>
+                  <td className="px-6 py-3 text-slate-600 dark:text-zinc-300">
+                    {!comment ? (
+                      <span className="text-slate-400 dark:text-zinc-500">-</span>
+                    ) : comment.length <= COMMENT_PREVIEW_LEN ? (
+                      <span>{comment}</span>
                     ) : (
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="text-slate-600 dark:text-zinc-300">{item.statusComment}</span>
+                      <div className="flex items-center gap-1.5">
+                        <span>{comment.slice(0, COMMENT_PREVIEW_LEN)}…</span>
                         <button
-                          onClick={() => setViewQuotationId(item.id)}
-                          className="bg-slate-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-slate-700 transition-all shrink-0"
+                          type="button"
+                          title="View full comment"
+                          aria-label="View full comment"
+                          onClick={() => setCommentView({ company: item.company, comment })}
+                          className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
                         >
-                          View
+                          <Eye className="h-3.5 w-3.5" />
                         </button>
                       </div>
                     )}
                   </td>
+                  <td className="px-6 py-3">
+                    <div className="flex items-center gap-1.5">
+                      {activeTab === "pendingRejected" && item.isRejected ? (
+                        <>
+                          {viewBtn}
+                          <IconBtn
+                            title="Resubmit to HOD"
+                            disabled={resubmitMutation.isPending}
+                            onClick={() => resubmitMutation.mutate(item.id)}
+                            className="bg-sky-600 hover:bg-sky-700"
+                          >
+                            <Send className="h-4 w-4" />
+                          </IconBtn>
+                          {editBtn}
+                          {deleteBtn}
+                        </>
+                      ) : activeTab === "pendingRejected" && !item.isConfirmed ? (
+                        <>
+                          {viewBtn}
+                          <IconBtn
+                            title="Done - send to HOD"
+                            disabled={confirmMutation.isPending}
+                            onClick={() => confirmMutation.mutate(item.id)}
+                            className="bg-emerald-600 hover:bg-emerald-700"
+                          >
+                            <CheckCircle2 className="h-4 w-4" />
+                          </IconBtn>
+                          {editBtn}
+                          {deleteBtn}
+                        </>
+                      ) : activeTab === "approved" ? (
+                        <>
+                          {viewBtn}
+                          {item.downstreamKind === "gm" && item.customerId && !item.isGmConverted && (
+                            <IconBtn
+                              title="Create GM"
+                              onClick={() => {
+                                const rc = isServiceDeptRole() ? "&renewalRc=1" : "";
+                                setLocation(
+                                  `/gm-pool/add-gm?quotationId=${encodeURIComponent(item.id)}&customerId=${encodeURIComponent(item.customerId!)}${rc}`,
+                                );
+                              }}
+                              className="bg-sky-600 hover:bg-sky-700"
+                            >
+                              <FilePlus2 className="h-4 w-4" />
+                            </IconBtn>
+                          )}
+                          {item.downstreamKind === "invoice" && item.customerId && !item.isConverted && (
+                            <IconBtn
+                              title="Create Invoice"
+                              onClick={() => setLocation(`/sales/create-invoice/${item.customerId}?quotationId=${item.id}`)}
+                              className="bg-indigo-600 hover:bg-indigo-700"
+                            >
+                              <Receipt className="h-4 w-4" />
+                            </IconBtn>
+                          )}
+                        </>
+                      ) : activeTab === "convertedInvoices" ? (
+                        <>
+                          {viewBtn}
+                          {item.invoiceId && (
+                            <IconBtn title="View Invoice" onClick={() => setViewInvoiceId(item.invoiceId!)} className="bg-emerald-600 hover:bg-emerald-700">
+                              <Receipt className="h-4 w-4" />
+                            </IconBtn>
+                          )}
+                        </>
+                      ) : (
+                        viewBtn
+                      )}
+                    </div>
+                  </td>
                 </tr>
-              ))
+                );
+              })
             )}
           </tbody>
         </table>
@@ -399,6 +439,18 @@ export function MyQuotationsWidget() {
       )}
       <QuotationDocumentDialog quotationId={viewQuotationId} onClose={() => setViewQuotationId(null)} />
       <InvoiceDocumentDialog invoiceId={viewInvoiceId} onClose={() => setViewInvoiceId(null)} />
+      <Dialog open={!!commentView} onOpenChange={(open) => !open && setCommentView(null)}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <MessageSquareText className="h-5 w-5 text-slate-500" />
+              Comment
+            </DialogTitle>
+            <DialogDescription>{commentView?.company}</DialogDescription>
+          </DialogHeader>
+          <p className="whitespace-pre-wrap break-words text-sm text-slate-700 dark:text-zinc-200">{commentView?.comment}</p>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

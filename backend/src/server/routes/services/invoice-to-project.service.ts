@@ -1,4 +1,5 @@
 import { pool } from "../../db";
+import { notifyProjectCreated } from "../../utils/action-notify";
 
 function makeStub(label: string): any {
   return new Proxy(function () {}, {
@@ -68,6 +69,9 @@ export const createOrLinkProjectForGm = async ({
       [gmId]
     );
 
+    // Central hook: every caller (account routes, company ledger, ...) gets the
+    // department-manager notification from here — callers must not repeat it.
+    void notifyProjectCreated(ins.rows[0].id, actorUserId);
     return { ok: true, created: true, linked: false, projectId: ins.rows[0].id };
   } catch (err) {
     console.error("Failed to create project for GM:", err);
@@ -213,6 +217,9 @@ export async function createOrLinkProjectForLegacySource({
       ],
     );
 
+    // Central hook (also covers invoice-project-threshold.service, which creates
+    // projects only through this function) — callers must not repeat it.
+    void notifyProjectCreated(ins.rows[0].id, actorUserId);
     return { ok: true, created: true, linked: false, projectId: ins.rows[0].id };
   } catch (err) {
     console.error("Failed to create project for legacy source:", err);

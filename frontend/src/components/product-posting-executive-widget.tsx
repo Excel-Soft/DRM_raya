@@ -1,3 +1,4 @@
+import { DashboardPromotionAside } from "@/components/dashboard-promotion-aside";
 import { useState, useEffect } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
@@ -533,20 +534,11 @@ export function ProductPostingExecutiveWidget() {
             {/* ── RIGHT COLUMN ── */}
             <div className="space-y-4">
 
-                {/* Promotion Banners */}
-                <div className="bg-white rounded-lg border shadow-sm overflow-hidden dark:bg-zinc-900">
-                    <div className="px-4 py-3 border-b">
-                        <h2 className="text-[13px] font-bold text-gray-800 dark:text-zinc-100">Promotion Banners</h2>
-                    </div>
-                    <div className="relative h-36 bg-gradient-to-br from-slate-700 to-slate-900 flex items-center justify-center overflow-hidden">
-                        <img
-                            src="https://img.freepik.com/free-photo/business-concept-with-graphic-holography_23-2149160929.jpg"
-                            alt="Promotion"
-                            className="w-full h-full object-cover opacity-80"
-                        />
-                        <div className="absolute inset-0 bg-black/20" />
-                    </div>
-                </div>
+                <DashboardPromotionAside
+                    title="Promotion Banners"
+                    titleClassName="text-[13px] text-gray-800 dark:text-zinc-100 px-4 pt-3"
+                    className="bg-white rounded-lg border shadow-sm overflow-hidden p-0 pb-3 dark:bg-zinc-900"
+                />
 
                 {/* Activities */}
                 <div className="bg-white rounded-lg border shadow-sm dark:bg-zinc-900">

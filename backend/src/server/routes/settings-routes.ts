@@ -1,5 +1,10 @@
 import { Router, type Request, type Response, type Express } from "express";
-import { authMiddleware } from "../middleware/auth.middleware";
+import { authMiddleware, requireRole } from "../middleware/auth.middleware";
+import { ATTRIBUTE_DELETE_ROLES, ATTRIBUTE_WRITE_ROLES } from "../utils/attribute-roles";
+
+// Roles copied from the old DRM are named "<Title> [L<n>]"; users point at them through
+// the legacy number n in users.role_id ("25" or "25,65"), so the tag must stay on rename.
+const LEGACY_ROLE_TAG = /\s*\[L(\d+)\]\s*$/;
 import { rolesRepository } from "../repositories/roles.repository";
 import { urlPermissionsRepository } from "../repositories/url-permissions.repository";
 import { policiesRepository } from "../repositories/policies.repository";
@@ -81,10 +86,19 @@ export function registerSettingsRoutes(app: Express) {
     }
   });
 
-  settingsRouter.post("/roles", async (req: Request, res: Response) => {
+  settingsRouter.post("/roles", requireRole(...ATTRIBUTE_WRITE_ROLES), async (req: Request, res: Response) => {
     try {
       const data = insertRoleSchema.parse(req.body);
+      data.name = String(data.name ?? "").trim();
+      if (!data.name) return res.status(400).json({ error: "Role name is required" });
+      if (await rolesRepository.findByName(data.name)) {
+        return res.status(409).json({ error: "A role with this name already exists" });
+      }
       const role = await rolesRepository.create(data);
+      await AuditLogService.record({
+        actorUserId: (req as any).user?.userId, action: "roles.create", module: "roles",
+        entityType: "Role", entityId: role.id, after: { name: role.name, description: role.description }, req,
+      });
       res.status(201).json(role);
     } catch (error: any) {
       console.error("Error creating role:", error);
@@ -92,13 +106,34 @@ export function registerSettingsRoutes(app: Express) {
     }
   });
 
-  settingsRouter.patch("/roles/:id", async (req: Request, res: Response) => {
+  settingsRouter.patch("/roles/:id", requireRole(...ATTRIBUTE_WRITE_ROLES), async (req: Request, res: Response) => {
     try {
       const data = insertRoleSchema.partial().parse(req.body);
-      const role = await rolesRepository.update(req.params.id, data);
+      const existing = await rolesRepository.findById(req.params.id);
+      if (!existing) {
+        return res.status(404).json({ error: "Role not found" });
+      }
+      if (data.name !== undefined) {
+        let name = String(data.name).trim().replace(LEGACY_ROLE_TAG, "");
+        if (!name) return res.status(400).json({ error: "Role name is required" });
+        const tag = existing.name.match(LEGACY_ROLE_TAG);
+        if (tag) name = `${name} [L${tag[1]}]`;
+        const clash = await rolesRepository.findByName(name);
+        if (clash && clash.id !== existing.id) {
+          return res.status(409).json({ error: "A role with this name already exists" });
+        }
+        data.name = name;
+      }
+      const role = await rolesRepository.update(req.params.id, { ...data, updatedAt: new Date() } as any);
       if (!role) {
         return res.status(404).json({ error: "Role not found" });
       }
+      await AuditLogService.record({
+        actorUserId: (req as any).user?.userId, action: "roles.update", module: "roles",
+        entityType: "Role", entityId: role.id,
+        before: { name: existing.name, description: existing.description },
+        after: { name: role.name, description: role.description }, req,
+      });
       res.json(role);
     } catch (error: any) {
       console.error("Error updating role:", error);
@@ -106,9 +141,33 @@ export function registerSettingsRoutes(app: Express) {
     }
   });
 
-  settingsRouter.delete("/roles/:id", async (req: Request, res: Response) => {
+  settingsRouter.delete("/roles/:id", requireRole(...ATTRIBUTE_DELETE_ROLES), async (req: Request, res: Response) => {
     try {
+      const existing = await rolesRepository.findById(req.params.id);
+      if (!existing) {
+        return res.status(404).json({ error: "Role not found" });
+      }
+      const tag = existing.name.match(LEGACY_ROLE_TAG);
+      if (tag) {
+        const { rows } = await pool.query(
+          `SELECT count(*)::int AS n FROM drm.users
+            WHERE $1 = ANY(string_to_array(replace(coalesce(role_id, ''), ' ', ''), ','))`,
+          [tag[1]],
+        );
+        if (rows[0]?.n > 0) {
+          return res.status(409).json({
+            error: `This role is assigned to ${rows[0].n} user${rows[0].n === 1 ? "" : "s"}. Change their role first.`,
+          });
+        }
+      }
       const deleted = await rolesRepository.delete(req.params.id);
+      if (deleted) {
+        await AuditLogService.record({
+          actorUserId: (req as any).user?.userId, action: "roles.delete", module: "roles",
+          entityType: "Role", entityId: existing.id,
+          before: { name: existing.name, description: existing.description }, req,
+        });
+      }
       if (!deleted) {
         return res.status(404).json({ error: "Role not found" });
       }

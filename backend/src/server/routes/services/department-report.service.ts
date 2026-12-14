@@ -45,6 +45,7 @@ const DEPARTMENT_LABELS: Record<string, string> = {
   "SEO/SMM": "SEO/SMM",
   DESIGN_DEVELOPMENT: "Design & Development",
   SOFTWARE: "Software",
+  AI: "AI",
 };
 
 function humanizeDepartment(value: string): string {

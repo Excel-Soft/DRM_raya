@@ -622,6 +622,8 @@ export class DashboardController {
         roleList = [ROLES.PRODUCT_POSTING_EXECUTIVE, ROLES.PRODUCT_POSTING_MANAGER, "posting_assistant_manager"];
       } else if (activeRole.includes("seo_smm")) {
         roleList = [ROLES.SEO_SMM_EXECUTIVE, ROLES.SEO_SMM_MANAGER];
+      } else if (activeRole.startsWith("ai_")) {
+        roleList = [ROLES.AI_EXECUTIVE, ROLES.AI_ASSISTANT_MANAGER, ROLES.AI_MANAGER];
       }
       const data = await computeActivityRows(req, roleList);
       res.json({ success: true, data });

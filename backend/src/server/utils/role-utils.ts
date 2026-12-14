@@ -35,6 +35,13 @@ export function normalizeRole(role: string): RoleKey {
   if (normalized === "service_executive") return ROLES.SERVICE_EXECUTIVE;
   if (normalized === "service_manager" || normalized === "service") return ROLES.SERVICE_MANAGER;
   if (normalized === "service_executive" || normalized.includes("service") && normalized.includes("exec")) return ROLES.SERVICE_EXECUTIVE;
+  // AI Department: "AI Manager" / "ai_assistant_manager" / "AI Executive". Must run before
+  // the generic "assistant" → sales_assistant_manager fallback below.
+  if (/^ai(_|$)/.test(normalized)) {
+    if (normalized.includes("exec")) return ROLES.AI_EXECUTIVE;
+    if (normalized.includes("assistant")) return ROLES.AI_ASSISTANT_MANAGER;
+    return ROLES.AI_MANAGER;
+  }
   if (normalized.includes("seo") || normalized.includes("smm")) {
     if (normalized.includes("exec")) return ROLES.SEO_SMM_EXECUTIVE;
     return ROLES.SEO_SMM_MANAGER;
@@ -129,6 +136,8 @@ export const MANAGERIAL_ROLES: string[] = [
   ROLES.RECEPTION_MANAGER,
   ROLES.SEO_SMM_MANAGER,
   ROLES.SOFTWARE_MANAGER,
+  ROLES.AI_MANAGER,
+  ROLES.AI_ASSISTANT_MANAGER,
   ROLES.LEAD_MANAGER,
   ROLES.MARKETING_MANAGER,
 ];
@@ -259,6 +268,9 @@ const ROLE_DISPLAY_LABELS: Record<string, string> = {
   [ROLES.SEO_SMM_MANAGER]: "SEO/SMM Manager",
   [ROLES.SOFTWARE_MANAGER]: "Software Manager",
   [ROLES.SOFTWARE_EXECUTIVE]: "Software Executive",
+  [ROLES.AI_MANAGER]: "AI Manager",
+  [ROLES.AI_ASSISTANT_MANAGER]: "AI Assistant Manager",
+  [ROLES.AI_EXECUTIVE]: "AI Executive",
   [ROLES.LEAD_MANAGER]: "Lead Manager",
   [ROLES.LEAD_EXECUTIVE]: "Lead Executive",
   [ROLES.MARKETING_MANAGER]: "Marketing Manager",

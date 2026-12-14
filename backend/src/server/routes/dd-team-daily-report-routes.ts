@@ -119,7 +119,7 @@ export function registerDdTeamDailyReportRoutes(app: Express) {
                     AND (la.created_at AT TIME ZONE 'Asia/Karachi')::date = (now() AT TIME ZONE 'Asia/Karachi')::date) AS first_login
            FROM all_tasks at2
            LEFT JOIN drm.users u ON u.id::text = at2.user_id
-           LEFT JOIN drm.attendance att ON att.user_id::text = at2.user_id AND att.date::date = current_date
+           LEFT JOIN drm.attendance att ON att.user_id::text = at2.user_id AND att.date::date = ((now() AT TIME ZONE 'Asia/Karachi')::date)
           ORDER BY user_name, at2.at`,
         [dep, startYmd, endYmd],
       );

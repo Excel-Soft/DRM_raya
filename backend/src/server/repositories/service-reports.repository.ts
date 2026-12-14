@@ -137,13 +137,13 @@ export class ServiceReportsRepository {
       where.push(`f.next_followup_date >= $${p++}`);
       params.push(opts.dateFrom);
     } else {
-      where.push(`f.next_followup_date >= date_trunc('month', now())`);
+      where.push(`f.next_followup_date >= date_trunc('month', now() AT TIME ZONE 'Asia/Karachi')`);
     }
     if (opts.dateTo) {
       where.push(`f.next_followup_date <= $${p++}`);
       params.push(opts.dateTo);
     } else {
-      where.push(`f.next_followup_date < (date_trunc('month', now()) + interval '1 month')`);
+      where.push(`f.next_followup_date < (date_trunc('month', now() AT TIME ZONE 'Asia/Karachi') + interval '1 month')`);
     }
     if (opts.status) {
       where.push(`f.status = $${p++}`);

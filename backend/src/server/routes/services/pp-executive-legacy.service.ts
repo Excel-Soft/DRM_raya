@@ -189,25 +189,25 @@ function executiveDailyPeriodSql(period: string): string {
       NULLIF(trim(a.last_update), '')::timestamptz,
       NULLIF(trim(a.assign_date), '')::timestamptz,
       now()
-    ) >= CURRENT_DATE - INTERVAL '1 day'
+    ) >= (date_trunc('day', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi') - INTERVAL '1 day'
     AND coalesce(
       NULLIF(trim(a.last_update), '')::timestamptz,
       NULLIF(trim(a.assign_date), '')::timestamptz,
       now()
-    ) < CURRENT_DATE`;
+    ) < (date_trunc('day', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')`;
   }
   if (p === "weekly" || p === "wk") {
     return `AND coalesce(
       NULLIF(trim(a.last_update), '')::timestamptz,
       NULLIF(trim(a.assign_date), '')::timestamptz,
       now()
-    ) >= CURRENT_DATE - INTERVAL '30 days'`;
+    ) >= (date_trunc('day', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi') - INTERVAL '30 days'`;
   }
   return `AND coalesce(
     NULLIF(trim(a.last_update), '')::timestamptz,
     NULLIF(trim(a.assign_date), '')::timestamptz,
     now()
-  ) >= CURRENT_DATE - INTERVAL '7 days'`;
+  ) >= (date_trunc('day', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi') - INTERVAL '7 days'`;
 }
 
 /** Legacy daily-report rows for one PP executive (mirrors hod legacy report, scoped to user). */

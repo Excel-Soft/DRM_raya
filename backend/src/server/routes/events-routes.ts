@@ -887,7 +887,7 @@ export async function registerEventsRoutes(app: Express) {
          FROM drm.event_menu_items mi
          JOIN drm.events e ON e.id = mi.event_id
          LEFT JOIN drm.users au ON au.id = mi.assigned_user_id
-         WHERE e.deleted_at IS NULL ${includeLegacy ? "" : "AND e.event_date >= CURRENT_DATE"}
+         WHERE e.deleted_at IS NULL ${includeLegacy ? "" : "AND e.event_date >= ((now() AT TIME ZONE 'Asia/Karachi')::date)"}
          ORDER BY mi.created_at DESC`,
       );
       const data: any[] = rows.map((r) => ({ ...mapMenuItem(r), eventName: r.event_name, eventDate: toDateOnly(r.event_date), isLegacy: false }));

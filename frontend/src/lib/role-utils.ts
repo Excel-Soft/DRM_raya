@@ -42,6 +42,8 @@ export function isManagerialRole(roleId: string | null | undefined): boolean {
         "reception_manager",
         "seo_smm_manager",
         "software_manager",
+        "ai_manager",
+        "ai_assistant_manager",
         "lead_manager",
         "marketing_manager",
         "complaint_manager",

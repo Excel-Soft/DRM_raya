@@ -176,6 +176,25 @@ export default function AccountGmEntries() {
   const closeApproveModal = () => {
     setApproveModalEntry(null);
   };
+  // Account Reject — same backend as the modal's "Rejected" option, but straight from the
+  // row and with the accountant's own reason (it goes into the sales person's notification).
+  const [rejectEntry, setRejectEntry] = useState<GmEntry | null>(null);
+  const [rejectReason, setRejectReason] = useState("");
+  const accountRejectMutation = useMutation({
+    mutationFn: async ({ id, comment }: { id: string; comment: string }) =>
+      mutationRequest("POST", `/api/gm-pool/${id}/account-manager-reject`, { comment }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["accounts-gm-summary"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/gm-pool"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/account/gm-entries"] });
+      queryClient.invalidateQueries({ queryKey: ["account-gm-entries"] });
+      setRejectEntry(null);
+      setRejectReason("");
+      toast({ title: "Rejected", description: "GM entry rejected by Account" });
+    },
+    onError: (err: any) =>
+      toast({ title: "Error", description: err?.message || "Failed to reject GM entry", variant: "destructive" }),
+  });
   const [stage3Entry, setStage3Entry] = useState<GmEntry | null>(null);
 
   // ── Team Members
@@ -698,6 +717,16 @@ export default function AccountGmEntries() {
                           Approve
                         </button>
                       )}
+                      {(entry.approvalStatus === "pending_managers" && entry.accountManagerStatus === "pending") && (
+                        <button
+                          onClick={() => { setRejectReason(""); setRejectEntry(entry); }}
+                          title="Account Reject"
+                          className="flex items-center gap-1 text-[11px] font-medium px-2 py-1 rounded-md bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-600 hover:text-white transition-colors shadow-sm"
+                        >
+                          <XCircle className="h-3.5 w-3.5" />
+                          Reject
+                        </button>
+                      )}
                       {/* ── Installment receipts / loan terms ──
                           Loan & Partial: wallet opens installment ledger.
                           Loan also has terms dialog. Full GM has neither. */}
@@ -1009,6 +1038,41 @@ export default function AccountGmEntries() {
         open={loanDialogOpen}
         onOpenChange={setLoanDialogOpen}
       />
+
+      {/* ── Account Reject (reason required) ── */}
+      <Dialog open={!!rejectEntry} onOpenChange={(open) => { if (!open && !accountRejectMutation.isPending) setRejectEntry(null); }}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Reject GM Entry</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3">
+            <p className="text-sm text-slate-600">
+              <span className="font-semibold">{rejectEntry?.companyName || "This GM entry"}</span> will move to the
+              Account Rejected tab and the sales person will be notified with your reason.
+            </p>
+            <Textarea
+              value={rejectReason}
+              onChange={(e) => setRejectReason(e.target.value)}
+              placeholder="Reason for rejection (required)"
+              rows={3}
+              maxLength={500}
+              autoFocus
+            />
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setRejectEntry(null)} disabled={accountRejectMutation.isPending}>
+              Cancel
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={!rejectReason.trim() || accountRejectMutation.isPending}
+              onClick={() => rejectEntry && accountRejectMutation.mutate({ id: rejectEntry.id, comment: rejectReason.trim() })}
+            >
+              {accountRejectMutation.isPending ? "Rejecting..." : "Reject"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* ── Accountant Approve Modal (same rules as Account Manager dashboard) ── */}
       <AccountApprovalModal

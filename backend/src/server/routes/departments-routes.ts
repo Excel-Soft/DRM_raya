@@ -2,6 +2,7 @@ import { Router, type Request, type Response } from "express";
 import { z } from "zod";
 import { departmentsRepository } from "../repositories/departments.repository";
 import { requireRole } from "../middleware/auth.middleware";
+import { ATTRIBUTE_DELETE_ROLES, ATTRIBUTE_WRITE_ROLES } from "../utils/attribute-roles";
 
 // Dynamic, admin-manageable department list. Single source of truth for
 // "Department" everywhere (Allowed Department(s) / Project Department on
@@ -9,7 +10,9 @@ import { requireRole } from "../middleware/auth.middleware";
 // are open to any authenticated user (those pickers appear well outside the
 // admin-only Attributes page); writes are restricted to HOD-tier and above,
 // same as Company Branch.
-const DEPARTMENT_WRITE_ROLES = ["admin", "super_admin", "super_hod", "hod"];
+// Add / edit follow the Attributes page (account_manager can too); delete stays admin / HOD.
+const DEPARTMENT_WRITE_ROLES = ATTRIBUTE_WRITE_ROLES;
+const DEPARTMENT_DELETE_ROLES = ATTRIBUTE_DELETE_ROLES;
 
 function slugifyCode(name: string): string {
   return name
@@ -24,6 +27,7 @@ const departmentInputSchema = z
   .object({
     name: z.string().trim().min(1, "Department name is required").max(200),
     code: z.string().trim().max(50).nullable().optional(),
+    email: z.string().trim().max(500).nullable().optional(),
     isActive: z.boolean().optional(),
     sortOrder: z.coerce.number().int().optional(),
   })
@@ -110,7 +114,7 @@ router.patch("/:id", requireRole(...DEPARTMENT_WRITE_ROLES), async (req: Request
   }
 });
 
-router.delete("/:id", requireRole(...DEPARTMENT_WRITE_ROLES), async (req: Request, res: Response) => {
+router.delete("/:id", requireRole(...DEPARTMENT_DELETE_ROLES), async (req: Request, res: Response) => {
   try {
     const existing = await departmentsRepository.findById(req.params.id);
     if (!existing) return res.status(404).json({ error: "Department not found" });

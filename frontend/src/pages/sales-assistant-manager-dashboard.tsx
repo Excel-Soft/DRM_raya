@@ -1,3 +1,4 @@
+import { DashboardPromotionAside } from "@/components/dashboard-promotion-aside";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Users, Target, RefreshCw, Clock, ArrowRightLeft, Briefcase, Zap, ShieldCheck, Award, Tag, Calendar, Download, List, Search, ChevronRight, Plus } from "lucide-react";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -314,10 +315,8 @@ export default function SalesAssistantManagerDashboard() {
               </div>
             </div>
           </div>
-          <div className="hidden lg:block w-[30%] bg-white p-2 border border-gray-100 rounded shadow-sm dark:bg-zinc-900 dark:border-zinc-800">
-            <div className="h-full w-full rounded overflow-hidden">
-              <img src="https://images.unsplash.com/photo-1542744173-8e7e53415bb0?auto=format&fit=crop&q=80&w=800&h=400" alt="Meeting" className="w-full h-full object-cover" />
-            </div>
+          <div className="w-full lg:w-[30%]">
+            <DashboardPromotionAside />
           </div>
         </div>
 

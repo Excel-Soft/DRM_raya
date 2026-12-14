@@ -117,6 +117,8 @@ export const DEPARTMENT_TEAM_ROLES: Record<string, string[]> = {
   seo_smm_manager: ["34", "38", "seo_smm_manager", "seo_smm_executive"],
   it_manager: ["45", "46", "it_manager", "it_executive"],
   software_manager: ["63", "64", "software_manager", "software_executive"],
+  ai_manager: ["ai_manager", "ai_assistant_manager", "ai_executive"],
+  ai_assistant_manager: ["ai_manager", "ai_assistant_manager", "ai_executive"],
 };
 
 export async function listDepartmentTeamIds(roleKeys: string[]): Promise<string[]> {

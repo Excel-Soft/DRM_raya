@@ -17,6 +17,7 @@ const LEGACY_DEPARTMENT_KEYS: Record<string, string> = {
   "software department": "software",
   "it department": "it",
   "service department": "service",
+  "ai department": "ai",
   "media department": "media",
   "project department": "project",
   "welc": "welc",

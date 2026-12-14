@@ -97,7 +97,7 @@ router.post("/admin/impersonate", authMiddleware, async (req: Request, res: Resp
             try {
                 const { pool } = await import("../db");
                 const dbResult = await pool.query(
-                    `SELECT role, role_id FROM drm.users WHERE id = $1`,
+                    `SELECT role, role_id, roles FROM drm.users WHERE id = $1`,
                     [realUserId]
                 );
                 
@@ -105,7 +105,12 @@ router.post("/admin/impersonate", authMiddleware, async (req: Request, res: Resp
                     const row = dbResult.rows[0];
                     const dbRole = (row.role || "").toLowerCase();
                     const dbRoleId = (row.role_id || "").toLowerCase();
-                    if (dbRole.includes('admin') || dbRoleId.includes('admin') || dbRole === 'super_hod') {
+                    // A switched (impersonation) token only carries the acting role, so the
+                    // user's own assigned roles list decides — e.g. primary role account_manager
+                    // with admin among their roles, switching back from AI Manager.
+                    const dbRoles: string[] = Array.isArray(row.roles) ? row.roles.map((r: string) => String(r || "").toLowerCase()) : [];
+                    if (dbRole.includes('admin') || dbRoleId.includes('admin') || dbRole === 'super_hod'
+                        || dbRoles.some((r) => r.includes('admin'))) {
                         canImpersonate = true;
                     }
                 }

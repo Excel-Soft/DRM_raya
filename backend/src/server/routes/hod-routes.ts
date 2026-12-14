@@ -11,9 +11,49 @@ import { generateInvoicesAfterFinalGmApproval } from "./services/gm-invoice-gene
 import { resolveOrCreateCanonicalDrmId } from "../utils/drm-id-utils";
 import { GM_INVOICE_GENERATION_TIMING } from "../../shared/gm-sales-constants";
 import { NotificationService } from "./services/notification-service";
+import { notifyFromSql, notifyUserIds } from "../utils/action-notify";
 import { fetchTopSellingMetrics } from "../services/top-selling-metrics.service";
 import { fetchHodLegacyDailyReport } from "../services/hod-dashboard-legacy.service";
 import { fetchPpExecutiveLegacyDailyReport } from "./services/pp-executive-legacy.service";
+
+// Bell notification to the GM owner (sales person > creator > customer owner), plus an
+// optional extra column (withdrawal / update requester). Fire-and-forget; never throws.
+function notifyHodGmAction(
+  gmId: string,
+  actorId: string | undefined,
+  build: (company: string) => string,
+  type: string,
+  extraUserCol?: "withdrawal_requested_by" | "update_requested_by",
+): void {
+  void (async () => {
+    try {
+      const extra = extraUserCol ? `g.${extraUserCol}::text as uid2,` : "";
+      const { rows } = await pool.query(
+        `select coalesce(
+           case when g.sales_person_id::text ~* '^[0-9a-f]{8}-' then g.sales_person_id::text end,
+           case when g.created_by::text ~* '^[0-9a-f]{8}-' then g.created_by::text end,
+           c.owner_user_id::text) as uid, ${extra}
+         coalesce(nullif(trim(g.company_name), ''), 'Unknown') as company
+         from drm.gm_entries g left join drm.customers c on c.id = g.customer_id
+         where g.id::text = $1::text`,
+        [String(gmId)],
+      );
+      const r = rows[0];
+      if (!r) return;
+      await notifyUserIds([r.uid, r.uid2], {
+        actorId,
+        message: build(r.company),
+        type,
+        module: "gm",
+        entityType: "gm_entry",
+        entityId: String(gmId),
+        targetUrl: "/sales/dashboard",
+      });
+    } catch (e) {
+      console.error("[hod] notifyHodGmAction failed:", (e as Error)?.message || e);
+    }
+  })();
+}
 
 
 const router = Router();
@@ -69,16 +109,16 @@ router.get("/daily-report", async (req, res) => {
       let dateFilter = "";
       if (period === "daily" || period === "today") {
         dateFilter =
-          "AND GREATEST(t.updated_at, t.created_at) >= CURRENT_DATE - INTERVAL '7 days'";
+          "AND GREATEST(t.updated_at, t.created_at) >= ((((now() AT TIME ZONE 'Asia/Karachi')::date)::timestamp) AT TIME ZONE 'Asia/Karachi') - INTERVAL '7 days'";
       } else if (period === "yesterday") {
         dateFilter =
-          "AND GREATEST(t.updated_at, t.created_at) >= CURRENT_DATE - INTERVAL '1 day' AND GREATEST(t.updated_at, t.created_at) < CURRENT_DATE";
+          "AND GREATEST(t.updated_at, t.created_at) >= ((((now() AT TIME ZONE 'Asia/Karachi')::date)::timestamp) AT TIME ZONE 'Asia/Karachi') - INTERVAL '1 day' AND GREATEST(t.updated_at, t.created_at) < ((((now() AT TIME ZONE 'Asia/Karachi')::date)::timestamp) AT TIME ZONE 'Asia/Karachi')";
       } else if (period === "weekly" || period === "wk") {
         dateFilter =
-          "AND GREATEST(t.updated_at, t.created_at) >= CURRENT_DATE - INTERVAL '30 days'";
+          "AND GREATEST(t.updated_at, t.created_at) >= ((((now() AT TIME ZONE 'Asia/Karachi')::date)::timestamp) AT TIME ZONE 'Asia/Karachi') - INTERVAL '30 days'";
       } else if (period === "monthly" || period === "mo") {
         dateFilter =
-          "AND GREATEST(t.updated_at, t.created_at) >= CURRENT_DATE - INTERVAL '90 days'";
+          "AND GREATEST(t.updated_at, t.created_at) >= ((((now() AT TIME ZONE 'Asia/Karachi')::date)::timestamp) AT TIME ZONE 'Asia/Karachi') - INTERVAL '90 days'";
       }
 
       const queryText = `
@@ -536,6 +576,21 @@ router.post("/leaves/approve", async (req, res) => {
        set status = 'Approved', approved_by = $2, updated_at = now()
        where id = $1`,
       [leaveId, req.user!.userId],
+    );
+    void notifyFromSql(
+      `select user_id::text as uid,
+              coalesce(nullif(trim(leave_type::text), ''), 'Leave') as lt
+         from drm.leave_requests where id = $1`,
+      [leaveId],
+      {
+        actorId: req.user!.userId,
+        message: "Your leave request was approved by HOD.",
+        type: "SUCCESS",
+        module: "leave",
+        entityType: "leave_request",
+        entityId: String(leaveId),
+        targetUrl: "/hr/leave-request",
+      },
     );
     const response = { success: true, message: "Leave approved" };
     logApi(req, 200, response);
@@ -1087,6 +1142,20 @@ router.post("/verification/temp-gm/:id/approve", async (req, res) => {
     if (!result.rowCount) {
       return res.status(404).json({ success: false, message: "No pending Temp GM found" });
     }
+    void notifyFromSql(
+      `select created_by_user_id::text as uid, created_by::text as uid2
+         from drm.temp_gm_entries where id::text = $1::text`,
+      [String(id)],
+      {
+        actorId: req.user.userId,
+        message: `Your Temp GM for '${result.rows[0]?.company_name || "Unknown"}' was approved by HOD.`,
+        type: "SUCCESS",
+        module: "gm",
+        entityType: "temp_gm_entry",
+        entityId: String(id),
+        targetUrl: "/sales/dashboard",
+      },
+    );
     return res.json({ success: true, message: "Temp GM approved" });
   } catch (error) {
     console.error("HOD temp GM approve error:", error);
@@ -1219,6 +1288,13 @@ router.post("/verification/withdrawals/:id/approve", async (req, res) => {
       [id]
     );
     await client.query("COMMIT");
+    notifyHodGmAction(
+      String(id),
+      req.user?.userId,
+      (co) => `Your withdrawal request for GM '${co}' was approved by HOD. The entry is now withdrawn.`,
+      "SUCCESS",
+      "withdrawal_requested_by",
+    );
     const response = {
       success: true,
       message: "Withdrawal approved. Entry marked as Withdrawn and returned to Sales as HOD Rejected.",
@@ -1250,6 +1326,14 @@ router.post("/verification/withdrawals/:id/reject", async (req, res) => {
       [id, req.user!.userId]
     );
     if (!result.rowCount) return res.status(404).json({ success: false, message: "No pending withdrawal request found" });
+    const wdReason = String(req.body?.reason || req.body?.comment || "").trim();
+    notifyHodGmAction(
+      String(id),
+      req.user?.userId,
+      (co) => `Your withdrawal request for GM '${co}' was rejected by HOD.${wdReason ? ` Reason: ${wdReason}` : ""}`,
+      "WARNING",
+      "withdrawal_requested_by",
+    );
     const response = { success: true, message: "Withdrawal request rejected." };
     logApi(req, 200, response);
     return res.json(response);
@@ -1344,6 +1428,13 @@ router.post("/verification/update-requests/:id/approve", async (req, res) => {
       [id, req.user.userId]
     );
     if (!result.rowCount) return res.status(404).json({ success: false, message: "No pending update request found" });
+    notifyHodGmAction(
+      String(id),
+      req.user.userId,
+      (co) => `Your update request for GM '${co}' was approved by the Super HOD.`,
+      "SUCCESS",
+      "update_requested_by",
+    );
     return res.json({ success: true, message: "Update request marked done." });
   } catch (error) {
     console.error("Super HOD update-request approve error:", error);
@@ -1368,6 +1459,14 @@ router.post("/verification/update-requests/:id/reject", async (req, res) => {
       [id, req.user.userId]
     );
     if (!result.rowCount) return res.status(404).json({ success: false, message: "No pending update request found" });
+    const urReason = String(req.body?.reason || req.body?.comment || "").trim();
+    notifyHodGmAction(
+      String(id),
+      req.user.userId,
+      (co) => `Your update request for GM '${co}' was rejected by the Super HOD.${urReason ? ` Reason: ${urReason}` : ""}`,
+      "WARNING",
+      "update_requested_by",
+    );
     return res.json({ success: true, message: "Update request rejected." });
   } catch (error) {
     console.error("Super HOD update-request reject error:", error);
@@ -1439,6 +1538,20 @@ router.post("/verification/update-requests/:id/action", async (req, res) => {
 
           // Update temp entry to Approved
           await client.query('UPDATE drm.temp_gm_entries SET status = $1, hod_approved_at = NOW(), updated_at = NOW() WHERE id = $2', ['Approved', id]);
+          void notifyFromSql(
+            `select created_by_user_id::text as uid, created_by::text as uid2
+               from drm.temp_gm_entries where id::text = $1::text`,
+            [String(id)],
+            {
+              actorId: (req.user as any)?.userId,
+              message: `Your Temp GM entry for '${data?.company || "Company"}' was approved by HOD.`,
+              type: "SUCCESS",
+              module: "gm",
+              entityType: "temp_gm_entry",
+              entityId: String(id),
+              targetUrl: "/sales/dashboard",
+            },
+          );
 
         } else {
           // Just update status to Rejected
@@ -1471,6 +1584,17 @@ router.post("/verification/update-requests/:id/action", async (req, res) => {
         const rRes = await client.query('UPDATE drm.refund_gm_entries SET status = $1, comment = $2 WHERE id = $3 RETURNING *',
           [status, data.reason || '', id]);
         const entry = rRes.rows[0];
+        if (status === 'Approved' && entry?.created_by_user_id) {
+          void notifyUserIds([String(entry.created_by_user_id)], {
+            actorId: (req.user as any)?.userId,
+            message: `Your Refund GM entry for '${entry.company_name || data?.company || "Company"}' was approved by HOD.`,
+            type: "SUCCESS",
+            module: "gm",
+            entityType: "refund_gm_entry",
+            entityId: String(id),
+            targetUrl: "/sales/dashboard",
+          });
+        }
         if (status === 'Rejected' && entry) {
           const creatorId = entry.created_by_user_id || entry.sales_person_id;
           const companyName = entry.company_name || data?.company || "Company";

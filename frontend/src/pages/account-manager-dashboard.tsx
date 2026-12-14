@@ -1,3 +1,4 @@
+import { DashboardPromotionAside } from "@/components/dashboard-promotion-aside";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiRequest, queryClient, getAuthHeader } from "@/lib/queryClient";
 import { useState, useEffect, useMemo } from "react";
@@ -1763,6 +1764,7 @@ export default function AccountManagerDashboard() {
 
                 {/* Right Sidebar (1 Col) */}
                 <div className="space-y-6">
+                    <DashboardPromotionAside />
 
                     {/* Quick Actions Grid */}
                     <Card className="border-none shadow-md bg-white dark:bg-zinc-900">
