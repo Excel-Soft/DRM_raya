@@ -6,7 +6,8 @@ export type ProjectDeptFamily =
   | "it"
   | "seo_smm"
   | "software"
-  | "service";
+  | "service"
+  | "ai";
 
 const FAMILY_VARIANTS: Record<ProjectDeptFamily, readonly string[]> = {
   product_posting: [
@@ -30,6 +31,7 @@ const FAMILY_VARIANTS: Record<ProjectDeptFamily, readonly string[]> = {
   seo_smm: ["SEO_SMM", "SEO/SMM", "SEO SMM", "8", "LEGACY-8"],
   software: ["SOFTWARE", "27", "LEGACY-27"],
   service: ["SERVICE", "5", "LEGACY-5"],
+  ai: ["AI", "AI_DEPARTMENT", "AI Department"],
 };
 
 /** Normalize department_type / legacy labels before family match. */
@@ -54,6 +56,7 @@ export const QA_PIPELINE_FAMILIES: ProjectDeptFamily[] = [
   "product_posting",
   "seo_smm",
   "dnd",
+  "ai",
 ];
 
 export function departmentTypeMatchesAnyFamily(
@@ -79,6 +82,7 @@ const FAMILY_DISPLAY_LABEL: Record<ProjectDeptFamily, string> = {
   seo_smm: "SEO/SMM",
   software: "Software",
   service: "Service",
+  ai: "AI",
 };
 
 const EXTRA_DEPARTMENT_LABELS: Record<string, string> = {

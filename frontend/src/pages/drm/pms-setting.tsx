@@ -14,6 +14,7 @@ const ADMIN_ROLES = ["admin", "super_admin", "administrator", "adm"];
 const ASSIGN_ROLES = [
     "seo_smm_manager", "product_posting_manager", "posting_manager", "posting_assistant_manager",
     "dd_manager", "dnd_manager", "dd_assistant_manager", "software_manager",
+    "ai_manager", "ai_assistant_manager",
 ];
 const PAGE_SIZE = 50;
 
@@ -37,6 +38,8 @@ const FAMILY_BY_ROLE: Record<string, { dept: string; execRoles: string[] }> = {
     dd_assistant_manager: { dept: "dnd", execRoles: ["dd_executive"] },
     seo_smm_manager: { dept: "seo_smm", execRoles: ["seo_smm_executive"] },
     software_manager: { dept: "software", execRoles: ["software_executive"] },
+    ai_manager: { dept: "ai", execRoles: ["ai_executive"] },
+    ai_assistant_manager: { dept: "ai", execRoles: ["ai_executive"] },
 };
 
 type TaskTemplate = { id: string; name: string; time: number; detail?: string | null; groupName?: string | null };

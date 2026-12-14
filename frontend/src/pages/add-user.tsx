@@ -86,6 +86,9 @@ const ROLE_TYPES = [
     { value: "lead_manager", label: "Lead Manager", group: "Lead Management" },
     { value: "lead_executive", label: "Lead Executive", group: "Lead Management" },
     { value: "marketing_manager", label: "Marketing Manager", group: "Marketing Department" },
+    { value: "ai_manager", label: "AI Manager", group: "AI Department" },
+    { value: "ai_assistant_manager", label: "AI Assistant Manager", group: "AI Department" },
+    { value: "ai_executive", label: "AI Executive", group: "AI Department" },
 ];
 
 // Group roles by department for dropdown display

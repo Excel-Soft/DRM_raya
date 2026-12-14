@@ -175,6 +175,8 @@ const ProductPostingDashboard = lazy(() => import("@/pages/product-posting-dashb
 const QAManagerDashboard = lazy(() => import("@/pages/qa-manager-dashboard"));
 const VerificationManagerDashboard = lazy(() => import("@/pages/verification-manager-dashboard"));
 const SeoSmmManagerDashboard = lazy(() => import("@/pages/seo-smm-manager-dashboard"));
+const AiManagerDashboard = lazy(() => import("@/pages/ai-manager-dashboard"));
+const AiExecutiveDashboard = lazy(() => import("@/pages/ai-executive-dashboard"));
 const LeadManagerDashboard = lazy(() => import("@/pages/lead-manager-dashboard"));
 const LeadExecutiveDashboard = lazy(() => import("@/pages/lead-executive-dashboard"));
 const SoftwareManagerDashboard = lazy(() => import("@/pages/software-manager-dashboard"));
@@ -350,6 +352,9 @@ function Router() {
       <Route path="/verification/manager" component={VerificationManagerDashboard} />
       <Route path="/verification/customers" component={CustomersVerification} />
       <Route path="/dashboard/seo-smm" component={SeoSmmManagerDashboard} />
+      <Route path="/dashboard/ai-manager" component={AiManagerDashboard} />
+      <Route path="/dashboard/ai-assistant-manager" component={AiManagerDashboard} />
+      <Route path="/dashboard/ai-executive" component={AiExecutiveDashboard} />
       <Route path="/dashboard/dd-executive" component={DDExecutiveDashboard} />
       <Route path="/dashboard/developer" component={DeveloperDashboard} />
       <Route path="/product-posting" component={ProductPostingDashboard} />

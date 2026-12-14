@@ -9,7 +9,8 @@ export type ProjectDeptFamily =
   | "it"
   | "seo_smm"
   | "software"
-  | "service";
+  | "service"
+  | "ai";
 
 const FAMILY_VARIANTS: Record<ProjectDeptFamily, readonly string[]> = {
   product_posting: [
@@ -33,6 +34,7 @@ const FAMILY_VARIANTS: Record<ProjectDeptFamily, readonly string[]> = {
   seo_smm: ["SEO_SMM", "SEO/SMM", "SEO SMM", "8", "LEGACY-8"],
   software: ["SOFTWARE", "27", "LEGACY-27"],
   service: ["SERVICE", "5", "LEGACY-5"],
+  ai: ["AI", "AI_DEPARTMENT", "AI Department"],
 };
 
 export function normalizeDepartmentTypeKey(dept: string): string {
@@ -71,7 +73,8 @@ export const ROLE_DEPT_FAMILIES: Record<string, ProjectDeptFamily[]> = {
   seo_smm: ["seo_smm"],
   software: ["software"],
   service: ["service"],
-  qa_manager: ["product_posting", "seo_smm", "dnd"],
+  ai_: ["ai"],
+  qa_manager: ["product_posting", "seo_smm", "dnd", "ai"],
 };
 
 export function sqlDepartmentFamiliesIn(column: string, families: ProjectDeptFamily[]): string {
@@ -88,6 +91,7 @@ export const QA_PIPELINE_FAMILIES: ProjectDeptFamily[] = [
   "product_posting",
   "seo_smm",
   "dnd",
+  "ai",
 ];
 
 export function qaPipelineDepartmentValues(): string[] {
@@ -120,6 +124,7 @@ export const ROLE_DEPARTMENT_VARIANTS: Record<string, readonly string[]> = {
   posting: FAMILY_VARIANTS.product_posting,
   software: FAMILY_VARIANTS.software,
   service: FAMILY_VARIANTS.service,
+  ai_: FAMILY_VARIANTS.ai,
   qa_manager: qaPipelineDepartmentValues(),
   verification_manager: qaPipelineDepartmentValues(),
 };

@@ -232,7 +232,7 @@ function resolveTemplateDepartment(department: unknown, departmentType?: unknown
   }
   const dt = typeof departmentType === "string" ? departmentType : typeof department === "string" ? department : "";
   if (!dt.trim()) return undefined;
-  for (const family of ["product_posting", "dnd", "seo_smm", "software", "it", "service"] as const) {
+  for (const family of ["product_posting", "dnd", "seo_smm", "software", "it", "service", "ai"] as const) {
     if (departmentTypeMatchesFamily(dt, family)) return family;
   }
   return undefined;

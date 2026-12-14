@@ -22,6 +22,7 @@ export const ROLE_DEPARTMENT: Record<string, string> = {
   project_manager: "Project Department",
   account_manager: "Accounts Department", accounts_assistant_manager: "Accounts Department", account_auditor: "Accounts Department",
   seo_smm_manager: "SEO/SMM Department", seo_smm_executive: "SEO/SMM Department",
+  ai_manager: "AI Department", ai_assistant_manager: "AI Department", ai_executive: "AI Department",
   product_posting_manager: "Product Posting", posting_manager: "Product Posting", posting_assistant_manager: "Product Posting",
   product_posting_executive: "Product Posting", posting_executive: "Product Posting",
   dd_manager: "D&D Department", dnd_manager: "D&D Department", dd_assistant_manager: "D&D Department", dd_executive: "D&D Department",

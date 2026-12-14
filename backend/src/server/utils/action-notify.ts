@@ -78,6 +78,7 @@ const FAMILY_MANAGER_ROLES: Record<ProjectDeptFamily, string[]> = {
   seo_smm: ["seo_smm_manager"],
   software: ["software_manager"],
   service: ["service_manager", "service_assistant_manager"],
+  ai: ["ai_manager", "ai_assistant_manager"],
 };
 
 const FAMILY_LABEL: Record<ProjectDeptFamily, string> = {
@@ -87,6 +88,7 @@ const FAMILY_LABEL: Record<ProjectDeptFamily, string> = {
   seo_smm: "SEO/SMM",
   software: "Software",
   service: "Service",
+  ai: "AI",
 };
 
 /** Manager roles for a project department_type (PRODUCT_POSTING, DND, LEGACY-10, IT, ...). */
