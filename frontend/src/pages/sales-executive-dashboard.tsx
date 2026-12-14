@@ -36,7 +36,7 @@ import {
   ShieldCheck
 } from "lucide-react";
 
-type Period = "TD" | "WC" | "MC" | "QC" | "YC";
+type Period = "TD" | "WC" | "MC" | "QC" | "YC" | "ALL";
 
 interface SalesKpi {
   count: number;
@@ -60,10 +60,11 @@ const periodOptions = [
   { value: "MC", label: "Month Cumulative" },
   { value: "QC", label: "Quarter Cumulative" },
   { value: "YC", label: "Year Cumulative" },
+  { value: "ALL", label: "Overall" },
 ];
 
 export default function SalesExecutiveDashboard() {
-  const [period, setPeriod] = useState<Period>("TD");
+  const [period, setPeriod] = useState<Period>("ALL"); // default: Overall (all-time totals)
   const [followStartDate, setFollowStartDate] = useState<string>("");
   const [followEndDate, setFollowEndDate] = useState<string>("");
   const [appliedStartDate, setAppliedStartDate] = useState<string>("");
