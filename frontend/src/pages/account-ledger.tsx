@@ -321,20 +321,36 @@ export default function AccountLedger() {
         return new Intl.NumberFormat("en-US", {
             style: "currency",
             currency,
-        }).format(num);
+            maximumFractionDigits: 0,
+        }).format(Math.round(num || 0));
     };
 
-    const handleExport = (type: string) => {
+    const handleExport = async (type: string) => {
+        if (type !== 'csv') return;
         toast({
-            title: `Exporting ${type.toUpperCase()}`,
+            title: "Exporting CSV",
             description: "Preparing your file for download...",
         });
-        
-        if (type === 'csv') {
+        try {
             const params = new URLSearchParams();
             if (companyFilter) params.set("company", companyFilter);
+            if (contactFilter) params.set("contact", contactFilter);
+            if (ntnFilter) params.set("ntn", ntnFilter);
             if (dateFrom) params.set("from", dateFrom);
-            window.open(`/api/reports/ledger/export-csv?${params.toString()}`, "_blank");
+            // apiRequest carries the auth header; window.open would not.
+            const res = await apiRequest("GET", `/api/reports/ledger/export-csv?${params.toString()}`);
+            if (!res.ok) throw new Error("Export failed");
+            const blob = await res.blob();
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = `company-ledger-${new Date().toISOString().slice(0, 10)}.csv`;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            URL.revokeObjectURL(url);
+        } catch (err: any) {
+            toast({ title: "Error", description: err?.message || "Export failed", variant: "destructive" });
         }
     };
 
@@ -491,11 +507,11 @@ export default function AccountLedger() {
                                     <TableRow className="hover:bg-transparent border-none">
                                         <TableHead className="text-[11px] font-black text-slate-500 py-4 pl-6 uppercase tracking-wider dark:text-zinc-400">No</TableHead>
                                         <TableHead className="text-[11px] font-black text-slate-500 py-4 uppercase tracking-wider dark:text-zinc-400">Co Name</TableHead>
-                                        <TableHead className="text-[11px] font-black text-slate-500 py-4 uppercase tracking-wider text-right dark:text-zinc-400">Sub Total</TableHead>
-                                        <TableHead className="text-[11px] font-black text-slate-500 py-4 uppercase tracking-wider text-right dark:text-zinc-400">Discount</TableHead>
-                                        <TableHead className="text-[11px] font-black text-slate-500 py-4 uppercase tracking-wider text-right dark:text-zinc-400">Grand Total</TableHead>
-                                        <TableHead className="text-[11px] font-black text-slate-500 py-4 uppercase tracking-wider text-right dark:text-zinc-400">Pay</TableHead>
-                                        <TableHead className="text-[11px] font-black text-slate-500 py-4 uppercase tracking-wider text-right dark:text-zinc-400">Due</TableHead>
+                                        <TableHead className="text-[11px] font-black text-slate-500 py-4 uppercase tracking-wider text-right dark:text-zinc-400">Sub Total (PKR)</TableHead>
+                                        <TableHead className="text-[11px] font-black text-slate-500 py-4 uppercase tracking-wider text-right dark:text-zinc-400">Discount (PKR)</TableHead>
+                                        <TableHead className="text-[11px] font-black text-slate-500 py-4 uppercase tracking-wider text-right dark:text-zinc-400">Grand Total (PKR)</TableHead>
+                                        <TableHead className="text-[11px] font-black text-slate-500 py-4 uppercase tracking-wider text-right dark:text-zinc-400">Pay (PKR)</TableHead>
+                                        <TableHead className="text-[11px] font-black text-slate-500 py-4 uppercase tracking-wider text-right dark:text-zinc-400">Due (PKR)</TableHead>
                                         <TableHead className="text-[11px] font-black text-slate-500 py-4 uppercase tracking-wider text-center dark:text-zinc-400">Date</TableHead>
                                         <TableHead className="text-[11px] font-black text-slate-500 py-4 text-center pr-6 uppercase tracking-wider dark:text-zinc-400">Action</TableHead>
                                     </TableRow>
@@ -535,16 +551,16 @@ export default function AccountLedger() {
                                                         {subTotal.toLocaleString()}
                                                     </TableCell>
                                                     <TableCell className="text-[13px] font-bold text-rose-400 py-4 text-right">
-                                                        {discount > 0 ? `-${discount.toLocaleString()}` : "0.00"}
+                                                        {discount > 0 ? `-${discount.toLocaleString()}` : "0"}
                                                     </TableCell>
                                                     <TableCell className="text-[13px] font-black text-slate-800 py-4 text-right dark:text-zinc-100">
                                                         {grandTotal.toLocaleString()}
                                                     </TableCell>
                                                     <TableCell className="text-[13px] font-black text-emerald-600 py-4 text-right">
-                                                        {pay > 0 ? pay.toLocaleString() : "0.00"}
+                                                        {pay > 0 ? pay.toLocaleString() : "0"}
                                                     </TableCell>
                                                     <TableCell className="text-[13px] font-black text-rose-600 py-4 text-right">
-                                                        {due > 0 ? due.toLocaleString() : "0.00"}
+                                                        {due > 0 ? due.toLocaleString() : "0"}
                                                     </TableCell>
                                                     <TableCell className="py-4 text-center">
                                                         <span className="text-[12px] font-bold text-slate-500 bg-slate-100 px-2 py-1 rounded dark:text-zinc-400 dark:bg-zinc-900">
