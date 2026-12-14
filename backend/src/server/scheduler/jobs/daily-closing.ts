@@ -74,7 +74,10 @@ export const dailyClosingJob = catalogJob("daily_closing", async ({ now }) => {
             AND ${NOT_LEGACY("gm_entries", "gm_entries.id")}
        )
        SELECT
-         (SELECT coalesce(sum(amount_pkr), 0) FROM ga WHERE status::text IN ('Approved', 'Completed') AND payment_status IN ${CASH_STATUSES})::float8 AS client_pkr,
+         -- Customer Paid counts only its extra discount, once paid (AB report client_stats).
+         (SELECT coalesce(sum(CASE WHEN g.payment_status = 'Customer Paid' THEN coalesce(g.extra_discount_pkr, 0) ELSE g.amount_pkr END), 0)
+            FROM ga g WHERE g.status::text IN ('Approved', 'Completed') AND g.payment_status IN ${CASH_STATUSES}
+             AND (g.payment_status IS DISTINCT FROM 'Customer Paid' OR EXISTS (SELECT 1 FROM drm.ab_payments ap WHERE ap.gm_drm_id = g.drm_id AND coalesce(ap.is_deleted, false) = false AND ap.status = 'paid')))::float8 AS client_pkr,
          (SELECT coalesce(sum(amount_pkr), 0) FROM ga WHERE status::text IN ('Approved', 'Completed') AND payment_status = 'Cash Received'
              AND coalesce(is_loan, 0) = 0 AND coalesce(is_partial_payment, 0) = 0)::float8 AS full_cash,
          (SELECT coalesce(sum(amount_pkr), 0) FROM ga WHERE status::text IN ('Approved', 'Completed') AND payment_status = 'Online Paid'
@@ -107,7 +110,7 @@ export const dailyClosingJob = catalogJob("daily_closing", async ({ now }) => {
          (SELECT coalesce(sum(dollar_amount) FILTER (WHERE martini = 'Not Show'), 0) FROM drm.dollar_buying b
            WHERE date >= $1::date AND date < $2::date AND ${NOT_LEGACY_BUY})::float8 AS martini_not_show_usd,
          (SELECT coalesce(sum(coalesce(pkr_amount, 0) - coalesce(paid_pkr, 0)), 0) FROM drm.dollar_buying b
-           WHERE coalesce(pkr_amount, 0) - coalesce(paid_pkr, 0) > 0.009 AND date >= $1::date AND date < $2::date AND ${NOT_LEGACY_BUY})::float8 AS martini_pending_pkr,
+           WHERE (coalesce(pkr_amount, 0) - coalesce(paid_pkr, 0) >= 1 AND coalesce(pay_status, '') <> 'Paid') AND date >= $1::date AND date < $2::date AND ${NOT_LEGACY_BUY})::float8 AS martini_pending_pkr,
          (SELECT coalesce(sum(amount), 0) FROM drm.refund_gm_entries rf WHERE lower(status) = 'approved'
              AND created_at >= $1::date AND created_at < $2::date AND ${NOT_LEGACY("refund_gm_entries", "rf.id")})::float8 AS refund_pkr,
          (SELECT coalesce(sum(t.amount) FILTER (WHERE t.amount_type = 'Dollar'), 0) FROM drm.temp_gm_entries t

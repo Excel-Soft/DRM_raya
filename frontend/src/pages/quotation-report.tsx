@@ -111,6 +111,9 @@ export default function QuotationReport() {
 
   function refresh() {
     queryClient.invalidateQueries({ queryKey: ["/api/reports/quotation-report"] });
+    // Keep the HOD queue and the sales "My Quotations" widget in sync with the report.
+    queryClient.invalidateQueries({ queryKey: ["hod-pending-quotations"] });
+    queryClient.invalidateQueries({ queryKey: ["/api/sales/quotations/my-summary"] });
   }
 
   async function postStatus(row: QuotationReportRow, status: "Pending" | "Approved" | "Rejected", reason?: string) {

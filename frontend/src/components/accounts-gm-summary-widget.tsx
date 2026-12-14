@@ -278,7 +278,7 @@ export function AccountsGmSummaryWidget({ onCreateProject }: { onCreateProject?:
             </CardHeader>
             <CardContent className="p-6 space-y-6">
                 {/* Filters */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3 items-end">
+                <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3 items-end">
                     <div className="space-y-1">
                         <Label className="text-xs">GM Type</Label>
                         <Select value={selectVal(filters.gmType)} onValueChange={(v) => setFilters((p) => ({ ...p, gmType: fromSelect(v) }))}>
@@ -341,7 +341,7 @@ export function AccountsGmSummaryWidget({ onCreateProject }: { onCreateProject?:
                 </div>
 
                 {/* Summary stats */}
-                <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+                <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
                     <SummaryStat
                         title="Full GMs"
                         value={totals?.fullGmCount ?? 0}
@@ -410,7 +410,7 @@ export function AccountsGmSummaryWidget({ onCreateProject }: { onCreateProject?:
                 )}
 
                 {/* Recent GMs table */}
-                <div className="rounded-lg border overflow-hidden">
+                <div className="rounded-lg border overflow-x-auto">
                     <Table>
                         <TableHeader className="bg-slate-100/50">
                             <TableRow>

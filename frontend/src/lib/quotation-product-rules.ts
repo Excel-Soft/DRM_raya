@@ -47,7 +47,9 @@ export function isGmCatalogProductName(name: string): boolean {
   const n = normalizeLabel(stripQuotationDisplayLabel(name));
   if (!n) return false;
   if (GM_PACKAGE_NAMES.includes(n as (typeof GM_PACKAGE_NAMES)[number])) return true;
-  return GM_PACKAGE_NAMES.some((pn) => n.startsWith(`${pn} `) || n.startsWith(`${pn}-`) || n.startsWith(`${pn} package`));
+  // "ai" (Alibaba Membership GM package) matches exactly only: "AI Services"
+  // products like "AI Bundel" are invoice services, not GM packages.
+  return GM_PACKAGE_NAMES.some((pn) => pn !== "ai" && (n.startsWith(`${pn} `) || n.startsWith(`${pn}-`) || n.startsWith(`${pn} package`)));
 }
 
 /** Legacy: name includes "package" or "service", or GM catalog package. */

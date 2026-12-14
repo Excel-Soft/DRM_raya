@@ -2725,6 +2725,22 @@ export default function ItManagerDashboard() {
                                     <span className="text-slate-500 font-medium dark:text-zinc-400">Dollar Rate</span>
                                     <span className="text-slate-400 font-semibold md:ml-2 dark:text-zinc-500">—</span>
                                 </div>
+                                {/* IT Quotation Report — IT team's renewal quotations (domain / hosting / other services) with HOD status */}
+                                <div
+                                    onClick={() => setLocation("/reports/it-quotation-report")}
+                                    className="col-span-2 flex justify-between p-3.5 bg-slate-50/50 dark:bg-zinc-900 hover:bg-slate-50 transition-colors border-b border-slate-100 cursor-pointer group dark:hover:bg-zinc-800 dark:border-zinc-800"
+                                >
+                                    <span className="text-slate-500 font-medium group-hover:text-slate-700 dark:text-zinc-400">IT Quotation Report</span>
+                                    <span className="bg-clip-text text-transparent bg-gradient-to-r from-emerald-600 to-teal-500 font-semibold md:ml-2">View ›</span>
+                                </div>
+                                {/* IT Renewals Without Quotation — domain / hosting / SSL due with no IT quotation */}
+                                <div
+                                    onClick={() => setLocation("/reports/it-renewal-no-quotation")}
+                                    className="col-span-2 flex justify-between p-3.5 bg-slate-50/50 dark:bg-zinc-900 hover:bg-slate-50 transition-colors border-b border-slate-100 cursor-pointer group dark:hover:bg-zinc-800 dark:border-zinc-800"
+                                >
+                                    <span className="text-slate-500 font-medium group-hover:text-slate-700 dark:text-zinc-400">Renewals Without Quotation</span>
+                                    <span className="bg-clip-text text-transparent bg-gradient-to-r from-emerald-600 to-teal-500 font-semibold md:ml-2">View ›</span>
+                                </div>
                             </div>
                         </CardContent>
                     </Card>

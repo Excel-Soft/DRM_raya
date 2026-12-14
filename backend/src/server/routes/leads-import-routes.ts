@@ -7,7 +7,7 @@ import { customers } from "@shared/schema";
 import crypto from "crypto";
 import { generateDrmId, resolveOrCreateCanonicalDrmId } from "../utils/drm-id-utils";
 import {
-  findDuplicates,
+  findDuplicatesBatch,
   canOverrideDuplicates,
   normalizeEmail,
   normalizePhone,
@@ -73,6 +73,21 @@ function tryLegacyColumnOrderMapping(headers: string[]): Record<string, string> 
     const idx = colIndexes[i];
     if (idx < headers.length) mapping[field] = headers[idx];
   });
+  // Prefer the legacy header NAMES when present: a sheet without the blank column J
+  // shifts every position by one, which mapped phone_no into email and rejected every
+  // row as "Email format is invalid".
+  const byName = new Map(headers.map((h) => [normHeader(h), h]));
+  const legacyNames: Partial<Record<LeadImportCanonicalField, string>> = {
+    companyName: "company", gm: "gm", country: "country", mobile: "mobile number", city: "city",
+    address: "address", companyType: "company type", personName: "person name", cnic: "cinc",
+    ntn: "ntn", website: "website", email: "email", phone: "phone no", designation: "ceo",
+    rcLink: "rc link", source: "source", grade: "grade", gmDate: "gm date", years: "years",
+    notes: "comments", tags: "tags",
+  };
+  for (const [field, name] of Object.entries(legacyNames) as [LeadImportCanonicalField, string][]) {
+    const h = byName.get(name);
+    if (h) mapping[field] = h;
+  }
   return mapping;
 }
 
@@ -198,12 +213,28 @@ function normalizeCommitRow(r: Record<string, unknown>): CanonicalRow {
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+/** Fix common sheet mistakes: spaces, "mailto:", <...>, several emails in one cell (keep the first valid). */
+function cleanEmail(value: string): string {
+  const v = (value || "").trim();
+  if (!v) return "";
+  const parts = v
+    .split(/[,;\s/]+/)
+    .map((x) => x.replace(/^mailto:/i, "").replace(/^[<("']+|[>)"'.,;:]+$/g, "").trim())
+    .filter(Boolean);
+  return parts.find((x) => EMAIL_RE.test(x)) || v;
+}
+
 function validateRow(row: CanonicalRow): string[] {
   const errors: string[] = [];
-  if (!row.companyName.trim()) errors.push("company is required");
+  row.email = cleanEmail(row.email);
+  if (!row.companyName.trim()) errors.push('Company is required — fill the "company" column');
   const contact = primaryContactPhone(row);
-  if (!row.email.trim() && !contact) errors.push("Either email or mobile_number / phone_no is required");
-  if (row.email.trim() && !EMAIL_RE.test(row.email.trim())) errors.push("Email format is invalid");
+  if (!row.email.trim() && !contact)
+    errors.push('Email or phone is required — fill "email" (e.g. info@company.com) or "mobile_number" / "phone_no" (e.g. 03001234567)');
+  if (row.email.trim() && !EMAIL_RE.test(row.email.trim())) {
+    const shown = row.email.trim().length > 60 ? `${row.email.trim().slice(0, 60)}…` : row.email.trim();
+    errors.push(`Email format is invalid: "${shown}" — correct format: name@domain.com (e.g. info@company.com)`);
+  }
   return errors;
 }
 
@@ -272,13 +303,32 @@ export function registerLeadsImportRoutes(app: Express) {
       let invalidCount = 0;
 
       const previewRows = [] as any[];
-      // Limit duplicate DB lookups to a reasonable preview window for performance.
-      const PREVIEW_LIMIT = 500;
 
-      for (let i = 0; i < parsed.rows.length; i++) {
-        const raw = parsed.rows[i];
+      // Pass 1: map + validate every row; collect the valid ones for one batched
+      // duplicate lookup (a per-row lookup scanned drm.customers each time and made
+      // files of a few hundred rows time out with a 504).
+      const prepared = parsed.rows.map((raw) => {
         const data = applyMapping(raw, mapping);
-        const errors = validateRow(data);
+        return { raw, data, errors: validateRow(data) };
+      });
+      const lookupIdx = prepared.map((p, i) => (p.errors.length === 0 ? i : -1)).filter((i) => i >= 0);
+      let batchMatches: DuplicateMatch[][] | null = null;
+      try {
+        batchMatches = await findDuplicatesBatch(
+          lookupIdx.map((i) => ({
+            email: prepared[i].data.email,
+            phone: primaryContactPhone(prepared[i].data),
+            company: prepared[i].data.companyName,
+          })),
+        );
+      } catch {
+        batchMatches = null; // fail closed below
+      }
+      const matchesByRow = new Map<number, DuplicateMatch[]>();
+      if (batchMatches) lookupIdx.forEach((rowIdx, k) => matchesByRow.set(rowIdx, batchMatches![k] ?? []));
+
+      for (let i = 0; i < prepared.length; i++) {
+        const { raw, data, errors } = prepared[i];
         let duplicates: DuplicateMatch[] = [];
         let withinFileDuplicate = false;
         let duplicateCheckFailed = false;
@@ -294,18 +344,12 @@ export function registerLeadsImportRoutes(app: Express) {
           if (key && seen.has(key)) withinFileDuplicate = true;
           if (key) seen.add(key);
 
-          if (i < PREVIEW_LIMIT) {
-            try {
-              duplicates = await findDuplicates({
-                email: data.email,
-                phone: primaryContactPhone(data),
-                company: data.companyName,
-              });
-            } catch {
-              // Fail closed: surface that the row could not be verified rather
-              // than implying it is unique.
-              duplicateCheckFailed = true;
-            }
+          if (batchMatches) {
+            duplicates = matchesByRow.get(i) ?? [];
+          } else {
+            // Fail closed: surface that the row could not be verified rather
+            // than implying it is unique.
+            duplicateCheckFailed = true;
           }
         }
 
@@ -334,7 +378,7 @@ export function registerLeadsImportRoutes(app: Express) {
         appliedMapping: mapping,
         totalRows: parsed.rows.length,
         counts: { total: parsed.rows.length, valid: validCount, duplicates: duplicateCount, invalid: invalidCount },
-        duplicateLookupLimited: parsed.rows.length > PREVIEW_LIMIT,
+        duplicateLookupLimited: false,
         rows: previewRows,
       });
     } catch (error: any) {
@@ -344,6 +388,10 @@ export function registerLeadsImportRoutes(app: Express) {
   });
 
   // ── B. Import commit ─────────────────────────────────────────────────────
+  // Lead import runs as a background job: the browser polls
+  // GET /api/leads/import/jobs/:id for progress, so a big file can no longer hit
+  // the 60 s proxy timeout (504). Clients that don't send async:true still get the
+  // old synchronous response.
   app.post("/api/leads/import/commit", async (req: Request, res: Response) => {
     try {
       if (!req.user) return res.status(401).json({ error: "Not authenticated" });
@@ -375,175 +423,65 @@ export function registerLeadsImportRoutes(app: Express) {
         return res.status(400).json({ error: "A reason is required to override duplicate leads." });
       }
 
-      const errors: Array<{ rowNumber: number; companyName: string; reason: string; type: string }> = [];
-      const seen = new Set<string>();
-      let inserted = 0;
-      let skippedDuplicates = 0;
-      let invalid = 0;
-      let overriddenInserts = 0;
-
-      for (let i = 0; i < rows.length; i++) {
-        const r = rows[i] || {};
-        const data = normalizeCommitRow(r);
-        const rowNumber = Number(r.rowNumber) || i + 2;
-
-        const validationErrors = validateRow(data);
-        if (validationErrors.length > 0) {
-          invalid++;
-          errors.push({ rowNumber, companyName: data.companyName, reason: validationErrors.join("; "), type: "invalid" });
-          continue;
-        }
-
-        // Within-file duplicate guard (never insert the same lead twice in one batch).
-        const key = [
-          normalizeEmail(data.email),
-          normalizePhone(primaryContactPhone(data)),
-          normalizeCompany(data.companyName),
-        ]
-          .filter(Boolean)
-          .join("|");
-        if (key && seen.has(key)) {
-          skippedDuplicates++;
-          errors.push({ rowNumber, companyName: data.companyName, reason: "Duplicate row within file", type: "duplicate" });
-          continue;
-        }
-
-        let dupes: Awaited<ReturnType<typeof findDuplicates>>;
-        try {
-          dupes = await findDuplicates({
-            email: data.email,
-            phone: primaryContactPhone(data),
-            company: data.companyName,
-          });
-        } catch {
-          // Fail closed: if duplicate verification cannot run, never insert —
-          // record the row as an error so no silent duplicate slips through.
-          invalid++;
-          errors.push({ rowNumber, companyName: data.companyName, reason: "Duplicate check failed; row not imported", type: "error" });
-          continue;
-        }
-        if (dupes.length > 0 && !overrideAllowed) {
-          skippedDuplicates++;
-          const why = dupes.map((d) => `${d.matchType} matches existing ${d.recordType}`).join(", ");
-          errors.push({ rowNumber, companyName: data.companyName, reason: `Duplicate skipped (${why})`, type: "duplicate" });
-          continue;
-        }
-
-        // Resolve optional assigned user (by email or name); otherwise the
-        // uploader owns the row unless they're a manager (see isUploaderManager above).
-        let ownerUserId: string | null = isUploaderManager ? null : req.user.userId;
-        if (data.assignedUser) {
-          const u = await pool.query(
-            `select id from drm.users where lower(trim(email)) = lower(trim($1)) or lower(trim(name)) = lower(trim($1)) limit 1`,
-            [data.assignedUser],
-          );
-          if (u.rows[0]?.id) ownerUserId = u.rows[0].id;
-        }
-
-        try {
-          const contactPhone = primaryContactPhone(data);
-          const serviceLabel = data.serviceInterest.trim() || data.gm.trim();
-          const crmDate = parseGmDate(data.gmDate);
-          const drmId = await resolveOrCreateCanonicalDrmId(pool, {
-            companyName: data.companyName,
-            email: data.email,
-            phone: contactPhone,
-            country: data.country,
-          });
-          await db
-            .insert(customers)
-            .values({
-              companyName: data.companyName,
-              accountName: data.personName || data.companyName,
-              email: data.email || "",
-              phone: data.phone.trim() || contactPhone || "",
-              mobile: data.mobile.trim() || null,
-              mobiles: data.mobile.trim() ? [data.mobile.trim()] : [],
-              phoneNormalized: normalizePhone(contactPhone) || null,
-              region: data.country.trim() || "Other",
-              grade: data.grade.trim() || "C",
-              status: "New",
-              country: data.country.trim() || null,
-              city: data.city.trim() || null,
-              address: data.address.trim() || null,
-              companyType: data.companyType.trim() || null,
-              cnic: data.cnic.trim() || null,
-              ntn: data.ntn.trim() || null,
-              website: data.website.trim() || null,
-              designation: data.designation.trim() || null,
-              rcLink: data.rcLink.trim() || null,
-              source: data.source.trim() || "Import",
-              personName: data.personName.trim() || null,
-              comment: buildImportComment(data),
-              businessLine: data.gm.trim() || null,
-              serviceTypes: serviceLabel ? [serviceLabel] : [],
-              crmDate: crmDate || undefined,
-              poolType: ownerUserId ? "Private" : "Public",
-              ownerUserId: ownerUserId as any,
-              createdBy: req.user.userId as any,
-              createdByRole,
-              drmId,
-            } as any)
-            .returning({ id: customers.id });
-          inserted++;
-          if (dupes.length > 0 && overrideAllowed) {
-            overriddenInserts++;
-            errors.push({ rowNumber, companyName: data.companyName, reason: `Inserted with duplicate override: ${overrideReason}`, type: "override" });
-          }
-          if (key) seen.add(key);
-        } catch (insErr: any) {
-          invalid++;
-          errors.push({ rowNumber, companyName: data.companyName, reason: insErr.message || "Insert failed", type: "error" });
-        }
-      }
-
-      const importRow = await pool.query(
-        `insert into drm.lead_imports
-           (imported_by, file_name, total_rows, inserted_count, skipped_duplicates, invalid_count, override_used, override_reason, errors)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)
-         returning id`,
-        [
-          req.user.userId,
-          fileName,
-          rows.length,
-          inserted,
-          skippedDuplicates,
-          invalid,
-          overriddenInserts > 0,
-          overriddenInserts > 0 ? overrideReason : null,
-          JSON.stringify(errors),
-        ],
-      );
-      const importId = importRow.rows[0]?.id as string;
-
-      await ActivityLogService.log({
+      pruneImportJobs();
+      const job: LeadImportJob = {
+        id: crypto.randomUUID(),
         userId: req.user.userId,
-        action: "lead_import.commit",
-        resourceType: "lead_import",
-        resourceId: importId,
-        details: `Imported ${inserted} leads from "${fileName}" (skipped ${skippedDuplicates} duplicates, ${invalid} invalid${
-          overriddenInserts > 0 ? `, ${overriddenInserts} duplicate overrides` : ""
-        })`,
-      });
-
-      return res.json({
-        success: true,
-        importId,
-        fileName,
-        inserted,
-        skippedDuplicates,
-        invalid,
-        overriddenInserts,
+        status: "running",
+        phase: "checking",
         total: rows.length,
-        errors,
-      });
+        processed: 0,
+        inserted: 0,
+        skippedDuplicates: 0,
+        invalid: 0,
+        result: null,
+        error: null,
+        startedAt: Date.now(),
+        finishedAt: null,
+      };
+      importJobs.set(job.id, job);
+
+      const ctx = {
+        userId: req.user.userId as string,
+        rows,
+        fileName,
+        overrideAllowed,
+        overrideReason,
+        isUploaderManager,
+        createdByRole,
+      };
+
+      if (body.async === true) {
+        runLeadImportJob(job, ctx).catch(() => {});
+        return res.status(202).json({ jobId: job.id, total: job.total });
+      }
+      await runLeadImportJob(job, ctx);
+      if (job.status === "failed") return res.status(500).json({ error: job.error || "Failed to import leads" });
+      return res.json(job.result);
     } catch (error: any) {
       console.error("Lead import commit failed:", error);
       return res.status(500).json({ error: error.message || "Failed to import leads" });
     }
   });
 
-  // ── B. Downloadable error report ─────────────────────────────────────────
+  app.get("/api/leads/import/jobs/:id", (req: Request, res: Response) => {
+    if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+    const job = importJobs.get(req.params.id);
+    if (!job || job.userId !== req.user.userId) return res.status(404).json({ error: "Import job not found" });
+    return res.json({
+      jobId: job.id,
+      status: job.status,
+      phase: job.phase,
+      total: job.total,
+      processed: job.processed,
+      inserted: job.inserted,
+      skippedDuplicates: job.skippedDuplicates,
+      invalid: job.invalid,
+      error: job.error,
+      result: job.status === "done" ? job.result : null,
+    });
+  });
+
   app.get("/api/leads/imports/:id/errors", async (req: Request, res: Response) => {
     try {
       if (!req.user) return res.status(401).json({ error: "Not authenticated" });
@@ -638,4 +576,232 @@ export function registerLeadsImportRoutes(app: Express) {
       return res.status(500).json({ error: "Failed to fetch products" });
     }
   });
+}
+
+type LeadImportJob = {
+  id: string;
+  userId: string;
+  status: "running" | "done" | "failed";
+  phase: "checking" | "inserting" | "saving" | "done";
+  total: number;
+  processed: number;
+  inserted: number;
+  skippedDuplicates: number;
+  invalid: number;
+  result: any;
+  error: string | null;
+  startedAt: number;
+  finishedAt: number | null;
+};
+
+const importJobs = new Map<string, LeadImportJob>();
+
+function pruneImportJobs() {
+  const cutoff = Date.now() - 60 * 60 * 1000;
+  importJobs.forEach((job, id) => {
+    if (job.finishedAt && job.finishedAt < cutoff) importJobs.delete(id);
+  });
+}
+
+async function runLeadImportJob(
+  job: LeadImportJob,
+  ctx: {
+    userId: string;
+    rows: any[];
+    fileName: string;
+    overrideAllowed: boolean;
+    overrideReason: string;
+    isUploaderManager: boolean;
+    createdByRole: any;
+  },
+) {
+  const { rows, fileName, overrideAllowed, overrideReason, isUploaderManager, createdByRole } = ctx;
+  const errors: Array<{ rowNumber: number; companyName: string; reason: string; type: string }> = [];
+  let overriddenInserts = 0;
+  try {
+    // Phase 1 — validate + within-file duplicates, then one batched DB duplicate lookup.
+    const seen = new Set<string>();
+    const candidates: Array<{ data: ReturnType<typeof normalizeCommitRow>; rowNumber: number; dupes: DuplicateMatch[] }> = [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i] || {};
+      const data = normalizeCommitRow(r);
+      const rowNumber = Number(r.rowNumber) || i + 2;
+      const validationErrors = validateRow(data);
+      if (validationErrors.length > 0) {
+        job.invalid++;
+        job.processed++;
+        errors.push({ rowNumber, companyName: data.companyName, reason: validationErrors.join("; "), type: "invalid" });
+        continue;
+      }
+      const key = [normalizeEmail(data.email), normalizePhone(primaryContactPhone(data)), normalizeCompany(data.companyName)]
+        .filter(Boolean)
+        .join("|");
+      if (key && seen.has(key)) {
+        job.skippedDuplicates++;
+        job.processed++;
+        errors.push({ rowNumber, companyName: data.companyName, reason: "Duplicate row within file", type: "duplicate" });
+        continue;
+      }
+      if (key) seen.add(key);
+      candidates.push({ data, rowNumber, dupes: [] });
+    }
+
+    let lookupFailed = false;
+    try {
+      const matches = await findDuplicatesBatch(
+        candidates.map((c) => ({ email: c.data.email, phone: primaryContactPhone(c.data), company: c.data.companyName })),
+      );
+      candidates.forEach((c, k) => (c.dupes = matches[k] ?? []));
+    } catch {
+      lookupFailed = true;
+    }
+
+    // Phase 2 — insert.
+    job.phase = "inserting";
+    const ownerCache = new Map<string, string | null>();
+    for (const { data, rowNumber, dupes } of candidates) {
+      try {
+        if (lookupFailed) {
+          // Fail closed: if duplicate verification cannot run, never insert.
+          job.invalid++;
+          errors.push({ rowNumber, companyName: data.companyName, reason: "Duplicate check failed; row not imported", type: "error" });
+          continue;
+        }
+        if (dupes.length > 0 && !overrideAllowed) {
+          job.skippedDuplicates++;
+          const why = dupes
+            .slice(0, 3)
+            .map((d) => `${d.matchType} matches existing ${d.recordType === "customer" ? "customer" : "temporary contact"}${d.drmId ? ` ${d.drmId}` : ""}${d.name ? ` (${d.name})` : ""}`)
+            .join(", ");
+          errors.push({ rowNumber, companyName: data.companyName, reason: `Duplicate skipped: ${why}`, type: "duplicate" });
+          continue;
+        }
+
+        // Optional assigned user (by email or name); otherwise the uploader owns the
+        // row unless they're a manager.
+        let ownerUserId: string | null = isUploaderManager ? null : ctx.userId;
+        if (data.assignedUser) {
+          const k = data.assignedUser.trim().toLowerCase();
+          if (!ownerCache.has(k)) {
+            const u = await pool.query(
+              `select id from drm.users where lower(trim(email)) = lower(trim($1)) or lower(trim(name)) = lower(trim($1)) limit 1`,
+              [data.assignedUser],
+            );
+            ownerCache.set(k, u.rows[0]?.id ?? null);
+          }
+          const found = ownerCache.get(k);
+          if (found) ownerUserId = found;
+        }
+
+        const contactPhone = primaryContactPhone(data);
+        const serviceLabel = data.serviceInterest.trim() || data.gm.trim();
+        const crmDate = parseGmDate(data.gmDate);
+        const drmId = await resolveOrCreateCanonicalDrmId(pool, {
+          companyName: data.companyName,
+          email: data.email,
+          phone: contactPhone,
+          country: data.country,
+          // The batch check above already proved no customer matches this row.
+          skipCustomerLookup: dupes.length === 0,
+        });
+        await db
+          .insert(customers)
+          .values({
+            companyName: data.companyName,
+            accountName: data.personName || data.companyName,
+            email: data.email || "",
+            phone: data.phone.trim() || contactPhone || "",
+            mobile: data.mobile.trim() || null,
+            mobiles: data.mobile.trim() ? [data.mobile.trim()] : [],
+            phoneNormalized: normalizePhone(contactPhone) || null,
+            region: data.country.trim() || "Other",
+            grade: data.grade.trim() || "C",
+            status: "New",
+            country: data.country.trim() || null,
+            city: data.city.trim() || null,
+            address: data.address.trim() || null,
+            companyType: data.companyType.trim() || null,
+            cnic: data.cnic.trim() || null,
+            ntn: data.ntn.trim() || null,
+            website: data.website.trim() || null,
+            designation: data.designation.trim() || null,
+            rcLink: data.rcLink.trim() || null,
+            source: data.source.trim() || "Import",
+            personName: data.personName.trim() || null,
+            comment: buildImportComment(data),
+            businessLine: data.gm.trim() || null,
+            serviceTypes: serviceLabel ? [serviceLabel] : [],
+            crmDate: crmDate || undefined,
+            poolType: ownerUserId ? "Private" : "Public",
+            ownerUserId: ownerUserId as any,
+            createdBy: ctx.userId as any,
+            createdByRole,
+            drmId,
+          } as any)
+          .returning({ id: customers.id });
+        job.inserted++;
+        if (dupes.length > 0 && overrideAllowed) {
+          overriddenInserts++;
+          errors.push({ rowNumber, companyName: data.companyName, reason: `Inserted with duplicate override: ${overrideReason}`, type: "override" });
+        }
+      } catch (insErr: any) {
+        job.invalid++;
+        errors.push({ rowNumber, companyName: data.companyName, reason: insErr.message || "Insert failed", type: "error" });
+      } finally {
+        job.processed++;
+      }
+    }
+
+    // Phase 3 — audit records.
+    job.phase = "saving";
+    const importRow = await pool.query(
+      `insert into drm.lead_imports
+         (imported_by, file_name, total_rows, inserted_count, skipped_duplicates, invalid_count, override_used, override_reason, errors)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)
+       returning id`,
+      [
+        ctx.userId,
+        fileName,
+        rows.length,
+        job.inserted,
+        job.skippedDuplicates,
+        job.invalid,
+        overriddenInserts > 0,
+        overriddenInserts > 0 ? overrideReason : null,
+        JSON.stringify(errors),
+      ],
+    );
+    const importId = importRow.rows[0]?.id as string;
+
+    await ActivityLogService.log({
+      userId: ctx.userId,
+      action: "lead_import.commit",
+      resourceType: "lead_import",
+      resourceId: importId,
+      details: `Imported ${job.inserted} leads from "${fileName}" (skipped ${job.skippedDuplicates} duplicates, ${job.invalid} invalid${
+        overriddenInserts > 0 ? `, ${overriddenInserts} duplicate overrides` : ""
+      })`,
+    });
+
+    errors.sort((a, b) => a.rowNumber - b.rowNumber);
+    job.result = {
+      success: true,
+      importId,
+      fileName,
+      inserted: job.inserted,
+      skippedDuplicates: job.skippedDuplicates,
+      invalid: job.invalid,
+      overriddenInserts,
+      total: rows.length,
+      errors,
+    };
+    job.phase = "done";
+    job.status = "done";
+  } catch (err: any) {
+    console.error("Lead import job failed:", err);
+    job.status = "failed";
+    job.error = err?.message || "Failed to import leads";
+  } finally {
+    job.finishedAt = Date.now();
+  }
 }

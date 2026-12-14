@@ -1292,6 +1292,14 @@ router.get("/verification/super-hod-update-requests", async (req, res) => {
         ge.status as "gmStatus",
         ge.notes as "notes",
         ge.installments as "installments",
+        -- Partial GM: the received installments (Partial Receipts) so the Super HOD can
+        -- correct them together with the GM in the same update request.
+        (SELECT coalesce(json_agg(json_build_object(
+                  'id', r.id, 'amountUsd', r.amount_usd, 'amountPkr', r.amount_pkr,
+                  'dollarRate', r.dollar_rate, 'receiptDate', to_char(r.receipt_date, 'YYYY-MM-DD'),
+                  'method', r.method, 'reference', r.reference
+                ) ORDER BY r.receipt_date, r.created_at), '[]'::json)
+           FROM drm.gm_partial_receipts r WHERE r.gm_id = ge.id::text) as "partialReceipts",
         ge.update_request_status as "updateRequestStatus",
         ge.update_request_note as "updateRequestNote",
         ge.update_requested_at as "createdAt",
@@ -1299,7 +1307,7 @@ router.get("/verification/super-hod-update-requests", async (req, res) => {
         ge.package_price_usd as "packagePrice",
         ge.final_order_usd as "finalOrderUsd",
         COALESCE(ge.canonical_gm_type,
-          CASE WHEN ge.is_loan THEN 'LOAN' WHEN ge.is_partial_payment THEN 'PARTIAL' ELSE 'FULL' END) as "gmPaymentType",
+          CASE WHEN coalesce(ge.is_loan, 0) <> 0 THEN 'LOAN' WHEN coalesce(ge.is_partial_payment, 0) <> 0 THEN 'PARTIAL' ELSE 'FULL' END) as "gmPaymentType",
         ge.approval_status as "approvalStatus",
         ge.hod_status as "hodStatus",
         ge.account_manager_status as "accountManagerStatus",

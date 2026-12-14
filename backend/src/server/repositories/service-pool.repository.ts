@@ -64,7 +64,9 @@ export class ServicePoolRepository {
     const params: any[] = [];
     let p = 1;
 
-    const whereParts: string[] = ["1=1"];
+    // Customers merged away as duplicates (is_deleted) must not be listed: their
+    // profile opens but follow-ups on them fail with "customer not found".
+    const whereParts: string[] = ["coalesce(c.is_deleted, false) = false"];
 
     if (showDuplicates) {
       whereParts.push(`spe.customer_id in (
@@ -113,6 +115,7 @@ export class ServicePoolRepository {
           c.company_name AS "companyName",
           spe.service_code AS "serviceCode",
           spe.subservice_code AS "subserviceCode",
+          spe.sales_person_id AS "_salesPersonId",
           u_sales.name AS "salesPersonName",
           u_service.name AS "servicePersonName",
           spe.service_person_id AS "servicePersonId",
@@ -132,10 +135,36 @@ export class ServicePoolRepository {
         WHERE ${finalWhereSql}
         ORDER BY spe.customer_id, spe.updated_at DESC
       )
-      SELECT *
-      FROM RankedEntries
-      ORDER BY "updatedAt" DESC
-      LIMIT $${p++} OFFSET $${p++}
+      ,
+      PageRows AS (
+        SELECT *
+        FROM RankedEntries
+        ORDER BY "updatedAt" DESC
+        LIMIT $${p++} OFFSET $${p++}
+      )
+      -- Migrated entries have no sales person / service of their own. Like the old DRM
+      -- service pool, fall back to the company's GM account seller, then the latest GM
+      -- entry (seller + package). Done for the page rows only, so the list stays fast.
+      SELECT r.id, r."customerId", r."drmId", r."companyName",
+             coalesce(r."serviceCode", gmx.package_type) AS "serviceCode",
+             r."subserviceCode",
+             coalesce(r."salesPersonName", u_lgm.name, u_gmx.name, gmx.sales_person_name) AS "salesPersonName",
+             r."servicePersonName", r."servicePersonId", r."taPersonName", r."accountHolder", r."contactNo",
+             r."bvDate", r.status, r."dropoutCategory", r."startedAt", r."updatedAt"
+        FROM PageRows r
+        LEFT JOIN LATERAL (
+          SELECT la.sales_person_id FROM drm.legacy_gm_accounts la
+           WHERE la.customer_id = r."customerId" AND la.sales_person_id IS NOT NULL
+           ORDER BY la.created_at DESC LIMIT 1
+        ) lgm ON r."_salesPersonId" IS NULL
+        LEFT JOIN drm.users u_lgm ON u_lgm.id = lgm.sales_person_id
+        LEFT JOIN LATERAL (
+          SELECT g.package_type, g.sales_person_id, g.sales_person_name FROM drm.gm_entries g
+           WHERE g.customer_id = r."customerId" AND coalesce(g.is_deleted, false) = false
+           ORDER BY g.created_at DESC LIMIT 1
+        ) gmx ON true
+        LEFT JOIN drm.users u_gmx ON u_gmx.id = gmx.sales_person_id
+       ORDER BY r."updatedAt" DESC
     `;
 
     params.push(pageSize, offset);
@@ -314,14 +343,14 @@ export class ServicePoolRepository {
         (
           SELECT COUNT(*) FROM (
             SELECT spe2.customer_id FROM drm.service_pool_entries spe2
-            JOIN drm.customers c2 ON c2.id = spe2.customer_id
+            JOIN drm.customers c2 ON c2.id = spe2.customer_id AND coalesce(c2.is_deleted, false) = false
             ${userIds && userIds.length > 0 ? "WHERE (spe2.sales_person_id = ANY($1) OR spe2.service_person_id = ANY($1))" : ""}
             GROUP BY spe2.customer_id
             HAVING COUNT(*) > 1
           ) sub
         ) AS "duplicateData"
       FROM drm.service_pool_entries spe
-      JOIN drm.customers c ON c.id = spe.customer_id
+      JOIN drm.customers c ON c.id = spe.customer_id AND coalesce(c.is_deleted, false) = false
       ${whereClause}
     `;
     const res = await pool.query(query, params);

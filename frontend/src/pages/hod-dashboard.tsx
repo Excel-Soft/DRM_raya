@@ -572,6 +572,11 @@ export default function HodDashboard() {
       const res = await apiRequest("GET", "/api/sales/quotations/hod-pending");
       return res.json();
     },
+    // Quotations can also be approved/rejected from the Quotation Report — never
+    // show a stale queue (that let a HOD reject an already-rejected quotation again).
+    refetchOnMount: "always",
+    refetchOnWindowFocus: true,
+    refetchInterval: 30000,
   });
 
   const updateRequestsQuery = useQuery<{ success: boolean; data: any[] }>({
@@ -720,6 +725,7 @@ export default function HodDashboard() {
     },
     onError: (error: any) => {
       toast({ title: "Approve failed", description: error?.message ?? "Error", variant: "destructive" });
+      queryClient.invalidateQueries({ queryKey: ["hod-pending-quotations"] });
     },
   });
 
@@ -738,6 +744,7 @@ export default function HodDashboard() {
     },
     onError: (error: any) => {
       toast({ title: "Reject failed", description: error?.message ?? "Error", variant: "destructive" });
+      queryClient.invalidateQueries({ queryKey: ["hod-pending-quotations"] });
     },
   });
 
@@ -2501,7 +2508,9 @@ export default function HodDashboard() {
                       { label: "Daily Added GM Report", value: ">", nav: "/daily-reports/added-gm" },
                       { label: "Follow Up Report", value: ">", nav: "/reports/hod-follow-up" },
                       { label: "Follow-Up Meeting Report", value: ">", nav: "/reports/hod-meeting" },
-                      { label: "Quotation Report", value: ">", nav: "/reports/quotation-report" }
+                      { label: "Quotation Report", value: ">", nav: "/reports/quotation-report" },
+                      { label: "IT Quotation Report", value: ">", nav: "/reports/it-quotation-report" },
+                      { label: "Renewals Without Quotation", value: ">", nav: "/reports/it-renewal-no-quotation" }
                     ].map((item, idx) => (
                       <div
                         key={idx}

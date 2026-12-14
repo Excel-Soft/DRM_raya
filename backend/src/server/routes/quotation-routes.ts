@@ -263,7 +263,8 @@ async function ensureQuotationTables() {
         alter table quotations
           add column if not exists downstream_kind text null,
           add column if not exists primary_followup_id uuid null,
-          add column if not exists converted_gm_id varchar null;
+          add column if not exists converted_gm_id varchar null,
+          add column if not exists created_role text null;
       `);
       await client.query(`
         alter table quotation_items
@@ -504,6 +505,7 @@ async function insertQuotation(
   userId: string,
   payload: ParsedQuotation,
   workflow?: QuotationWorkflowMeta,
+  createdRole?: string | null,
 ) {
   const { itemsWithTotal, subAmount, gstAmount, totalAmount, grandTotal, pkrTotal, amount } = computeTotals(payload);
   const linkByProduct = new Map(
@@ -516,9 +518,9 @@ async function insertQuotation(
         customer_id, lead_id, account_holder, company, email, contact, delivery_time,
         gst_percent, discount_type, discount_value, sub_amount, gst_amount, total_amount,
         grand_total, pkr_total, payment_term_percent, save_status, note, amount, dollar_rate, created_by, updated_at,
-        downstream_kind, primary_followup_id, quotation_type
+        downstream_kind, primary_followup_id, quotation_type, created_role
     )
-    values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21, now(), $22, $23, $24)
+    values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21, now(), $22, $23, $24, $25)
     returning *
   `,
     [
@@ -546,6 +548,7 @@ async function insertQuotation(
       workflow?.downstreamKind ?? null,
       workflow?.primaryFollowupId ?? null,
       payload.quotationType ?? null,
+      createdRole ? String(createdRole).toLowerCase() : null,
     ],
   );
   const quotation = quotationRes.rows[0];
@@ -723,6 +726,8 @@ async function fetchQuotation(id: string) {
       customerAddress: e.customer_address ?? null,
       customerPhone: e.customer_phone ?? null,
       legacyNumber: e.legacy_number ?? null,
+      // short number for quotations made in the new app (10001+)
+      quotationNo: (qRes.rows[0] as any).quotation_no != null ? String((qRes.rows[0] as any).quotation_no) : null,
     };
     const gmPrefill = await resolveGmBillingPrefill(client, id, quotation);
     return {
@@ -865,11 +870,13 @@ export function registerQuotationRoutes(app: Express) {
       const updated = await pool.query<QuotationRow>(
         `update quotations set hod_status = 'approved', hod_reviewed_by = $2, hod_reviewed_at = now(), updated_at = now(),
                 downstream_kind = coalesce($3, downstream_kind)
-           where id = $1 and hod_status is distinct from 'approved' returning *`,
+           where id = $1 and (hod_status is null or lower(hod_status) = 'pending') returning *`,
         [req.params.id, req.user.userId, downstreamKind],
       );
       if (!updated.rows[0]) {
-        return res.status(409).json({ error: "ALREADY_PROCESSED", message: "Quotation was already processed" });
+        // Only a still-pending quotation can be decided from the HOD queue; one already
+        // approved/rejected (e.g. from the Quotation Report) must not be re-processed.
+        return res.status(409).json({ error: "ALREADY_PROCESSED", message: "This quotation was already approved or rejected (e.g. from Quotation Report). The list has been refreshed." });
       }
       res.json({ success: true, data: mapQuotationRow(updated.rows[0]) });
     } catch (err: any) {
@@ -893,11 +900,11 @@ export function registerQuotationRoutes(app: Express) {
         return res.status(400).json({ error: "REASON_REQUIRED", message: "Rejection reason is required" });
       }
       const updated = await pool.query<QuotationRow>(
-        `update quotations set hod_status = 'rejected', hod_reviewed_by = $2, hod_reviewed_at = now(), hod_comment = $3, updated_at = now() where id = $1 and hod_status is distinct from 'approved' returning *`,
+        `update quotations set hod_status = 'rejected', hod_reviewed_by = $2, hod_reviewed_at = now(), hod_comment = $3, updated_at = now() where id = $1 and (hod_status is null or lower(hod_status) = 'pending') returning *`,
         [req.params.id, req.user.userId, reason],
       );
       if (!updated.rows[0]) {
-        return res.status(409).json({ error: "ALREADY_PROCESSED", message: "Quotation was already approved or processed" });
+        return res.status(409).json({ error: "ALREADY_PROCESSED", message: "This quotation was already approved or rejected (e.g. from Quotation Report). A rejected quotation is already on the sales executive's Rejected tab. The list has been refreshed." });
       }
       res.json({ success: true, data: mapQuotationRow(updated.rows[0]) });
     } catch (err: any) {
@@ -1271,6 +1278,262 @@ export function registerQuotationRoutes(app: Express) {
     }
   });
 
+  // ── IT Quotation Report (IT Manager dashboard) ──
+  // Quotations created by the IT team (IT executives / IT managers — domain, hosting and
+  // other service renewals), with their HOD status. Visible to IT manager, HOD and admin.
+  // "IT team" = users holding an it_executive / it_manager role who are not admin / HOD
+  // level (those hold every role and would pull in everyone's quotations).
+  const IT_QUOTATION_VIEW_ROLES = new Set(["it_manager", "hod", "super_hod", "admin", "super_admin"]);
+  const IT_TEAM_USERS_SQL = `
+    select u.id::text as id, coalesce(u.full_name, u.name, u.username) as name
+      from drm.users u
+     where (u.role in ('it_manager', 'it_executive')
+            or coalesce(u.roles, '{}'::text[]) && array['it_manager', 'it_executive']::text[])
+       and u.role not in ('admin', 'super_admin', 'super_hod', 'hod')
+       and not (coalesce(u.roles, '{}'::text[]) && array['admin', 'super_admin', 'super_hod', 'hod']::text[])`;
+
+  // Products handled by the IT team. Matched case-insensitively against the
+  // catalog name, product_id and line detail of a quotation item.
+  const IT_PRODUCT_PATTERN =
+    "domain|hosting|ssl|vps|server|php|version (upgrade|update)|e-?mail|\\.(com|net|org|pk)\\M";
+
+  // Website products are sold by the sales team, not IT.
+  const SALE_WEBSITE_PRODUCT_PATTERN = "web ?site|e-?commerce store|shopify|listing page";
+
+  function canViewItQuotationReport(req: any): boolean {
+    const roles = [req.user?.activeRoleId, req.user?.roleId, ...(req.user?.roles || [])]
+      .filter(Boolean)
+      .map((r: string) => String(r).toLowerCase());
+    return roles.some((r) => IT_QUOTATION_VIEW_ROLES.has(r));
+  }
+
+  app.get("/api/reports/it-quotation-report", async (req, res) => {
+    try {
+      if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+      if (!canViewItQuotationReport(req)) {
+        return res.status(403).json({ error: "FORBIDDEN", message: "Only IT Manager, HOD or Admin can view this report" });
+      }
+      await ensureQuotationTables();
+      const ymd = /^\d{4}-\d{2}-\d{2}$/;
+      const startDate = String(req.query.startDate ?? "");
+      const endDate = String(req.query.endDate ?? "");
+      if (!ymd.test(startDate) || !ymd.test(endDate)) {
+        return res.status(400).json({ error: "BadRequest", message: "startDate and endDate are required (YYYY-MM-DD)" });
+      }
+      const status = String(req.query.status ?? "All");
+      const createdBy = String(req.query.createdBy ?? "");
+      const search = String(req.query.search ?? "").trim();
+      const typeFilter = String(req.query.type ?? "All");
+
+      const params: any[] = [startDate, endDate];
+      const conds = [
+        `q.created_at >= ($1::date::timestamp AT TIME ZONE 'Asia/Karachi')`,
+        `q.created_at < (($2::date + 1)::timestamp AT TIME ZONE 'Asia/Karachi')`,
+        `q.created_by in (select id from it_team)`,
+        // Only quotations made as IT. People like Jannat/Fatima/Kainat hold
+        // both sales_executive and it_executive: what they quote from their
+        // sales role stays out. New quotations record the active role in
+        // created_role; older ones (no role saved) are judged by their
+        // products -- GM packages and website products never count, and at
+        // least one line must be an IT product (domain, hosting, SSL, VPS).
+        `(q.created_role in ('it_manager', 'it_executive')
+          or (q.created_role is null
+              and coalesce(q.downstream_kind, '') <> 'gm'
+              and exists (select 1 from quotation_items s
+                            left join drm.service_subservices ss on ss.id::text = s.product_id
+                           where s.quotation_id = q.id
+                             and concat_ws(' ', ss.name, s.product_id, s.detail) ~* '${IT_PRODUCT_PATTERN}')
+              and not exists (select 1 from quotation_items s
+                                left join drm.service_subservices ss on ss.id::text = s.product_id
+                               where s.quotation_id = q.id
+                                 and coalesce(ss.name, s.product_id, '') ~* '${SALE_WEBSITE_PRODUCT_PATTERN}')))`,
+      ];
+      if (/^[0-9a-f-]{36}$/i.test(createdBy)) {
+        params.push(createdBy);
+        conds.push(`q.created_by = $${params.length}`);
+      }
+      if (search) {
+        params.push(`%${search}%`);
+        conds.push(`(q.company ilike $${params.length} or exists (select 1 from quotation_items s
+                       where s.quotation_id = q.id and s.detail ilike $${params.length}))`);
+      }
+      const statusExpr = `case when q.hod_status = 'approved' then 'Approved'
+                               when q.hod_status = 'rejected' then 'Rejected'
+                               else 'Pending' end`;
+
+      const { rows } = await pool.query(
+        `with it_team as (${IT_TEAM_USERS_SQL}),
+              base as (
+                select q.id, q.created_at, q.company, q.grand_total, q.pkr_total, q.dollar_rate,
+                       q.quotation_type, q.hod_comment,
+                       -- New vs Renewal: the type picked on the form when there is one (GM
+                       -- packages); otherwise Renewal when the same customer already had an IT
+                       -- quotation at least 30 days earlier, else New.
+                       coalesce(nullif(initcap(btrim(q.quotation_type)), ''),
+                         case when exists (
+                           select 1 from quotations p
+                            where p.id <> q.id
+                              and p.created_at < q.created_at - interval '30 days'
+                              and (p.customer_id = q.customer_id
+                                   or lower(btrim(p.company)) = lower(btrim(q.company)))
+                              and exists (select 1 from quotation_items s
+                                            left join drm.service_subservices ss on ss.id::text = s.product_id
+                                           where s.quotation_id = p.id
+                                             and concat_ws(' ', ss.name, s.product_id, s.detail) ~* '${IT_PRODUCT_PATTERN}'))
+                         then 'Renewal' else 'New' end) as kind,
+                       -- Final PKR after the discount (discount_value is PKR, or % of the PKR
+                       -- subtotal); pkr_total is often empty on IT quotations.
+                       round(coalesce(q.pkr_total,
+                         coalesce(q.sub_amount, q.grand_total, 0) * coalesce(nullif(q.dollar_rate, 0), 280)
+                         - case when upper(coalesce(q.discount_type, '')) in ('PERCENT', 'PERCENTAGE')
+                                then coalesce(q.sub_amount, q.grand_total, 0) * coalesce(nullif(q.dollar_rate, 0), 280)
+                                     * coalesce(q.discount_value, 0) / 100
+                                else coalesce(q.discount_value, 0) end)) as net_pkr, q.hod_reviewed_at, q.confirmed_at,
+                       q.converted_invoice_id, q.converted_gm_id,
+                       ${statusExpr} as status,
+                       t.name as created_by_name,
+                       (select coalesce(string_agg(distinct coalesce(nullif(s.detail, ''), ss.name), ', '), '')
+                          from quotation_items s
+                          left join drm.service_subservices ss on ss.id::text = s.product_id
+                         where s.quotation_id = q.id) as services,
+                       (select name from drm.users r where r.id::text = q.hod_reviewed_by::text) as reviewed_by_name
+                  from quotations q
+                  join it_team t on t.id = q.created_by
+                 where ${conds.join(" and ")}
+              )
+         select * from base
+          where ($${params.length + 1}::text = 'All' or kind = $${params.length + 1}::text)
+          order by created_at desc limit 1000`,
+        [...params, typeFilter === "New" || typeFilter === "Renewal" ? typeFilter : "All"],
+      );
+
+      const summary = { total: rows.length, Approved: 0, Pending: 0, Rejected: 0 } as Record<string, number>;
+      for (const r of rows) summary[r.status] = (summary[r.status] || 0) + 1;
+      const filtered = status === "Approved" || status === "Pending" || status === "Rejected"
+        ? rows.filter((r) => r.status === status)
+        : rows;
+
+      const team = await pool.query(`${IT_TEAM_USERS_SQL} order by 2`);
+      res.json({
+        summary,
+        team: team.rows,
+        rows: filtered.map((r: any) => {
+          // amounts after discount: PKR is the final figure, USD = PKR / rate
+          const rate = Number(r.dollar_rate) || 280;
+          const pkr = r.net_pkr != null ? Math.max(0, Number(r.net_pkr)) : null;
+          const usd = pkr != null ? Math.round((pkr / rate) * 100) / 100 : Number(r.grand_total) || 0;
+          return {
+            id: r.id,
+            date: r.created_at,
+            company: r.company || "-",
+            services: r.services || "-",
+            quotationType: r.kind || null,
+            createdBy: r.created_by_name || "-",
+            amountUsd: usd,
+            amountPkr: pkr,
+            status: r.status,
+            submitted: !!r.confirmed_at,
+            hodComment: r.hod_comment || null,
+            reviewedBy: r.reviewed_by_name || null,
+            reviewedAt: r.hod_reviewed_at || null,
+            converted: r.converted_invoice_id ? "Invoice" : r.converted_gm_id ? "GM" : null,
+          };
+        }),
+      });
+    } catch (err: any) {
+      console.error("Error loading IT quotation report", err);
+      res.status(500).json({ error: "InternalError", message: "Failed to load IT quotation report" });
+    }
+  });
+
+  // IT renewals with no quotation: domains (drm.it_domains, which also holds every old-DRM
+  // domain/hosting/SSL product) whose domain, hosting or SSL expires in the chosen range, where
+  // the company has no IT quotation (domain / hosting / SSL ...) made from 90 days before that
+  // expiry onwards. Same viewers as the IT Quotation Report.
+  app.get("/api/reports/it-renewals-without-quotation", async (req, res) => {
+    try {
+      if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+      if (!canViewItQuotationReport(req)) {
+        return res.status(403).json({ error: "FORBIDDEN", message: "Only IT Manager, HOD or Admin can view this report" });
+      }
+      await ensureQuotationTables();
+      const ymd = /^\d{4}-\d{2}-\d{2}$/;
+      const startDate = String(req.query.startDate ?? "");
+      const endDate = String(req.query.endDate ?? "");
+      if (!ymd.test(startDate) || !ymd.test(endDate)) {
+        return res.status(400).json({ error: "BadRequest", message: "startDate and endDate are required (YYYY-MM-DD)" });
+      }
+      const { rows } = await pool.query(
+        `with prod as (
+           select d.id as domain_id, d.customer_id, d.domain_name, x.t as pro_type, x.ed::date as end_date
+             from drm.it_domains d
+            cross join lateral (values ('Domain', d.expiry_date), ('Hosting', d.hosting_expiry_date), ('SSL', d.ssl_expiry_date)) x(t, ed)
+            where coalesce(d.status, 'Active') = 'Active'
+              and x.ed is not null
+              and x.ed::date between $1::date and $2::date
+         ),
+         per_domain as (
+           select domain_id, customer_id, max(domain_name) as domain_name, min(end_date) as first_expiry,
+                  json_agg(json_build_object('type', pro_type, 'expiry', to_char(end_date, 'YYYY-MM-DD')) order by end_date) as items
+             from prod group by domain_id, customer_id
+         ),
+         it_qtn as (
+           select q.id, q.customer_id, q.company, q.created_at
+             from quotations q
+            where exists (select 1 from quotation_items s
+                            left join drm.service_subservices ss on ss.id::text = s.product_id
+                           where s.quotation_id = q.id
+                             and concat_ws(' ', ss.name, s.product_id, s.detail) ~* '${IT_PRODUCT_PATTERN}')
+         )
+         select pd.domain_id, pd.domain_name, pd.items,
+                to_char(pd.first_expiry, 'YYYY-MM-DD') as first_expiry,
+                (pd.first_expiry - (now() at time zone 'Asia/Karachi')::date) as days_left,
+                c.id as customer_id, coalesce(nullif(trim(c.company_name), ''), nullif(trim(c.company), ''), '-') as company,
+                c.drm_id, c.phone,
+                (select max(q.created_at) from it_qtn q
+                  where q.customer_id = c.id::text
+                     or lower(btrim(q.company)) = lower(btrim(coalesce(nullif(trim(c.company_name), ''), c.company)))) as last_quotation_at
+           from per_domain pd
+           left join drm.customers c on c.id = pd.customer_id
+          where not exists (
+                  select 1 from it_qtn q
+                   where (q.customer_id = pd.customer_id::text
+                          or (c.id is not null and lower(btrim(q.company)) = lower(btrim(coalesce(nullif(trim(c.company_name), ''), c.company)))))
+                     and q.created_at >= pd.first_expiry - interval '90 days')
+          order by pd.first_expiry asc, company asc
+          limit 2000`,
+        [startDate, endDate],
+      );
+      const out = rows.map((r: any) => {
+        const daysLeft = Number(r.days_left);
+        return {
+          id: r.domain_id,
+          customerId: r.customer_id || null,
+          company: r.company,
+          drmId: r.drm_id || null,
+          phone: r.phone || null,
+          domain: r.domain_name || "-",
+          items: r.items || [],
+          firstExpiry: r.first_expiry,
+          daysLeft,
+          lastQuotationAt: r.last_quotation_at || null,
+        };
+      });
+      res.json({
+        summary: {
+          domains: out.length,
+          companies: new Set(out.map((r) => r.customerId || r.company)).size,
+          expired: out.filter((r) => r.daysLeft < 0).length,
+          upcoming: out.filter((r) => r.daysLeft >= 0).length,
+        },
+        rows: out,
+      });
+    } catch (error: any) {
+      console.error("it-renewals-without-quotation error:", error?.message || error);
+      res.status(500).json({ error: "Failed to load the report" });
+    }
+  });
+
   app.get("/api/sales/quotations/approved-for-gm", async (req, res) => {
     try {
       if (!req.user) return res.status(401).json({ error: "Not authenticated" });
@@ -1472,7 +1735,13 @@ export function registerQuotationRoutes(app: Express) {
           primaryFollowupId: eligibility.items[0]?.followupId ?? null,
           itemEligibility: eligibility.items,
         };
-        const created = await insertQuotation(client, req.user.userId, parsed.data, workflow);
+        const created = await insertQuotation(
+          client,
+          req.user.userId,
+          parsed.data,
+          workflow,
+          (req.user as any).activeRoleId || req.user.roleId || null,
+        );
         await markFollowupsConverted(client, parsed.data.customerId, productIds, req.user.userId, created.quotation.id);
         await client.query("commit");
         res.status(201).json({ success: true, data: created });

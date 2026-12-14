@@ -60,6 +60,7 @@ interface GmEntry {
   fullyPaid?: boolean;
   installmentsTotal?: number;
   installmentsCollected?: number;
+  remainingUsd?: number | string | null;
   notes: string | null;
   createdAt: string;
 }
@@ -154,7 +155,7 @@ export default function AccountGmEntries() {
   const [topTab, setTopTab] = useSessionState<TopTab>("account-gm-entries:tab", "home");
 
   // ── status filter — match effective statuses from backend
-  type StatusFilter = "Approved" | "HOD Rejected" | "Account Rejected";
+  type StatusFilter = "Approved" | "HOD Rejected" | "Account Rejected" | "Pending Loan Installment";
   const [statusFilter, setStatusFilter] = useSessionState<StatusFilter>("account-gm-entries:status", "Approved");
 
   // ── Controls
@@ -353,9 +354,10 @@ export default function AccountGmEntries() {
   }));
 
   const isVisibleStatus = (e: GmEntry) => {
-    // Only entries still waiting on Alibaba (Alibaba Status = Pending) are listed in the
-    // Full / Loan / Partial tabs; once Alibaba is Yes/No the entry leaves this page.
-    if (alibabaBadge(e.alibabaStatus).label !== "Pending") return false;
+    // Full / Partial tabs list only entries still waiting on Alibaba (Alibaba Status =
+    // Pending); once Alibaba is Yes/No the entry leaves this page. The LOAN tab keeps every
+    // loan regardless of Alibaba status, like the old DRM (85 there vs 23 here before).
+    if (!e.isLoan && alibabaBadge(e.alibabaStatus).label !== "Pending") return false;
     const isApproved = e.status === "Approved" || e.accountManagerStatus === "approved" || (e.approvalStatus === "pending_managers" && e.accountManagerStatus === "pending");
     const isHodRejected = e.hodStatus === "rejected";
     const isAcctRejected = e.accountManagerStatus === "rejected";
@@ -376,6 +378,11 @@ export default function AccountGmEntries() {
   const approvedCount = baseEntries.filter(e => e.status === "Approved" || e.accountManagerStatus === "approved" || (e.approvalStatus === "pending_managers" && e.accountManagerStatus === "pending")).length;
   const hodRejectedCount = baseEntries.filter(e => e.hodStatus === "rejected").length;
   const acctRejectedCount = baseEntries.filter(e => e.accountManagerStatus === "rejected").length;
+  // LOAN GM → approved loans whose installments are not all collected yet. Balances
+  // under $1 are rounding leftovers and are ignored.
+  const isPendingLoanInstallment = (e: GmEntry) =>
+    e.isLoan && e.accountManagerStatus === "approved" && Number(e.remainingUsd || 0) >= 1;
+  const pendingLoanInstCount = baseEntries.filter(isPendingLoanInstallment).length;
 
   const filteredEntries = useMemo(() => {
     let f = [...baseEntries];
@@ -389,6 +396,8 @@ export default function AccountGmEntries() {
       f = f.filter(e => e.hodStatus === "rejected");
     } else if (statusFilter === "Account Rejected") {
       f = f.filter(e => e.accountManagerStatus === "rejected");
+    } else if (statusFilter === "Pending Loan Installment") {
+      f = topTab === "loan" ? f.filter(isPendingLoanInstallment) : f;
     }
 
     // search
@@ -460,7 +469,11 @@ export default function AccountGmEntries() {
           return (
             <button
               key={tab.key}
-              onClick={() => { setTopTab(tab.key as TopTab); setCurrentPage(1); }}
+              onClick={() => {
+                setTopTab(tab.key as TopTab);
+                setCurrentPage(1);
+                if (tab.key !== "loan" && statusFilter === "Pending Loan Installment") setStatusFilter("Approved");
+              }}
               className={`flex-1 min-w-[120px] py-2.5 text-sm font-semibold flex items-center justify-center gap-2 transition-colors border-r border-gray-200 last:border-r-0 ${
                 isActive 
                   ? "bg-blue-600 text-white" 
@@ -484,12 +497,16 @@ export default function AccountGmEntries() {
           { key: "Approved", label: "Approved", count: approvedCount, color: "emerald" },
           { key: "HOD Rejected", label: "HOD Rejected", count: hodRejectedCount, color: "rose" },
           { key: "Account Rejected", label: "Account Rejected", count: acctRejectedCount, color: "orange" },
+          ...(topTab === "loan"
+            ? [{ key: "Pending Loan Installment", label: "Pending Loan Installment", count: pendingLoanInstCount, color: "amber" }]
+            : []),
         ] as const).map(tab => {
           const isActive = statusFilter === tab.key;
           const colorMap: Record<string, { active: string; badge: string }> = {
             emerald: { active: "bg-emerald-600 text-white", badge: isActive ? "bg-white text-emerald-700" : "bg-emerald-500 text-white" },
             rose: { active: "bg-rose-600 text-white", badge: isActive ? "bg-white text-rose-700" : "bg-rose-500 text-white" },
             orange: { active: "bg-orange-600 text-white", badge: isActive ? "bg-white text-orange-700" : "bg-orange-500 text-white" },
+            amber: { active: "bg-amber-500 text-white", badge: isActive ? "bg-white text-amber-700" : "bg-amber-500 text-white" },
           };
           const c = colorMap[tab.color];
           return (
@@ -700,7 +717,7 @@ export default function AccountGmEntries() {
                       </button>
                       {(() => {
                         const isFullyApproved = entry.hodStatus?.toLowerCase() === "approved" && entry.accountManagerStatus?.toLowerCase() === "approved";
-                        const isApprovedTab = statusFilter === "Approved";
+                        const isApprovedTab = statusFilter === "Approved" || statusFilter === "Pending Loan Installment";
                         const disableDelete = isApprovedTab || isFullyApproved || deleteMutation.isPending;
 
                         return (

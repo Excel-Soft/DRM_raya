@@ -187,7 +187,8 @@ async function loadLegacyDdDelayQueue(limit = 150): Promise<DdLegacyQueueRow[]> 
       LEFT JOIN migration_meta.migration_legacy_ids m
         ON m.modern_table = 'projects'
        AND btrim(m.legacy_id) = la.pro_id
-     ORDER BY la.due_at ASC NULLS LAST, la.pro_id DESC
+     -- newest first: oldest-first with LIMIT cut off every recent project (354 rows, limit 150)
+     ORDER BY coalesce(la.activity_at, la.due_at) DESC NULLS LAST, la.pro_id DESC
      LIMIT $1
     `,
     [limit],

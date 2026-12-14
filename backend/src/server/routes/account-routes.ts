@@ -83,6 +83,8 @@ import {
   deductLegacyBuyerDollarSlot,
   fetchLegacyAbDollarSystem,
   fetchLegacyDollarFullPayments,
+  modernFullQueueTotals,
+  modernPartialRequiredTotals,
   fetchLegacyDollarLoanPayments,
   fetchLegacyPendingApprovals,
   fetchLegacyDollarPartialPayments,
@@ -614,7 +616,9 @@ export function registerAccountRoutes(app: Express) {
         UPDATE drm.dollar_buying SET balance_status = CASE balance_status
           WHEN 'Available' THEN 'Show' WHEN 'Used' THEN 'Not Show' WHEN 'Refunded' THEN 'Refund' ELSE balance_status END
           WHERE balance_status IN ('Available', 'Used', 'Refunded');
-        UPDATE drm.dollar_buying SET is_confirmed = true, confirmed_at = COALESCE(confirmed_at, created_at) WHERE is_confirmed IS DISTINCT FROM true AND created_at < now() - interval '1 day';
+        -- (The one-time backfill that confirmed old buys used to live here. It re-ran on
+        -- every restart and silently moved any Martini buy older than a day into Balance
+        -- without an account manager confirming it — removed 2026-12-14.)
 
         CREATE TABLE IF NOT EXISTS drm.dollar_allocations (
           id varchar(50) primary key default gen_random_uuid(),
@@ -4490,7 +4494,7 @@ export function registerAccountRoutes(app: Express) {
                 const approvedInv = upd.rows[0];
                 // Fallback guess, used only if the catalog lookup below finds nothing.
                 let deptType = 'PRODUCT_POSTING';
-                if (approvedInv.invoice_type && String(approvedInv.invoice_type).toLowerCase().includes('minisite')) {
+                if (/minisite|miniwebsite|listing/i.test(String(approvedInv.invoice_type || ''))) {
                     deptType = 'DND';
                 }
                 // Real source of truth: the "Project Department" configured for this
@@ -4505,7 +4509,9 @@ export function registerAccountRoutes(app: Express) {
                     : null;
                 if (catalogServiceName) {
                     const svcRes = await pool.query(
-                        `SELECT project_department FROM drm.services WHERE name = $1 AND project_department IS NOT NULL LIMIT 1`,
+                        `SELECT project_department FROM (SELECT name, project_department FROM drm.services
+                          UNION ALL SELECT name, project_department FROM drm.service_subservices) x
+                      WHERE x.name = $1 AND x.project_department IS NOT NULL LIMIT 1`,
                         [catalogServiceName]
                     );
                     if (svcRes.rows[0]?.project_department) {
@@ -5528,7 +5534,17 @@ export function registerAccountRoutes(app: Express) {
             COALESCE(SUM(amount_pkr) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid') AND coalesce(is_loan,0) <> 0), 0) as client_loanfirst_amount,
             COUNT(*) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid') AND (coalesce(is_loan,0) <> 0) = false AND coalesce(is_partial_payment,0) <> 0) as client_partial_count,
             COALESCE(SUM(amount_pkr) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid') AND (coalesce(is_loan,0) <> 0) = false AND coalesce(is_partial_payment,0) <> 0), 0) as client_partial_amount
-          FROM drm.gm_entries
+          -- Customer Paid: the customer paid Alibaba the package price, not us — only its extra
+          -- discount (PKR) is our money, and only once that extra discount is marked paid
+          -- (old DRM cash_in_hand: Customer Paid -> extra_pkr_discount). Unpaid ones are left out.
+          FROM (
+            SELECT g.id, g.status, g.payment_status, g.is_loan, g.is_partial_payment, g.is_deleted,
+                   g.created_at, g.account_manager_approved_at,
+                   CASE WHEN g.payment_status = 'Customer Paid' THEN coalesce(g.extra_discount_pkr, 0) ELSE g.amount_pkr END AS amount_pkr
+              FROM drm.gm_entries g
+             WHERE g.payment_status IS DISTINCT FROM 'Customer Paid'
+                OR (coalesce(g.extra_discount_pkr, 0) > 0 AND EXISTS (SELECT 1 FROM drm.ab_payments ap WHERE ap.gm_drm_id = g.drm_id AND coalesce(ap.is_deleted, false) = false AND ap.status = 'paid'))
+          ) gm_entries
           WHERE coalesce(is_deleted, false) = false ${dateWhere.replace(/created_at/g, "coalesce(account_manager_approved_at, created_at)")} ${NOT_LEGACY('gm_entries', 'gm_entries.id')}
         ),
         -- "Loan Recovered": the legacy concept is money actually COLLECTED against an
@@ -5612,8 +5628,8 @@ export function registerAccountRoutes(app: Express) {
         -- spend-down toward Alibaba orders).
         martini_status_stats AS (
           SELECT
-            COUNT(*) FILTER (WHERE coalesce(pkr_amount,0) - coalesce(paid_pkr,0) > 0.009) as martini_status_count,
-            COALESCE(SUM(dollar_amount) FILTER (WHERE coalesce(pkr_amount,0) - coalesce(paid_pkr,0) > 0.009), 0) as martini_status_amount
+            COUNT(*) FILTER (WHERE (coalesce(pkr_amount, 0) - coalesce(paid_pkr, 0) >= 1 AND coalesce(pay_status, '') <> 'Paid')) as martini_status_count,
+            COALESCE(SUM(dollar_amount) FILTER (WHERE (coalesce(pkr_amount, 0) - coalesce(paid_pkr, 0) >= 1 AND coalesce(pay_status, '') <> 'Paid')), 0) as martini_status_amount
           FROM drm.dollar_buying
           WHERE ${DB_NOT_LEGACY("dollar_buying.id")} ${buyingDateWhere}
         ),
@@ -5688,8 +5704,20 @@ export function registerAccountRoutes(app: Express) {
       add("buy_account_paid_count", L.accountPaid.count); add("buy_account_paid_amount", L.accountPaid.amount);
       add("martini_status_count", L.martiniPending.count); add("martini_status_amount", L.martiniPending.amount);
       add("buy_paid_pkr", L.totalDollarPkr);
-      add("required_full_count", L.requiredFull.count); add("required_full_amount", L.requiredFull.amount);
-      add("required_partial_count", L.requiredPartial.count); add("required_partial_amount", L.requiredPartial.amount);
+      // Required To Pay (Full): old-DRM queue + new-app GMs still awaiting AB pay — the same
+      // rows as the Dollar System Full tab. The modern part used to be status='Pending' GMs,
+      // which are not yet approved and so never owe Alibaba anything.
+      {
+        const mf = await modernFullQueueTotals(pool);
+        stats.required_full_count = L.requiredFull.count + mf.count;
+        stats.required_full_amount = L.requiredFull.amount + mf.amount;
+      }
+      {
+        // Same idea as Full above: old-DRM installments + new-app installment GMs awaiting AB pay.
+        const mp = await modernPartialRequiredTotals(pool);
+        stats.required_partial_count = L.requiredPartial.count + mp.count;
+        stats.required_partial_amount = L.requiredPartial.amount + mp.amount;
+      }
       add("temp_count", L.tempGm.count); add("temp_amount", L.tempGm.amount);
       add("refund_amount", L.refund);
       add("advance_count", L.advancePay.count); add("advance_amount", L.advancePay.amount);
@@ -6152,10 +6180,15 @@ export function registerAccountRoutes(app: Express) {
           const withInstallments = metric === "client-payment" || metric === "client-payment-partial";
           ({ rows } = await pool.query(`
             SELECT * FROM (
-              SELECT drm_id, company_name, sales_person_name, payment_status, amount_usd, amount_pkr,
+              SELECT drm_id, company_name, sales_person_name, payment_status,
+                     CASE WHEN g.payment_status = 'Customer Paid' THEN g.extra_discount_usd ELSE g.amount_usd END AS amount_usd,
+                     CASE WHEN g.payment_status = 'Customer Paid' THEN coalesce(g.extra_discount_pkr, 0) ELSE g.amount_pkr END AS amount_pkr,
                      coalesce(account_manager_approved_at, created_at) AS created_at
-              FROM drm.gm_entries
+              FROM drm.gm_entries g
               WHERE coalesce(is_deleted,false)=false AND status IN ('Approved', 'Completed')
+                -- Customer Paid: only its extra discount, once paid (see client_stats)
+                AND (g.payment_status IS DISTINCT FROM 'Customer Paid'
+                     OR (coalesce(g.extra_discount_pkr, 0) > 0 AND EXISTS (SELECT 1 FROM drm.ab_payments ap WHERE ap.gm_drm_id = g.drm_id AND coalesce(ap.is_deleted, false) = false AND ap.status = 'paid')))
                 AND payment_status IN ('Cash Received','Online Paid','Customer Paid')
                 ${extra}
                 ${range("coalesce(account_manager_approved_at, created_at)")}
@@ -6279,7 +6312,7 @@ export function registerAccountRoutes(app: Express) {
                    (pkr_amount - paid_pkr) AS remaining_pkr,
                    dollar_rate, dollar_amount, pay_status, date AS buy_date
             FROM drm.dollar_buying
-            WHERE coalesce(pkr_amount,0) - coalesce(paid_pkr,0) > 0.009
+            WHERE (coalesce(pkr_amount, 0) - coalesce(paid_pkr, 0) >= 1 AND coalesce(pay_status, '') <> 'Paid')
               ${range("date")}
             ORDER BY date DESC LIMIT 200
           `, params));
@@ -8172,7 +8205,7 @@ export function registerAccountRoutes(app: Express) {
   app.get("/api/account/dollar-system/martini-status", requireFinancialPermission(FINANCIAL_ACTIONS.dollarBuyingView, { roles: FINANCIAL_VIEW_ROLES }), async (req, res) => {
     try {
       const { buyerReference } = req.query;
-      const conditions = ["coalesce(b.pkr_amount, 0) - coalesce(b.paid_pkr, 0) > 0.009"];
+      const conditions = ["(coalesce(b.pkr_amount, 0) - coalesce(b.paid_pkr, 0) >= 1 AND coalesce(b.pay_status, '') <> 'Paid')"];
       const params: any[] = [];
       if (buyerReference && buyerReference !== "all" && buyerReference !== "0") {
         params.push(String(buyerReference));
@@ -8304,7 +8337,7 @@ export function registerAccountRoutes(app: Express) {
       const { rows } = await pool.query(`
         SELECT COUNT(*)::int AS count
         FROM drm.dollar_buying b
-        WHERE coalesce(b.pkr_amount, 0) - coalesce(b.paid_pkr, 0) > 0.009
+        WHERE (coalesce(b.pkr_amount, 0) - coalesce(b.paid_pkr, 0) >= 1 AND coalesce(b.pay_status, '') <> 'Paid')
       `);
       const legacyCount = await countLegacyMartiniPending(pool);
       res.json({ count: (rows[0]?.count || 0) + legacyCount });

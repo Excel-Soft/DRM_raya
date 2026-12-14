@@ -388,6 +388,50 @@ function legacyFullPkrSql() {
     ELSE ${NUM("v.amount")} END`;
 }
 
+/**
+ * GMs created in the new app (not migrated from webxl_verify_gm) that still need dollars
+ * paid to Alibaba: Account + HOD approved, not loan/installment, not refunded, no AB
+ * payment yet. Without this the Full tab only ever listed old-DRM GMs. A new-app GM whose
+ * order id also exists in the old-DRM archive is skipped there so it is never listed twice.
+ * Customer Paid: the customer paid Alibaba themselves; only the extra discount is owed.
+ */
+const MODERN_FULL_GM_WHERE = `
+  coalesce(g.is_deleted, false) = false
+  AND coalesce(g.is_refunded, false) = false
+  AND coalesce(g.is_loan, 0) = 0
+  AND coalesce(g.is_partial_payment, 0) = 0
+  AND lower(coalesce(g.hod_status, '')) IN ('approved', 'approve')
+  AND lower(coalesce(g.accountant_status, '')) IN ('approved', 'approve')
+  AND NOT EXISTS (SELECT 1 FROM drm.ab_payments ap
+                   WHERE ap.gm_entry_id = g.id AND coalesce(ap.is_deleted, false) = false)
+  AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids lm
+                   WHERE lm.modern_table = 'gm_entries' AND lm.modern_id = g.id::text)
+  AND NOT EXISTS (SELECT 1 FROM legacy_archive.webxl_verify_gm lv
+                   WHERE nullif(btrim(g.order_id), '') IS NOT NULL
+                     AND upper(btrim(g.order_id)) NOT IN ('NA', 'N/A', '-')
+                     AND btrim(lv.order_id) = btrim(g.order_id))`;
+
+const MODERN_FULL_GM_KIND = `CASE
+    WHEN g.entry_type = '1' OR g.entry_type ILIKE 'New%' THEN 'New'
+    WHEN g.entry_type = '3' OR g.entry_type ILIKE 'Rc-Up%' OR g.entry_type ILIKE 'Rc Up%' THEN 'Rc-Up'
+    WHEN g.entry_type = '0' OR g.entry_type ILIKE 'Rc%' THEN 'Rc'
+    WHEN g.entry_type = '2' OR g.entry_type ILIKE 'Ec%' THEN 'Ec'
+    ELSE 'New' END`;
+
+const MODERN_FULL_CUSTOMER_PAID = `btrim(coalesce(g.payment_status, '')) = 'Customer Paid'`;
+
+/** Count + USD still owed to Alibaba for new-app GMs in the Full queue (see MODERN_FULL_GM_WHERE). */
+export async function modernFullQueueTotals(pool: Pool): Promise<{ count: number; amount: number }> {
+  const { rows } = await pool.query(
+    `SELECT count(*)::int AS c,
+            coalesce(sum(CASE WHEN ${MODERN_FULL_CUSTOMER_PAID} THEN coalesce(g.extra_discount_usd, 0)
+                              ELSE coalesce(g.amount_usd, 0) END), 0)::float AS a
+       FROM drm.gm_entries g
+      WHERE ${MODERN_FULL_GM_WHERE}`,
+  );
+  return { count: Number(rows[0]?.c || 0), amount: Number(rows[0]?.a || 0) };
+}
+
 export async function fetchLegacyDollarFullPayments(
   pool: Pool,
   opts: DollarFullPaymentsQuery,
@@ -415,6 +459,20 @@ export async function fetchLegacyDollarFullPayments(
     const p = `$${params.length}`;
     where.push(`(c.cname ILIKE ${p} OR c.com_id ILIKE ${p} OR v.member_id ILIKE ${p} OR v.order_id ILIKE ${p})`);
   }
+  const modernWhere: string[] = [MODERN_FULL_GM_WHERE];
+  if (/^\d{4}-\d{2}-\d{2}$/.test(start)) {
+    params.push(start);
+    modernWhere.push(`g.created_at >= $${params.length}::date`);
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(end)) {
+    params.push(end);
+    modernWhere.push(`g.created_at < ($${params.length}::date + 1)`);
+  }
+  if (search.trim()) {
+    params.push(`%${search.trim()}%`);
+    const p = `$${params.length}`;
+    modernWhere.push(`(g.company_name ILIKE ${p} OR g.drm_id ILIKE ${p} OR g.member_id ILIKE ${p} OR g.order_id ILIKE ${p})`);
+  }
 
   const gmKind = legacyFullGmKindSql();
   const usdExpr = legacyFullUsdSql();
@@ -433,8 +491,14 @@ export async function fetchLegacyDollarFullPayments(
 
   const aggRes = await pool.query(
     `WITH raw AS (
-       SELECT v.id, ${gmKind} AS gm_kind, ${usdExpr} AS usd_amt, ${pkrExpr} AS pkr_amt
+       SELECT v.id::text AS id, ${gmKind} AS gm_kind, ${usdExpr} AS usd_amt, ${pkrExpr} AS pkr_amt
        ${baseFrom}
+       UNION ALL
+       SELECT g.id::text, ${MODERN_FULL_GM_KIND},
+              (CASE WHEN ${MODERN_FULL_CUSTOMER_PAID} THEN coalesce(g.extra_discount_usd, 0) ELSE coalesce(g.amount_usd, 0) END)::float8,
+              (CASE WHEN ${MODERN_FULL_CUSTOMER_PAID} THEN coalesce(g.extra_discount_pkr, 0) ELSE coalesce(g.amount_pkr, 0) END)::float8
+         FROM drm.gm_entries g
+        WHERE ${modernWhere.join(" AND ")}
      ),
      b AS (SELECT * FROM raw)
      SELECT count(*)::int AS all_count,
@@ -452,8 +516,8 @@ export async function fetchLegacyDollarFullPayments(
   const listRes = await pool.query(
     `WITH raw AS (
        SELECT
-         v.id,
-         c.com_id,
+         v.id::text AS id,
+         c.com_id::text AS com_id,
          v.create_date,
          c.cname,
          u.name AS sale_person,
@@ -468,9 +532,33 @@ export async function fetchLegacyDollarFullPayments(
          v.package,
          ${gmKind} AS gm_kind,
          v.expire_date,
-         v.droupout,
-         v.status
+         v.droupout::text AS droupout,
+         v.status::text AS status,
+         NULLIF(left(v.create_date::text, 19), '') AS sort_key
        ${baseFrom}
+       UNION ALL
+       SELECT
+         g.id::text,
+         g.drm_id,
+         to_char(g.created_at, 'YYYY-MM-DD HH24:MI:SS'),
+         g.company_name,
+         g.sales_person_name,
+         (CASE WHEN ${MODERN_FULL_CUSTOMER_PAID} THEN coalesce(g.extra_discount_usd, 0) ELSE coalesce(g.amount_usd, 0) END)::float8,
+         coalesce(g.customer_dollar, 0)::float8,
+         (CASE WHEN ${MODERN_FULL_CUSTOMER_PAID} THEN coalesce(g.extra_discount_pkr, 0) ELSE coalesce(g.amount_pkr, 0) END)::float8,
+         coalesce(g.dollar_rate, 0)::float8,
+         coalesce(g.extra_discount_usd, 0)::float8,
+         coalesce(g.extra_discount_pkr, 0)::float8,
+         g.member_id,
+         g.order_id,
+         g.package_type,
+         ${MODERN_FULL_GM_KIND},
+         g.expiry_date::text,
+         g.dropout::text,
+         g.payment_status,
+         to_char(g.created_at, 'YYYY-MM-DD HH24:MI:SS')
+         FROM drm.gm_entries g
+        WHERE ${modernWhere.join(" AND ")}
      )
      SELECT
        id::text,
@@ -493,7 +581,7 @@ export async function fetchLegacyDollarFullPayments(
        status
      FROM raw
      WHERE ${typeWhere}
-     ORDER BY id::bigint DESC
+     ORDER BY sort_key DESC NULLS LAST, id DESC
      LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
     [...params, pageSize, (page - 1) * pageSize],
   );
@@ -523,7 +611,8 @@ export async function countLegacyDollarFullPayments(pool: Pool): Promise<number>
       AND (v.webxl_behalf IS DISTINCT FROM 'Installment')
       AND ${LEGACY_GM_NOT_PAID_IN_NEW_APP}
   `);
-  return Number(rows[0]?.c ?? 0);
+  const modern = await pool.query(`SELECT count(*)::int AS c FROM drm.gm_entries g WHERE ${MODERN_FULL_GM_WHERE}`);
+  return Number(rows[0]?.c ?? 0) + Number(modern.rows[0]?.c ?? 0);
 }
 
 /** Mirrors func.php `page_dollar_gm_loan`: loan queue = webxl_behalf 'Delay', AB pay pending. */
@@ -752,6 +841,53 @@ function legacyPartialModeSql(mode: "cleared" | "pending"): string[] {
   ];
 }
 
+/** New-app installment GM still owed to Alibaba (see fetchLegacyDollarPartialPayments). */
+const MODERN_PARTIAL_GM_WHERE = `
+  coalesce(g.is_deleted, false) = false
+  AND coalesce(g.is_refunded, false) = false
+  AND coalesce(g.is_loan, 0) = 0
+  AND coalesce(g.is_partial_payment, 0) <> 0
+  AND NOT EXISTS (SELECT 1 FROM drm.ab_payments ap
+                   WHERE ap.gm_entry_id = g.id AND coalesce(ap.is_deleted, false) = false)
+  AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids lm
+                   WHERE lm.modern_table = 'gm_entries' AND lm.modern_id = g.id::text)
+  AND NOT EXISTS (SELECT 1 FROM legacy_archive.webxl_verify_gm lv
+                   WHERE nullif(btrim(g.order_id), '') IS NOT NULL
+                     AND upper(btrim(g.order_id)) NOT IN ('NA', 'N/A', '-')
+                     AND btrim(lv.order_id) = btrim(g.order_id))`;
+
+/** Installment schedule vs receipts for one new-app GM (alias g). Target = same as gm-pool fullyPaid. */
+const MODERN_PARTIAL_INST = `
+  SELECT
+    jsonb_array_length(coalesce(g.installments, '[]'::jsonb))::int AS inst_total,
+    (SELECT count(*)::int FROM drm.gm_partial_receipts r WHERE r.gm_id = g.id::text) AS inst_paid,
+    (SELECT min(elem->>'payDate') FROM jsonb_array_elements(coalesce(g.installments, '[]'::jsonb)) elem) AS next_pay_date,
+    GREATEST(
+      coalesce(g.customer_dollar, g.amount_usd, 0),
+      (SELECT coalesce(sum(nullif(elem->>'dollar', '')::numeric), 0)
+         FROM jsonb_array_elements(coalesce(g.installments, '[]'::jsonb)) elem)
+    ) - (SELECT coalesce(sum(r.amount_usd), 0) FROM drm.gm_partial_receipts r WHERE r.gm_id = g.id::text)
+      AS remaining_usd`;
+
+/**
+ * New-app installment GMs (Account + HOD approved, no AB payment yet): dollars already
+ * collected from the customer that still have to be paid to Alibaba — the new-app side of
+ * the old "required to pay (installment)" figure.
+ */
+export async function modernPartialRequiredTotals(pool: Pool): Promise<{ count: number; amount: number }> {
+  const { rows } = await pool.query(
+    `SELECT count(*) FILTER (WHERE x.collected > 0)::int AS c, coalesce(sum(x.collected), 0)::float AS a
+       FROM (SELECT (SELECT coalesce(sum(r.amount_usd), 0) FROM drm.gm_partial_receipts r WHERE r.gm_id = g.id::text) AS collected
+               FROM (SELECT * FROM drm.gm_entries
+                      WHERE coalesce(is_partial_payment, 0) <> 0 AND coalesce(is_deleted, false) = false
+                      OFFSET 0) g
+              WHERE ${MODERN_PARTIAL_GM_WHERE}
+                AND lower(coalesce(g.hod_status, '')) IN ('approved', 'approve')
+                AND lower(coalesce(g.accountant_status, '')) IN ('approved', 'approve')) x`,
+  );
+  return { count: Number(rows[0]?.c || 0), amount: Number(rows[0]?.a || 0) };
+}
+
 export async function fetchLegacyDollarPartialPayments(
   pool: Pool,
   opts: DollarPartialPaymentsQuery,
@@ -777,6 +913,33 @@ export async function fetchLegacyDollarPartialPayments(
     where.push(`(c.cname ILIKE ${p} OR c.com_id ILIKE ${p} OR v.member_id ILIKE ${p} OR v.order_id ILIKE ${p})`);
   }
 
+  // New-app installment GMs (gm_entries.installments + gm_partial_receipts), same split as
+  // old DRM: "cleared" = every installment collected, AB not paid yet (Account + HOD
+  // approved); "pending" = installments still being collected.
+  const modernWhere: string[] = [MODERN_PARTIAL_GM_WHERE];
+  if (/^\d{4}-\d{2}-\d{2}$/.test(start)) {
+    params.push(start);
+    modernWhere.push(`g.created_at >= $${params.length}::date`);
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(end)) {
+    params.push(end);
+    modernWhere.push(`g.created_at < ($${params.length}::date + 1)`);
+  }
+  if (search.trim()) {
+    params.push(`%${search.trim()}%`);
+    const p = `$${params.length}`;
+    modernWhere.push(`(g.company_name ILIKE ${p} OR g.drm_id ILIKE ${p} OR g.member_id ILIKE ${p} OR g.order_id ILIKE ${p})`);
+  }
+  if (mode === "cleared") {
+    modernWhere.push(`lower(coalesce(g.hod_status, '')) IN ('approved', 'approve')`);
+    modernWhere.push(`lower(coalesce(g.accountant_status, '')) IN ('approved', 'approve')`);
+    modernWhere.push(`mi.inst_total > 0 AND mi.remaining_usd <= 0.009`);
+  } else {
+    modernWhere.push(`lower(coalesce(g.hod_status, '')) NOT IN ('rejected', 'reject')`);
+    modernWhere.push(`lower(coalesce(g.accountant_status, '')) NOT IN ('rejected', 'reject', 'refund')`);
+    modernWhere.push(`mi.inst_total > 0 AND mi.remaining_usd > 0.009`);
+  }
+
   const instHaving =
     mode === "cleared"
       ? `inst.inst_total > 0 AND inst.inst_paid = inst.inst_total`
@@ -789,9 +952,9 @@ export async function fetchLegacyDollarPartialPayments(
   const baseCte = `
     WITH base AS (
       SELECT
-        v.id,
-        c.com_id,
-        coalesce(v.create_date, v.create_request) AS create_date,
+        v.id::text AS id,
+        c.com_id::text AS com_id,
+        coalesce(v.create_date, v.create_request)::text AS create_date,
         c.cname,
         u.name AS sale_person,
         ${usdExpr} AS dollar,
@@ -805,14 +968,14 @@ export async function fetchLegacyDollarPartialPayments(
         v.order_id,
         v.package,
         ${gmKind} AS gm_kind,
-        v.expire_date,
-        v.droupout,
-        v.status,
-        v.acc_disc_status,
-        v.ceo_disc_status,
-        v.pay_date,
-        inst.inst_total,
-        inst.inst_paid,
+        v.expire_date::text AS expire_date,
+        v.droupout::text AS droupout,
+        v.status::text AS status,
+        v.acc_disc_status::text AS acc_disc_status,
+        v.ceo_disc_status::text AS ceo_disc_status,
+        v.pay_date::text AS pay_date,
+        inst.inst_total::int AS inst_total,
+        inst.inst_paid::int AS inst_paid,
         ${mode === "cleared" ? "true" : "false"} AS fully_paid
       FROM legacy_archive.webxl_verify_gm v
       LEFT JOIN legacy_archive.webxl_company c ON v.com_id::text = c.id::text
@@ -820,6 +983,38 @@ export async function fetchLegacyDollarPartialPayments(
       LEFT JOIN LATERAL (${LEGACY_PARTIAL_INST}) inst ON true
       WHERE ${where.join(" AND ")}
         AND ${instHaving}
+      UNION ALL
+      SELECT
+        g.id::text,
+        g.drm_id,
+        to_char(g.created_at, 'YYYY-MM-DD HH24:MI:SS'),
+        g.company_name,
+        g.sales_person_name,
+        (CASE WHEN ${MODERN_FULL_CUSTOMER_PAID} THEN coalesce(g.extra_discount_usd, 0) ELSE coalesce(g.amount_usd, 0) END)::numeric,
+        coalesce(g.customer_dollar, 0)::numeric,
+        (CASE WHEN ${MODERN_FULL_CUSTOMER_PAID} THEN coalesce(g.extra_discount_pkr, 0) ELSE coalesce(g.amount_pkr, 0) END)::numeric,
+        coalesce(g.dollar_rate, 0)::numeric,
+        coalesce(g.alibaba_discount_usd, 0)::numeric,
+        coalesce(g.extra_discount_usd, 0)::numeric,
+        coalesce(g.extra_discount_pkr, 0)::numeric,
+        g.member_id,
+        g.order_id,
+        g.package_type,
+        ${MODERN_FULL_GM_KIND},
+        g.expiry_date::text,
+        g.dropout::text,
+        g.payment_status,
+        CASE WHEN lower(coalesce(g.accountant_status, '')) IN ('approved', 'approve') THEN 'Approved' ELSE g.accountant_status END,
+        g.hod_status,
+        mi.next_pay_date,
+        mi.inst_total,
+        least(mi.inst_paid, mi.inst_total),
+        ${mode === "cleared" ? "true" : "false"}
+      FROM (SELECT * FROM drm.gm_entries
+             WHERE coalesce(is_partial_payment, 0) <> 0 AND coalesce(is_deleted, false) = false
+             OFFSET 0) g  -- tiny set first; keeps the legacy order-id check off the whole table
+      CROSS JOIN LATERAL (${MODERN_PARTIAL_INST}) mi
+      WHERE ${modernWhere.join(" AND ")}
     )`;
 
   const typeWhere =
@@ -868,7 +1063,7 @@ export async function fetchLegacyDollarPartialPayments(
        fully_paid AS "fullyPaid"
      FROM base
      WHERE ${typeWhere}
-     ORDER BY id::bigint DESC
+     ORDER BY left(create_date, 19) DESC NULLS LAST, id DESC
      LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
     [...params, pageSize, (page - 1) * pageSize],
   );
@@ -1114,6 +1309,7 @@ export async function computeLegacyWalletStats(pool: Pool, period: WalletPeriod)
   const between = (col: string) => `left(coalesce(${col}, ''), 10) >= $1 AND left(coalesce(${col}, ''), 10) <= $2`;
 
   await reconcileLegacyBuyerDollarSlotsFromModern(pool);
+  const modernPartReq = await modernPartialRequiredTotals(pool);
 
   const [
     cBal,
@@ -1145,13 +1341,21 @@ export async function computeLegacyWalletStats(pool: Pool, period: WalletPeriod)
       [loanStart, loanEnd],
     ),
     pool.query(
-      `SELECT coalesce(sum(${NUM("price")}), 0)::float AS usd
-         FROM legacy_archive.webxl_verify_gm v
-        WHERE coalesce(webxl_pay_status, '') = 'Pending'
-          AND coalesce(acc_disc_status, '') = 'Approved'
-          AND coalesce(ceo_disc_status, '') = 'Approved'
-          AND (webxl_behalf IS DISTINCT FROM 'Installment')
-          AND ${LEGACY_GM_NOT_PAID_IN_NEW_APP}`,
+      // Old-DRM GMs awaiting AB pay + new-app GMs in the same Full queue (same rows as
+      // the Full tab; a new-app Customer Paid GM only owes its extra discount).
+      `SELECT (
+         (SELECT coalesce(sum(${NUM("price")}), 0)
+            FROM legacy_archive.webxl_verify_gm v
+           WHERE coalesce(webxl_pay_status, '') = 'Pending'
+             AND coalesce(acc_disc_status, '') = 'Approved'
+             AND coalesce(ceo_disc_status, '') = 'Approved'
+             AND (webxl_behalf IS DISTINCT FROM 'Installment')
+             AND ${LEGACY_GM_NOT_PAID_IN_NEW_APP})
+         + (SELECT coalesce(sum(CASE WHEN ${MODERN_FULL_CUSTOMER_PAID} THEN coalesce(g.extra_discount_usd, 0)
+                                     ELSE coalesce(g.amount_usd, 0) END), 0)
+              FROM drm.gm_entries g
+             WHERE ${MODERN_FULL_GM_WHERE})
+       )::float AS usd`,
     ),
     pool.query(
       `SELECT coalesce(sum(${NUM("current_dollar_pay")}), 0)::float AS usd
@@ -1271,7 +1475,7 @@ export async function computeLegacyWalletStats(pool: Pool, period: WalletPeriod)
     availableCashPkr: Number(cBal.rows[0]?.pkr || 0),
     availableLoan: Number(lBal.rows[0]?.usd || 0),
     availableLoanPkr: Number(lBal.rows[0]?.pkr || 0),
-    requiredToPay: Number(reqFull.rows[0]?.usd || 0) + Number(reqPart.rows[0]?.usd || 0),
+    requiredToPay: Number(reqFull.rows[0]?.usd || 0) + Number(reqPart.rows[0]?.usd || 0) + modernPartReq.amount,
     cashInHand,
     cashRecovered: Number(cashRecBottom.rows[0]?.pkr || 0),
     dollarRecovered: Number(dollarRecBottom.rows[0]?.usd || 0),
@@ -1437,7 +1641,7 @@ export async function computeLegacyDollarAbLiabilities(poolIn: Pool): Promise<Le
               coalesce(sum(${NUM("pkr_amount")} - ${NUM("acc_pay_pkr")}), 0)::float AS pkr
          FROM legacy_archive.webxl_dollars_received_history wdrh
         WHERE coalesce(show_ab, '') NOT IN ('Refund', 'delete')
-          AND ${NUM("acc_pay_pkr")} < ${NUM("pkr_amount")}
+          AND ${NUM("pkr_amount")} - ${NUM("acc_pay_pkr")} >= 1  -- under 1 PKR left = paid (paisa rounding)
           AND (
             coalesce(acc_pay_status, '') = 'Installment'
             OR acc_pay_pkr IS NULL
@@ -1584,7 +1788,7 @@ export async function fetchLegacyAbDollarSystem(pool: Pool, start: string, end: 
 /** Martini Status (buyer dollar PKR liability) — matches PHP buyer_dollar_ab_show_acc_not_pay(). */
 export const LEGACY_MARTINI_PENDING_WHERE = `
   coalesce(btrim(wdrh.show_ab::text), '') NOT IN ('Refund', 'delete')
-  AND ${NUM("wdrh.acc_pay_pkr")} < ${NUM("wdrh.pkr_amount")}
+  AND ${NUM("wdrh.pkr_amount")} - ${NUM("wdrh.acc_pay_pkr")} >= 1  -- under 1 PKR left = paid (paisa rounding)
   AND (
     btrim(coalesce(wdrh.acc_pay_status::text, '')) = 'Installment'
     OR wdrh.acc_pay_pkr IS NULL

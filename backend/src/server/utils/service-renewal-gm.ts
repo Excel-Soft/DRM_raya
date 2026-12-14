@@ -55,7 +55,7 @@ async function canServiceRoleRenewExistingMembership(
   if (role === ROLES.SERVICE_EXECUTIVE) {
     const { rowCount } = await pool.query(
       `SELECT 1 FROM quotations q
-        WHERE q.customer_id = $1::uuid
+        WHERE q.customer_id::text = $1::text
           AND q.created_by::text = $2::text
           AND q.hod_status = 'approved'
           AND q.converted_gm_id IS NULL
@@ -92,17 +92,17 @@ export async function getCustomerServiceExpiryDate(
   }
 
   const gm = await pool.query(
-    `SELECT expiry_date, account_bv_date, account_gm_bv_date
+    `SELECT expiry_date, account_bv_date
        FROM drm.gm_entries
       WHERE customer_id = $1::uuid
         AND coalesce(is_deleted, false) = false
-      ORDER BY coalesce(account_gm_bv_date, account_bv_date, created_at) DESC NULLS LAST
+      ORDER BY coalesce(account_bv_date::timestamp, created_at) DESC NULLS LAST
       LIMIT 1`,
     [customerId],
   );
   const row = gm.rows[0];
   if (row?.expiry_date) return new Date(row.expiry_date);
-  const bv = row?.account_gm_bv_date ?? row?.account_bv_date;
+  const bv = row?.account_bv_date;
   if (bv) {
     const d = new Date(bv);
     if (!Number.isNaN(d.getTime())) {

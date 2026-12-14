@@ -2038,7 +2038,7 @@ export default function LeadPools() {
                                   <TableCell className="py-2 font-mono text-[9px] text-muted-foreground whitespace-nowrap truncate">
                                     {customer.drmId || (customer.id || "").slice(0, 8) || "—"}
                                   </TableCell>
-                                  <TableCell className="py-2 font-bold text-[11px] text-foreground truncate">{companyName}</TableCell>
+                                  <TableCell onClick={(e) => e.stopPropagation()} title={companyName} className="py-2 font-bold text-[11px] text-foreground truncate cursor-text select-text">{companyName}</TableCell>
                                   <TableCell className="py-2 text-[11px] text-muted-foreground truncate">{(customer as any).salesPersonName || "—"}</TableCell>
                                   <TableCell className="py-2 text-[11px] text-muted-foreground truncate blur-sm hover:blur-none transition-all duration-300 cursor-help">{accountName}</TableCell>
                                   <TableCell className="py-2 text-[11px] text-muted-foreground truncate blur-sm hover:blur-none transition-all duration-300 cursor-help">

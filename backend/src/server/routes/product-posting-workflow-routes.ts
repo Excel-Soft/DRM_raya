@@ -472,7 +472,7 @@ router.post("/:id/account-approve", async (req: any, res: any) => {
             try {
                 // Fallback guess, used only if the catalog lookup below finds nothing.
                 let deptType = 'PRODUCT_POSTING';
-                if (invoice.invoice_type && String(invoice.invoice_type).toLowerCase().includes('minisite')) {
+                if (/minisite|miniwebsite|listing/i.test(String(invoice.invoice_type || ''))) {
                     deptType = 'DND';
                 }
                 // Real source of truth: the "Project Department" configured for this
@@ -482,7 +482,9 @@ router.post("/:id/account-approve", async (req: any, res: any) => {
                     : null;
                 if (catalogServiceName) {
                     const svcRes = await pool.query(
-                        `SELECT project_department FROM drm.services WHERE name = $1 AND project_department IS NOT NULL LIMIT 1`,
+                        `SELECT project_department FROM (SELECT name, project_department FROM drm.services
+                          UNION ALL SELECT name, project_department FROM drm.service_subservices) x
+                      WHERE x.name = $1 AND x.project_department IS NOT NULL LIMIT 1`,
                         [catalogServiceName]
                     );
                     if (svcRes.rows[0]?.project_department) {
@@ -597,7 +599,7 @@ router.post("/:id/generate-project", async (req: any, res: any) => {
         
         // Fallback guess, used only if the catalog lookup below finds nothing.
         let deptType = 'PRODUCT_POSTING';
-        if (invoice.invoice_type && String(invoice.invoice_type).toLowerCase().includes('minisite')) {
+        if (/minisite|miniwebsite|listing/i.test(String(invoice.invoice_type || ''))) {
             deptType = 'DND';
         }
         // Real source of truth: the "Project Department" configured for this
@@ -607,7 +609,9 @@ router.post("/:id/generate-project", async (req: any, res: any) => {
             : null;
         if (genCatalogServiceName) {
             const svcRes = await pool.query(
-                `SELECT project_department FROM drm.services WHERE name = $1 AND project_department IS NOT NULL LIMIT 1`,
+                `SELECT project_department FROM (SELECT name, project_department FROM drm.services
+                          UNION ALL SELECT name, project_department FROM drm.service_subservices) x
+                      WHERE x.name = $1 AND x.project_department IS NOT NULL LIMIT 1`,
                 [genCatalogServiceName]
             );
             if (svcRes.rows[0]?.project_department) {

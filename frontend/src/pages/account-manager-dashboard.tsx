@@ -1146,12 +1146,6 @@ export default function AccountManagerDashboard() {
                 />
             </div>
 
-            {/* Patch 5 Stage 7 — GM type / invoice overview */}
-            <AccountsGmSummaryWidget onCreateProject={(gm) => {
-                setApprovalGm(gm);
-                setApprovalModalOpen(true);
-            }} />
-
             <div className="grid gap-8 lg:grid-cols-3">
                 {/* Main Content Area (2 Cols) */}
                 <div className="lg:col-span-2 space-y-8">
@@ -1655,6 +1649,12 @@ export default function AccountManagerDashboard() {
                           )}
                         </CardContent>
                     </Card>
+
+                    {/* GM & Invoice Overview — kept just above Customer Monthly */}
+                    <AccountsGmSummaryWidget onCreateProject={(gm) => {
+                        setApprovalGm(gm);
+                        setApprovalModalOpen(true);
+                    }} />
 
                     {/* Customer Monthly Table */}
                     <Card className="border-none shadow-md">

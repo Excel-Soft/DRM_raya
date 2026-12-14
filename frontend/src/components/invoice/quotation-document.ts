@@ -23,6 +23,8 @@ export function quotationToDocumentData(api: { quotation: any; items: any[] }) {
         price: Number(it.unitPrice) || 0,
         quantity: Number(it.quantity) || 1,
         total: Number(it.itemTotal) || (Number(it.unitPrice) || 0) * (Number(it.quantity) || 1),
+        startYear: it.startYear ?? null,
+        endYear: it.endYear ?? null,
     }));
     const subTotalUsd = Number(q.subAmount) || Number(q.grandTotal) || items.reduce((s, i) => s + i.total, 0);
     const rate = Number(q.dollarRate) || 280;
@@ -33,7 +35,7 @@ export function quotationToDocumentData(api: { quotation: any; items: any[] }) {
     const storedPkr = Number(q.pkrTotal);
     const totalPkr = Number.isFinite(storedPkr) && storedPkr > 0 ? Math.round(storedPkr) : Math.max(0, subTotalPkr - discountPkr);
     return {
-        invoiceNumber: String(q.legacyNumber || q.id || ""),
+        invoiceNumber: String(q.legacyNumber || q.quotationNo || q.id || ""),
         date: new Date(q.createdAt || Date.now()),
         from: FROM,
         to: {

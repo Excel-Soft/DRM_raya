@@ -601,6 +601,15 @@ export default function SuperHODDashboard() {
 
     const approveMutation = useMutation({
         mutationFn: async () => {
+            // Update request: the Super HOD's field edits must be saved BEFORE approving —
+            // approve only marks the request done (and the save endpoint only accepts
+            // entries still pending), so edits left unsaved were silently lost.
+            if (!selectedRequest?.isGmApproval) {
+                const changes = buildUpdatePayload();
+                if (Object.keys(changes).length > 0) {
+                    await apiRequest("PATCH", `/api/gm-pool/${selectedRequest.id}/super-hod-update`, changes);
+                }
+            }
             const url = selectedRequest?.isGmApproval
                 ? `/api/gm-pool/${selectedRequest.id}/super-hod-approve`
                 : `/api/hod/verification/update-requests/${selectedRequest.id}/approve`;
@@ -643,11 +652,16 @@ export default function SuperHODDashboard() {
         setFormData((prev: any) => ({ ...prev, [field]: value }));
     };
 
-    const handleSave = () => {
-        if (selectedRequest?.isGmApproval) {
-            updateMutation.mutate(formData);
-            return;
-        }
+    // Partial GM: edit the installment schedule / received installments in the same request.
+    const handleListChange = (list: "installments" | "partialReceipts", idx: number, key: string, value: any) => {
+        setFormData((prev: any) => {
+            const rows = Array.isArray(prev?.[list]) ? [...prev[list]] : [];
+            rows[idx] = { ...rows[idx], [key]: value };
+            return { ...prev, [list]: rows };
+        });
+    };
+
+    const buildUpdatePayload = (): Record<string, any> => {
         // super-hod-update accepts only these keys (strict) and coerces numbers, so send
         // just the fields the Super HOD changed; an emptied number is never sent as 0.
         const NUM = ["orderDollar", "customerDollar", "dollarRate", "pkr", "abDiscount", "extraDiscount", "extraPkrDiscount", "extraDiscountHod"];
@@ -667,6 +681,39 @@ export default function SuperHODDashboard() {
             && String(formData.status) !== String(selectedRequest?.status ?? "")) {
             payload.paymentStatus = String(formData.status);
         }
+        const origInst: any[] = Array.isArray(selectedRequest?.installments) ? selectedRequest.installments : [];
+        const newInst: any[] = Array.isArray(formData?.installments) ? formData.installments : [];
+        if (newInst.length && JSON.stringify(newInst) !== JSON.stringify(origInst)) {
+            payload.installments = newInst.map((it: any) => ({
+                ...it,
+                dollar: Number(it.dollar) || 0,
+                pkr: it.pkr === "" || it.pkr == null ? undefined : Number(it.pkr),
+                dollarRate: it.dollarRate === "" || it.dollarRate == null ? undefined : Number(it.dollarRate),
+            }));
+        }
+        const origRc: any[] = Array.isArray(selectedRequest?.partialReceipts) ? selectedRequest.partialReceipts : [];
+        const newRc: any[] = Array.isArray(formData?.partialReceipts) ? formData.partialReceipts : [];
+        const changedRc = newRc
+            .map((r: any, i: number) => ({ r, o: origRc[i] || {} }))
+            .filter(({ r, o }) => ["amountUsd", "amountPkr", "dollarRate", "receiptDate", "method"].some((k) => String(r[k] ?? "") !== String(o[k] ?? "")))
+            .map(({ r }) => ({
+                id: String(r.id),
+                amountUsd: r.amountUsd === "" ? undefined : Number(r.amountUsd),
+                amountPkr: r.amountPkr === "" ? undefined : Number(r.amountPkr),
+                dollarRate: r.dollarRate === "" ? undefined : Number(r.dollarRate),
+                receiptDate: r.receiptDate || undefined,
+                method: r.method || undefined,
+            }));
+        if (changedRc.length) payload.receipts = changedRc;
+        return payload;
+    };
+
+    const handleSave = () => {
+        if (selectedRequest?.isGmApproval) {
+            updateMutation.mutate(formData);
+            return;
+        }
+        const payload = buildUpdatePayload();
         if (Object.keys(payload).length === 0) {
             toast({ title: "No changes", description: "Nothing was changed." });
             return;
@@ -769,7 +816,10 @@ export default function SuperHODDashboard() {
             const json = await res.json();
             if (!res.ok) throw new Error(json.message || "Failed to load pending quotations");
             return json.data || [];
-        }
+        },
+        refetchOnMount: "always",
+        refetchOnWindowFocus: true,
+        refetchInterval: 30000,
     });
 
     const quotationApproveMutation = useMutation({
@@ -787,6 +837,7 @@ export default function SuperHODDashboard() {
         },
         onError: (err: any) => {
             toast({ title: "Approve failed", description: err.message, variant: "destructive" });
+            queryClient.invalidateQueries({ queryKey: ["hod-pending-quotations"] });
         },
     });
 
@@ -805,6 +856,7 @@ export default function SuperHODDashboard() {
         },
         onError: (err: any) => {
             toast({ title: "Reject failed", description: err.message, variant: "destructive" });
+            queryClient.invalidateQueries({ queryKey: ["hod-pending-quotations"] });
         },
     });
     const [rejectQuotationId, setRejectQuotationId] = useState<string | null>(null);
@@ -1987,6 +2039,58 @@ export default function SuperHODDashboard() {
                                     </div>
                                 </div>
 
+                                {/* Partial GM: installment schedule + received installments, editable here so
+                                    the whole correction is approved in one step. */}
+                                {(Array.isArray(formData?.installments) && formData.installments.length > 0) ||
+                                 (Array.isArray(formData?.partialReceipts) && formData.partialReceipts.length > 0) ? (
+                                    <div className="mt-8 space-y-6">
+                                        {Array.isArray(formData?.installments) && formData.installments.length > 0 && (
+                                            <div className="space-y-2">
+                                                <Label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider dark:text-zinc-400">Installment Schedule</Label>
+                                                <div className="rounded-lg border border-slate-200 dark:border-zinc-800 overflow-hidden">
+                                                    <div className="grid grid-cols-5 gap-2 bg-slate-50 px-3 py-2 text-[10px] font-bold uppercase text-slate-500 dark:bg-zinc-900 dark:text-zinc-400">
+                                                        <div>#</div><div>Dollar</div><div>PKR</div><div>Rate</div><div>Pay Date</div>
+                                                    </div>
+                                                    {formData.installments.map((it: any, i: number) => (
+                                                        <div key={i} className="grid grid-cols-5 gap-2 px-3 py-2 border-t border-slate-100 dark:border-zinc-800 items-center">
+                                                            <div className="text-xs font-semibold text-slate-600 dark:text-zinc-400">{i + 1}</div>
+                                                            <Input value={it.dollar ?? ""} onChange={(e) => handleListChange("installments", i, "dollar", e.target.value)} className="h-9 text-xs" />
+                                                            <Input value={it.pkr ?? ""} onChange={(e) => handleListChange("installments", i, "pkr", e.target.value)} className="h-9 text-xs" />
+                                                            <Input value={it.dollarRate ?? ""} onChange={(e) => handleListChange("installments", i, "dollarRate", e.target.value)} className="h-9 text-xs" />
+                                                            <Input type="date" value={String(it.payDate ?? "").slice(0, 10)} onChange={(e) => handleListChange("installments", i, "payDate", e.target.value)} className="h-9 text-xs" />
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            </div>
+                                        )}
+                                        {Array.isArray(formData?.partialReceipts) && formData.partialReceipts.length > 0 && (
+                                            <div className="space-y-2">
+                                                <Label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider dark:text-zinc-400">Received Installments (Partial Receipts)</Label>
+                                                <div className="rounded-lg border border-slate-200 dark:border-zinc-800 overflow-hidden">
+                                                    <div className="grid grid-cols-6 gap-2 bg-slate-50 px-3 py-2 text-[10px] font-bold uppercase text-slate-500 dark:bg-zinc-900 dark:text-zinc-400">
+                                                        <div>Date</div><div>Amount $</div><div>PKR</div><div>Rate</div><div>Method</div><div>Reference</div>
+                                                    </div>
+                                                    {formData.partialReceipts.map((r: any, i: number) => (
+                                                        <div key={r.id || i} className="grid grid-cols-6 gap-2 px-3 py-2 border-t border-slate-100 dark:border-zinc-800 items-center">
+                                                            <Input type="date" value={String(r.receiptDate ?? "").slice(0, 10)} onChange={(e) => handleListChange("partialReceipts", i, "receiptDate", e.target.value)} className="h-9 text-xs" />
+                                                            <Input value={r.amountUsd ?? ""} onChange={(e) => handleListChange("partialReceipts", i, "amountUsd", e.target.value)} className="h-9 text-xs" />
+                                                            <Input value={r.amountPkr ?? ""} onChange={(e) => handleListChange("partialReceipts", i, "amountPkr", e.target.value)} className="h-9 text-xs" />
+                                                            <Input value={r.dollarRate ?? ""} onChange={(e) => handleListChange("partialReceipts", i, "dollarRate", e.target.value)} className="h-9 text-xs" />
+                                                            <select value={r.method ?? ""} onChange={(e) => handleListChange("partialReceipts", i, "method", e.target.value)}
+                                                                className="h-9 rounded-md border border-slate-200 bg-white px-2 text-xs dark:bg-zinc-900 dark:border-zinc-800 dark:text-zinc-300">
+                                                                {Array.from(new Set([r.method, "Customer Paid", "Extra Discount Paid", "Cash Received", "Online Paid"].filter(Boolean))).map((m: any) => (
+                                                                    <option key={m} value={m}>{m}</option>
+                                                                ))}
+                                                            </select>
+                                                            <div className="text-[11px] text-slate-500 truncate dark:text-zinc-400" title={r.reference || ""}>{r.reference || "-"}</div>
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            </div>
+                                        )}
+                                    </div>
+                                ) : null}
+
                                 {/* Comment / Notes */}
                                 <div className="mt-8 space-y-2">
                                     <Label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider dark:text-zinc-400">Notes / Reason</Label>
@@ -2007,14 +2111,8 @@ export default function SuperHODDashboard() {
                                     >
                                         Close
                                     </Button>
-                                    <Button
-                                        onClick={handleSave}
-                                        disabled={updateMutation.isPending}
-                                        className="h-11 px-8 text-xs font-bold bg-slate-800 hover:bg-slate-900 text-white shadow-lg shadow-slate-100 rounded-xl transition-all"
-                                    >
-                                        {updateMutation.isPending ? "Saving..." : "Save Changes"}
-                                    </Button>
-                                    <div className="w-px h-8 bg-slate-100 mx-1 self-center dark:bg-zinc-900" />
+                                    {/* No separate Save: "Approve Update" saves every edited field
+                                        (amounts, IDs, payment status, notes) and then approves. */}
                                     <Button
                                         onClick={() => rejectMutation.mutate()}
                                         disabled={approveMutation.isPending || rejectMutation.isPending}
@@ -2029,7 +2127,7 @@ export default function SuperHODDashboard() {
                                         className="h-11 px-10 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow-lg shadow-emerald-100 rounded-xl transition-all"
                                     >
                                         <Check className="h-4 w-4 mr-2" />
-                                        {approveMutation.isPending ? "Approving..." : "Approve Update"}
+                                        {approveMutation.isPending ? "Saving & Approving..." : "Approve & Update"}
                                     </Button>
                                 </div>
                             </div>

@@ -67,6 +67,11 @@ export function MyQuotationsWidget() {
       const res = await apiRequest("GET", "/api/sales/quotations/my-summary");
       return res.json();
     },
+    // A HOD rejection (dashboard or Quotation Report) should show up in the
+    // Rejected tab without a manual reload.
+    refetchOnMount: "always",
+    refetchOnWindowFocus: true,
+    refetchInterval: 30000,
   });
 
   const confirmMutation = useMutation({
@@ -228,6 +233,12 @@ export function MyQuotationsWidget() {
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className="text-rose-600 dark:text-rose-400">{item.statusComment}</span>
                         <button
+                          onClick={() => setViewQuotationId(item.id)}
+                          className="bg-slate-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-slate-700 transition-all shrink-0"
+                        >
+                          View
+                        </button>
+                        <button
                           onClick={() => resubmitMutation.mutate(item.id)}
                           disabled={resubmitMutation.isPending}
                           className="bg-amber-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-amber-700 transition-all disabled:opacity-50 shrink-0"
@@ -253,7 +264,13 @@ export function MyQuotationsWidget() {
                         </button>
                       </div>
                     ) : activeTab === "pendingRejected" && !item.isConfirmed ? (
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <button
+                          onClick={() => setViewQuotationId(item.id)}
+                          className="bg-slate-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-slate-700 transition-all shrink-0"
+                        >
+                          View
+                        </button>
                         <button
                           onClick={() => confirmMutation.mutate(item.id)}
                           disabled={confirmMutation.isPending}
@@ -333,7 +350,15 @@ export function MyQuotationsWidget() {
                         )}
                       </div>
                     ) : (
-                      <span className="text-slate-600 dark:text-zinc-300">{item.statusComment}</span>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-slate-600 dark:text-zinc-300">{item.statusComment}</span>
+                        <button
+                          onClick={() => setViewQuotationId(item.id)}
+                          className="bg-slate-600 text-white text-xs px-3 py-1.5 rounded-md font-medium hover:bg-slate-700 transition-all shrink-0"
+                        >
+                          View
+                        </button>
+                      </div>
                     )}
                   </td>
                 </tr>

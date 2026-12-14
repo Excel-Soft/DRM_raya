@@ -10,6 +10,7 @@ import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
 import { PromotionBannerWidget } from "@/components/promotion-banner-widget";
 import { LeadSourceSelect } from "@/components/lead-source-select";
+import { LeadImportModal } from "@/components/lead-import-modal";
 import { buildSalesCustomerBody, validateMinimalAddCustomer } from "@/lib/minimal-add-customer";
 import { 
   Users, 
@@ -129,64 +130,7 @@ export default function LeadExecutiveDashboard() {
   const [nextFollowUpDate, setNextFollowUpDate] = useState("");
   const [primaryGoal, setPrimaryGoal] = useState("");
 
-  const [uploadFile, setUploadFile] = useState<File | null>(null);
-  const [uploadSource, setUploadSource] = useState<string>("");
-  const [isUploadingExcel, setIsUploadingExcel] = useState(false);
 
-  const handleExcelUpload = async () => {
-    if (!uploadFile) {
-      toast({ title: "Error", description: "Please select an Excel file to upload.", variant: "destructive" });
-      return;
-    }
-    setIsUploadingExcel(true);
-    try {
-      // Step 1: preview the file through the real import pipeline (parses,
-      // auto-maps columns, and runs duplicate detection against existing leads).
-      const formData = new FormData();
-      formData.append("file", uploadFile);
-      const previewRes = await apiRequest("POST", "/api/leads/import/preview", formData);
-      const preview = await parseJsonResponse<any>(previewRes);
-      if (!previewRes.ok) throw new Error(extractApiError(preview, previewRes.status));
-
-      const rowsToCommit = (preview.rows || [])
-        .filter((r: any) => r.valid && !r.duplicate)
-        .map((r: any) => ({
-          rowNumber: r.rowNumber,
-          ...r.data,
-          source: r.data?.source || uploadSource || undefined,
-        }));
-
-      if (rowsToCommit.length === 0) {
-        toast({
-          title: "Nothing to import",
-          description: `${preview.counts?.duplicates || 0} duplicate(s) and ${preview.counts?.invalid || 0} invalid row(s) found. No new leads were added.`,
-          variant: "destructive",
-        });
-        return;
-      }
-
-      // Step 2: commit the valid, non-duplicate rows as real leads.
-      const commitRes = await apiRequest("POST", "/api/leads/import/commit", {
-        fileName: uploadFile.name,
-        rows: rowsToCommit,
-      });
-      const commitResult = await parseJsonResponse<any>(commitRes);
-      if (!commitRes.ok) throw new Error(extractApiError(commitResult, commitRes.status));
-
-      toast({
-        title: "Success",
-        description: `Imported ${commitResult.inserted} lead(s). Skipped ${commitResult.skippedDuplicates} duplicate(s), ${commitResult.invalid} invalid row(s).`,
-      });
-      queryClient.invalidateQueries({ queryKey: ["/api/customers?pageSize=1000"] });
-      setShowUploadModal(false);
-      setUploadFile(null);
-      setUploadSource("");
-    } catch (err: any) {
-      toast({ title: "Error", description: err.message || "Failed to upload leads.", variant: "destructive" });
-    } finally {
-      setIsUploadingExcel(false);
-    }
-  };
 
   const [hasStartedCheck, setHasStartedCheck] = useState(false);
 
@@ -1303,40 +1247,14 @@ export default function LeadExecutiveDashboard() {
 
           </div>
     
-    {/* ---- UPLOAD EXCEL MODAL ---- */}
-    {showUploadModal && (
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onClick={() => setShowUploadModal(false)}>
-        <div className="bg-white rounded-xl shadow-2xl w-full max-w-md mx-4 overflow-hidden dark:bg-zinc-900" onClick={e => e.stopPropagation()}>
-          <div className="flex items-center justify-between px-6 py-4 border-b">
-            <h2 className="text-[15px] font-bold text-slate-800 dark:text-zinc-100">Upload Excel File</h2>
-            <button type="button" onClick={() => setShowUploadModal(false)} className="text-slate-400 hover:text-slate-700 transition-colors">
-              <X className="w-5 h-5" />
-            </button>
-          </div>
-          <div className="px-6 py-6 space-y-5">
-            <div className="space-y-2">
-              <label className="text-[13px] font-bold text-slate-700 dark:text-zinc-400">Source</label>
-              <LeadSourceSelect value={uploadSource} onChange={setUploadSource} />
-            </div>
-            <div className="space-y-2">
-              <label className="text-[13px] font-bold text-slate-700 dark:text-zinc-400">File</label>
-              <input
-                type="file"
-                accept=".xlsx,.xls,.csv"
-                onChange={(e) => setUploadFile(e.target.files?.[0] || null)}
-                className="block w-full text-sm text-slate-500 file:mr-4 file:py-2 file:px-4 file:rounded file:border file:border-slate-300 file:text-sm file:font-bold file:bg-white file:text-slate-700 hover:file:bg-slate-50 dark:file:bg-zinc-800 dark:file:text-zinc-300 border border-slate-200 rounded-lg cursor-pointer dark:text-zinc-400 dark:border-zinc-800"
-              />
-            </div>
-          </div>
-          <div className="flex items-center justify-end gap-3 px-6 py-4 border-t bg-slate-50 dark:bg-zinc-900">
-            <Button variant="outline" onClick={() => setShowUploadModal(false)} className="h-10 px-6 font-bold text-slate-600 border-slate-300 dark:text-zinc-300 dark:border-zinc-800">Close</Button>
-            <Button onClick={handleExcelUpload} disabled={isUploadingExcel} className="h-10 px-6 bg-[#008d4c] hover:bg-[#00733e] text-white font-bold border-none">
-              {isUploadingExcel ? "Uploading..." : "Save"}
-            </Button>
-          </div>
-        </div>
-      </div>
-    )}
+    {/* ---- UPLOAD EXCEL MODAL (progress + result) ---- */}
+    <LeadImportModal
+      open={showUploadModal}
+      onClose={() => setShowUploadModal(false)}
+      onImported={() => {
+        queryClient.invalidateQueries({ queryKey: ["/api/customers?pageSize=1000"] });
+      }}
+    />
       {/* ---- FOLLOW UP ACTION MODAL ---- */}
       {activeFollowUpLead && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onClick={() => setActiveFollowUpLead(null)}>

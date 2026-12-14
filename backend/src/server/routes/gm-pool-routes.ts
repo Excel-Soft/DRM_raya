@@ -545,6 +545,22 @@ export function registerGmPoolRoutes(app: Express) {
     notes: z.string().optional(),
     paymentStatus: z.string().optional(),
     accountType: z.string().optional(),
+    // Partial GM: full replacement of the installment schedule (each item keeps its
+    // other keys, e.g. legacyId/createdAt) and edits to existing received installments.
+    installments: z.array(z.object({
+      dollar: z.coerce.number(),
+      pkr: z.coerce.number().optional(),
+      payDate: z.string().optional(),
+      dollarRate: z.coerce.number().optional(),
+    }).passthrough()).max(60).optional(),
+    receipts: z.array(z.object({
+      id: z.string().min(1),
+      amountUsd: z.coerce.number().optional(),
+      amountPkr: z.coerce.number().optional(),
+      dollarRate: z.coerce.number().optional(),
+      receiptDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      method: z.string().max(100).optional(),
+    }).strict()).max(60).optional(),
   }).strict();
 
   const updateSchema = z.object({
@@ -830,6 +846,15 @@ export function registerGmPoolRoutes(app: Express) {
               ) - COALESCE(pr.paid, 0)
             ) <= 0.009
           ) AS "fullyPaid",
+          -- Outstanding installment balance (same target as fullyPaid) — drives the
+          -- LOAN GM "Pending Loan Installment" tab.
+          GREATEST(
+            GREATEST(
+              COALESCE(customer_dollar, amount_usd, 0),
+              (SELECT COALESCE(SUM((elem->>'dollar')::numeric), 0) FROM jsonb_array_elements(COALESCE(installments, '[]'::jsonb)) elem)
+            ) - COALESCE(pr.paid, 0),
+            0
+          ) AS "remainingUsd",
           COALESCE(pr.paid, 0) AS "partialPaidAmount"
         FROM drm.gm_entries
         LEFT JOIN (
@@ -2228,24 +2253,54 @@ export function registerGmPoolRoutes(app: Express) {
       if (updates.extraDiscountHod !== undefined) { fields.push(`extra_discount_hod = $${paramIdx++}`); values.push(updates.extraDiscountHod); }
       if (updates.notes !== undefined) { fields.push(`notes = $${paramIdx++}`); values.push(updates.notes); }
       if (updates.paymentStatus !== undefined) { fields.push(`payment_status = $${paramIdx++}`); values.push(updates.paymentStatus); }
-      if (fields.length === 0) return res.json({ success: true, message: "No changes applied" });
+      if (updates.installments !== undefined) { fields.push(`installments = $${paramIdx++}::jsonb`); values.push(JSON.stringify(updates.installments)); }
+      const receipts = updates.receipts ?? [];
+      if (fields.length === 0 && receipts.length === 0) return res.json({ success: true, message: "No changes applied" });
       fields.push("updated_at = NOW()");
       values.push(id);
-      const result = await pool.query(
-        `UPDATE drm.gm_entries SET ${fields.join(", ")}
-          WHERE id = $${paramIdx}
-            AND COALESCE(is_deleted, false) = false
-            AND (
-              approval_status = 'pending_super_hod'
-              OR update_request_status = 'pending_super_hod'
-            )
-          RETURNING *`,
-        values
-      );
-      if (!result.rowCount) {
-        return res.status(404).json({
-          error: "GM entry not found or not awaiting Super HOD review (approval or update request)",
-        });
+      const client = await pool.connect();
+      let result: any;
+      try {
+        await client.query("BEGIN");
+        result = await client.query(
+          `UPDATE drm.gm_entries SET ${fields.join(", ")}
+            WHERE id = $${paramIdx}
+              AND COALESCE(is_deleted, false) = false
+              AND (
+                approval_status = 'pending_super_hod'
+                OR update_request_status = 'pending_super_hod'
+              )
+            RETURNING *`,
+          values
+        );
+        if (!result.rowCount) {
+          await client.query("ROLLBACK");
+          return res.status(404).json({
+            error: "GM entry not found or not awaiting Super HOD review (approval or update request)",
+          });
+        }
+        for (const r of receipts) {
+          const upd = await client.query(
+            `UPDATE drm.gm_partial_receipts
+                SET amount_usd   = coalesce($3, amount_usd),
+                    amount_pkr   = coalesce($4, amount_pkr),
+                    dollar_rate  = coalesce($5, dollar_rate),
+                    receipt_date = coalesce($6::date::timestamp, receipt_date),
+                    method       = coalesce($7, method)
+              WHERE id = $1 AND gm_id = $2`,
+            [r.id, String(id), r.amountUsd ?? null, r.amountPkr ?? null, r.dollarRate ?? null, r.receiptDate ?? null, r.method ?? null],
+          );
+          if (!upd.rowCount) {
+            await client.query("ROLLBACK");
+            return res.status(400).json({ error: "Installment receipt not found for this GM" });
+          }
+        }
+        await client.query("COMMIT");
+      } catch (e) {
+        await client.query("ROLLBACK").catch(() => {});
+        throw e;
+      } finally {
+        client.release();
       }
       res.json({ success: true, message: "Entry updated by Super HOD", data: result.rows[0] });
     } catch (err) {

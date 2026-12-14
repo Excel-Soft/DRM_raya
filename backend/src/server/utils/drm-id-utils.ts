@@ -139,6 +139,9 @@ export interface ResolveDrmIdParams {
     email?: string | null;
     phone?: string | null;
     country?: string | null;
+    /** Skip the drm.customers lookup when the caller already verified no customer matches
+     *  (bulk lead import) -- that lookup is a full table scan per call. */
+    skipCustomerLookup?: boolean;
 }
 
 /**
@@ -183,7 +186,7 @@ export async function resolveOrCreateCanonicalDrmId(
     // order (customer > temp contact > GM entry) so behavior is unchanged.
     const wantsLookup = company || email || phone;
     const [cMatch, tMatch, gMatch] = await Promise.all([
-        wantsLookup
+        wantsLookup && !params.skipCustomerLookup
             ? executor.query(
                 `SELECT drm_id, id FROM drm.customers
                   WHERE drm_id IS NOT NULL AND drm_id <> '' AND (

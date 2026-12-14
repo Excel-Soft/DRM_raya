@@ -26,6 +26,8 @@ interface InvoiceReceiptProps {
             price: number;
             quantity: number;
             total: number;
+            startYear?: number | string | null;
+            endYear?: number | string | null;
         }>;
         subTotalUsd: number;
         subTotalPkr: number;
@@ -46,6 +48,66 @@ const stripAlibabaSuffix = (text: string | null | undefined): string => {
         .trim();
 };
 
+/** Domain / hosting / SSL / VPS lines carry a service period. */
+const isPeriodItem = (item: { name?: string; detail?: string }) =>
+    /\b(domain|hosting|ssl|vps)\b|\.(com|net|org|pk)\b/i.test(`${item.name ?? ""} ${item.detail ?? ""}`);
+
+/**
+ * "From / To" of an IT service line: the item's own years, else the period the
+ * quotation / invoice form wrote into the detail -- "(2026 to 2027)" or
+ * "(18/07/2026) to (18/07/2027)". stripAlibabaSuffix removes those brackets
+ * from the detail, so without this the period never showed on the document.
+ */
+const itemPeriod = (item: { name?: string; detail?: string; startYear?: number | string | null; endYear?: number | string | null }) => {
+    if (!isPeriodItem(item)) return null;
+    if (item.startYear && item.endYear) return { from: String(item.startYear), to: String(item.endYear) };
+    const text = `${item.detail ?? ""} ${item.name ?? ""}`;
+    const dates = text.match(/(\d{1,2}[/.-]\d{1,2}[/.-]\d{4})\)?\s*(?:to|-|–)\s*\(?(\d{1,2}[/.-]\d{1,2}[/.-]\d{4})/i);
+    if (dates) return { from: dates[1], to: dates[2] };
+    const years = text.match(/\b(20\d{2})\s*(?:to|-|–)\s*(20\d{2})\b/i);
+    if (years) return { from: years[1], to: years[2] };
+    return null;
+};
+
+/**
+ * Print only the document. window.print() printed the whole page, and the fixed-position
+ * preview modal repeated on every printed page of the page behind it (a quotation came out
+ * 8 times). Copy the document + the app's styles into a hidden iframe and print that.
+ */
+function printDocumentElement(el: HTMLElement | null, title: string) {
+    if (!el) return;
+    const iframe = document.createElement("iframe");
+    iframe.setAttribute("aria-hidden", "true");
+    iframe.style.cssText = "position:fixed;right:0;bottom:0;width:0;height:0;border:0;visibility:hidden";
+    document.body.appendChild(iframe);
+    const doc = iframe.contentDocument;
+    const win = iframe.contentWindow;
+    if (!doc || !win) { iframe.remove(); window.print(); return; }
+    const styles = Array.from(document.querySelectorAll('style, link[rel="stylesheet"]')).map((n) => n.outerHTML).join("");
+    const safeTitle = title.replace(/[<>&]/g, "");
+    doc.open();
+    doc.write(`<!doctype html><html><head><meta charset="utf-8"><base href="${document.baseURI}"><title>${safeTitle}</title>${styles}
+<style>@page{margin:8mm}html,body{background:#fff!important;margin:0}.no-print{display:none!important}
+.invoice-print-container{box-shadow:none!important;border:0!important;max-width:none!important;margin:0!important}
+*{-webkit-print-color-adjust:exact;print-color-adjust:exact}</style></head><body>${el.outerHTML}</body></html>`);
+    doc.close();
+    let printed = false;
+    const go = () => {
+        if (printed) return;
+        printed = true;
+        win.focus();
+        win.print();
+        setTimeout(() => iframe.remove(), 1000);
+    };
+    // Wait for stylesheets and images (logo / QR) so the print is complete.
+    const pending = [
+        ...Array.from(doc.querySelectorAll('link[rel="stylesheet"]')).map((l) => new Promise<void>((r) => { (l as HTMLLinkElement).onload = () => r(); (l as HTMLLinkElement).onerror = () => r(); })),
+        ...Array.from(doc.images).filter((img) => !img.complete).map((img) => new Promise<void>((r) => { img.onload = () => r(); img.onerror = () => r(); })),
+    ];
+    Promise.all(pending).then(() => setTimeout(go, 50));
+    setTimeout(go, 3000); // never hang if a resource does not report back
+}
+
 const formatInvoiceNo = (invNum: string | null | undefined): string => {
     if (!invNum) return "9876";
     const str = invNum.toString().trim();
@@ -63,9 +125,10 @@ const formatInvoiceNo = (invNum: string | null | undefined): string => {
 };
 
 export function InvoiceReceipt({ invoiceData, onClose, hideButtons, documentType = "invoice" }: InvoiceReceiptProps) {
+    const printRef = React.useRef<HTMLDivElement>(null);
     const docLabel = documentType === "quotation" ? "Quotation" : "Invoice";
     return (
-        <div className="invoice-print-container bg-white p-5 max-w-3xl mx-auto shadow-lg border rounded-lg overflow-hidden font-sans dark:bg-zinc-900">
+        <div ref={printRef} className="invoice-print-container bg-white p-5 max-w-3xl mx-auto shadow-lg border rounded-lg overflow-hidden font-sans dark:bg-zinc-900">
             <div className="flex justify-between items-start mb-6 gap-4">
                 <div className="flex items-center gap-2">
                     <img
@@ -127,6 +190,14 @@ export function InvoiceReceipt({ invoiceData, onClose, hideButtons, documentType
                             <td className="py-2 px-3 border-r border-gray-600 dark:border-zinc-800">
                                 <p className="font-bold">{stripAlibabaSuffix(item.name)}</p>
                                 <p className="text-[9px] text-gray-500 leading-tight dark:text-zinc-400">{stripAlibabaSuffix(item.detail)}</p>
+                                {(() => {
+                                    const period = itemPeriod(item);
+                                    return period ? (
+                                        <p className="mt-0.5 text-[9px] font-semibold text-gray-700 dark:text-zinc-300">
+                                            From: {period.from} &nbsp; To: {period.to}
+                                        </p>
+                                    ) : null;
+                                })()}
                             </td>
                             <td className="py-2 px-3 text-center border-r border-gray-600 dark:border-zinc-800">${item.price}</td>
                             <td className="py-2 px-3 text-center border-r border-gray-600 dark:border-zinc-800">
@@ -180,7 +251,7 @@ export function InvoiceReceipt({ invoiceData, onClose, hideButtons, documentType
                 {!hideButtons && (
                     <div className="flex gap-4 mt-4 no-print">
                         <button
-                            onClick={() => window.print()}
+                            onClick={() => printDocumentElement(printRef.current, `${docLabel} ${invoiceData?.to?.name ?? ""}`.trim())}
                             className="bg-[#00a65a] text-white py-1.5 px-6 rounded-md font-bold text-xs hover:bg-[#008d4c] shadow-sm transition-all active:scale-95"
                         >
                             Print Now

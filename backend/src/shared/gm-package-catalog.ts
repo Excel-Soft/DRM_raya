@@ -50,12 +50,20 @@ export function stripQuotationDisplayLabel(label: string): string {
     .trim();
 }
 
+/**
+ * Packages matched by exact name only. "Ai" is the Alibaba Membership GM package;
+ * the separate "AI Services" products (AI Bundel, AI Desingerly, ...) start with
+ * "ai " but are invoice services, not GM packages.
+ */
+const EXACT_ONLY_GM_IDS = new Set(["ai"]);
+
 export function isGmCatalogProductName(name: string): boolean {
   const n = normalizeProductLabel(stripQuotationDisplayLabel(name));
   if (!n) return false;
   if (GM_NAME_KEYS.has(n)) return true;
   const byLen = [...GM_PACKAGE_CATALOG].sort((a, b) => b.name.length - a.name.length);
   return byLen.some((p) => {
+    if (EXACT_ONLY_GM_IDS.has(p.id)) return false;
     const pn = normalizeProductLabel(p.name);
     const pid = normalizeProductLabel(p.id);
     if (n === pn || n === pid) return true;

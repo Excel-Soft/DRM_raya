@@ -842,11 +842,18 @@ async function syncGmBvPool() {
   isSyncingGmBvPool = true;
   try {
     await pool.query(
+      // Never takes a customer out of the Service pool: syncServicePool() puts every customer
+      // with an active service-pool entry back into 'Service', so the two syncs used to flip
+      // ~2.6k GM customers back and forth on every lead-pool request, and a race between two
+      // requests left them stuck in GMBV (2026-12-12).
       `update drm.customers c
           set pool_type = 'GMBV', updated_at = now()
         where pool_type <> 'GMBV'
           and pool_type <> 'Public'
-          and exists (select 1 from gm_entries g where coalesce(g.is_deleted,false)=false and g.customer_id = c.id)`,
+          and pool_type <> 'Service'
+          and not exists (select 1 from drm.service_pool_entries spe where spe.customer_id = c.id and spe.status = 'active')
+          and not exists (select 1 from drm.legacy_servicepool ls where ls.customer_id = c.id)
+          and exists (select 1 from drm.gm_entries g where coalesce(g.is_deleted,false)=false and g.customer_id = c.id)`,
     );
     try {
       await ensureBvReportsSchema();
@@ -855,6 +862,9 @@ async function syncGmBvPool() {
             set pool_type = 'GMBV', updated_at = now()
           where pool_type <> 'GMBV'
             and pool_type <> 'Public'
+            and pool_type <> 'Service'
+            and not exists (select 1 from drm.service_pool_entries spe where spe.customer_id = c.id and spe.status = 'active')
+            and not exists (select 1 from drm.legacy_servicepool ls where ls.customer_id = c.id)
             and exists (select 1 from bv_reports br where br.customer_id = c.id)`,
       );
     } catch (err: any) {
@@ -1201,7 +1211,14 @@ export function registerSalesRoutes(app: Express) {
           i.invoice_number as "invoiceNumber",
           i.customer_name as "client",
           'Manual Invoice' as "serviceTitle",
-          i.total as "grandTotal",
+          -- New-app invoices store total in USD (after discount); the pool shows PKR
+          -- (same rule as resolveInvoiceTotalPkr). Old-DRM LEG-* / PKR invoices are already PKR.
+          CASE
+            WHEN i.invoice_number ILIKE 'LEG-%' OR upper(coalesce(i.currency, '')) = 'PKR' THEN i.total
+            ELSE coalesce(
+              (SELECT round(q.pkr_total) FROM drm.quotations q WHERE q.id = i.quotation_id AND q.pkr_total IS NOT NULL),
+              round(coalesce(i.total, 0) * coalesce(nullif(i.dollar_rate, 0), 280)))
+          END as "grandTotal",
           -- drm.invoices uses its own status vocabulary (Pending -> Sent ->
           -- Paid, or Rejected/Cancelled), not the product_posting_invoices
           -- one (PENDING_HOD/PENDING_ACCOUNT/APPROVED/REJECTED) the frontend
@@ -4929,6 +4946,9 @@ export function registerSalesRoutes(app: Express) {
       if (rawCompany.includes("•")) rawCompany = rawCompany.split("•")[0].trim();
       if (rawCompany.includes("·")) rawCompany = rawCompany.split("·")[0].trim();
       const normalizedCompany = rawCompany;
+      // Letters/digits only (min 3) — matches names that differ only by spaces/punctuation.
+      const compactCompanyRaw = String(rawCompany || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+      const compactCompany = compactCompanyRaw.length >= 3 ? compactCompanyRaw : "";
       const normalizedEmail = typeof email === "string" ? email.trim() : "";
       const normalizedPhone = typeof phone === "string" ? phone.trim() : "";
 
@@ -4937,13 +4957,15 @@ export function registerSalesRoutes(app: Express) {
         with latest_follow as (
           select distinct on (f.customer_id)
             f.customer_id,
-            f.date_time,
+            -- When the follow-up was ADDED (created_at), not its next scheduled date
+            -- (date_time). Old-DRM rows carry the original follow-up time in created_at.
+            f.created_at as date_time,
             f.notes,
             f.status,
             coalesce(f.assigned_to, f.created_by) as actor_user_id
           from drm.follow_ups f
           where coalesce(f.is_deleted, false) = false
-          order by f.customer_id, f.date_time desc nulls last, f.created_at desc
+          order by f.customer_id, f.created_at desc nulls last
         )
         select
           c.id,
@@ -4963,7 +4985,8 @@ export function registerSalesRoutes(app: Express) {
           case
             when $2 <> '' and c.email ilike ('%' || $2 || '%') then 'email'
             when $3 <> '' and c.phone ilike ('%' || $3 || '%') then 'phone'
-            when $1 <> '' and (c.company_name ilike ('%' || $1 || '%') or c.drm_id ilike ('%' || $1 || '%')) then 'company'
+            when $1 <> '' and (c.company_name ilike ('%' || $1 || '%') or c.drm_id ilike ('%' || $1 || '%')
+                               or ($4 <> '' and regexp_replace(lower(c.company_name), '[^a-z0-9]', '', 'g') like ('%' || $4 || '%'))) then 'company'
             else 'company'
           end as "matchType"
         from drm.customers c
@@ -4975,13 +4998,16 @@ export function registerSalesRoutes(app: Express) {
           and
           (
             ($1 <> '' and (c.company_name ilike ('%' || $1 || '%') or c.drm_id ilike ('%' || $1 || '%')))
+            -- Spaces/punctuation ignored, like Add Customer's "already exists" check:
+            -- "Exportseas" finds "Export seas".
+            or ($4 <> '' and regexp_replace(lower(c.company_name), '[^a-z0-9]', '', 'g') like ('%' || $4 || '%'))
             or ($2 <> '' and c.email ilike ('%' || $2 || '%'))
             or ($3 <> '' and c.phone ilike ('%' || $3 || '%'))
           )
         order by c.created_at desc
         limit 20
         `,
-        [normalizedCompany, normalizedEmail, normalizedPhone],
+        [normalizedCompany, normalizedEmail, normalizedPhone, compactCompany],
       );
 
       // Like the old DRM duplication check, search every lead (not just the caller's own) so a
