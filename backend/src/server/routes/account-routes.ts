@@ -5647,16 +5647,14 @@ export function registerAccountRoutes(app: Express) {
             COALESCE(SUM(amount_pkr) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid') AND coalesce(is_loan,0) <> 0), 0) as client_loanfirst_amount,
             COUNT(*) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid') AND (coalesce(is_loan,0) <> 0) = false AND coalesce(is_partial_payment,0) <> 0) as client_partial_count,
             COALESCE(SUM(amount_pkr) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid') AND (coalesce(is_loan,0) <> 0) = false AND coalesce(is_partial_payment,0) <> 0), 0) as client_partial_amount
-          -- Customer Paid: the customer paid Alibaba the package price, not us — only its extra
-          -- discount (PKR) is our money, and only once that extra discount is marked paid
-          -- (old DRM cash_in_hand: Customer Paid -> extra_pkr_discount). Unpaid ones are left out.
+          -- Customer Paid: the customer paid Alibaba directly and its extra discount is paid by
+          -- us to Alibaba (ab_payments) — no money reached us, so it is not Client Payment.
           FROM (
             SELECT g.id, g.status, g.payment_status, g.is_loan, g.is_partial_payment, g.is_deleted,
                    g.created_at, g.account_manager_approved_at,
                    CASE WHEN g.payment_status = 'Customer Paid' THEN coalesce(g.extra_discount_pkr, 0) ELSE g.amount_pkr END AS amount_pkr
               FROM drm.gm_entries g
              WHERE g.payment_status IS DISTINCT FROM 'Customer Paid'
-                OR (coalesce(g.extra_discount_pkr, 0) > 0 AND EXISTS (SELECT 1 FROM drm.ab_payments ap WHERE ap.gm_drm_id = g.drm_id AND coalesce(ap.is_deleted, false) = false AND ap.status = 'paid'))
           ) gm_entries
           WHERE coalesce(is_deleted, false) = false ${dateWhere.replace(/created_at/g, "coalesce(account_manager_approved_at, created_at)")} ${NOT_LEGACY('gm_entries', 'gm_entries.id')}
         ),
@@ -6299,9 +6297,8 @@ export function registerAccountRoutes(app: Express) {
                      coalesce(account_manager_approved_at, created_at) AS created_at
               FROM drm.gm_entries g
               WHERE coalesce(is_deleted,false)=false AND status IN ('Approved', 'Completed')
-                -- Customer Paid: only its extra discount, once paid (see client_stats)
-                AND (g.payment_status IS DISTINCT FROM 'Customer Paid'
-                     OR (coalesce(g.extra_discount_pkr, 0) > 0 AND EXISTS (SELECT 1 FROM drm.ab_payments ap WHERE ap.gm_drm_id = g.drm_id AND coalesce(ap.is_deleted, false) = false AND ap.status = 'paid')))
+                -- Customer Paid is not Client Payment (see client_stats)
+                AND g.payment_status IS DISTINCT FROM 'Customer Paid'
                 AND payment_status IN ('Cash Received','Online Paid','Customer Paid')
                 ${extra}
                 ${range("coalesce(account_manager_approved_at, created_at)")}
