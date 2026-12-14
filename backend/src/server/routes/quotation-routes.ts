@@ -1260,9 +1260,12 @@ export function registerQuotationRoutes(app: Express) {
           [req.params.id, req.user.userId, reason],
         );
       } else {
+        // Pending = send back to the salesperson: clear the HOD decision AND the submit
+        // (confirmed_at), so it sits in the user's Pending tab to edit / resubmit and does
+        // not reappear in the HOD dashboard queue (which lists confirmed + undecided).
         updated = await pool.query<QuotationRow>(
           `update quotations set hod_status = null, hod_reviewed_by = null, hod_reviewed_at = null, hod_comment = null,
-                  confirmed_at = coalesce(confirmed_at, now()), updated_at = now()
+                  confirmed_at = null, updated_at = now()
             where id = $1 and converted_invoice_id is null and converted_gm_id is null and converted_at is null
             returning *`,
           [req.params.id],
