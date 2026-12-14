@@ -346,6 +346,15 @@ export default function DollarSystem() {
     },
     enabled: !!installmentItem,
   });
+  // "Customer Paid" installments were paid to Alibaba by the customer directly, so the company
+  // has nothing to pay for them; only its own share (Extra Discount Paid, plus any cash / online
+  // installments the company collected) needs a Pay Alibaba action here.
+  const payableInstallments = useMemo(
+    () => ((installmentData?.receipts || []) as any[]).filter(
+      (r) => String(r.partialStatus || "").trim().toLowerCase() !== "customer paid",
+    ),
+    [installmentData],
+  );
 
   // Loan Repayment Installment modal — the customer pays the company back over
   // time (separate from Pay Alibaba, which a Loan GM pays in full upfront).
@@ -1448,7 +1457,7 @@ export default function DollarSystem() {
                   <tbody className="bg-white dark:bg-zinc-900 font-bold">
                     {installmentLoading ? (
                       <TableRowsSkeleton rows={4} cols={17} />
-                    ) : (installmentData?.receipts?.length > 0) ? installmentData.receipts.map((r: any, i: number) => (
+                    ) : (payableInstallments.length > 0) ? payableInstallments.map((r: any, i: number) => (
                       <tr key={r.id} className="border-b border-gray-50 dark:border-zinc-800 hover:bg-gray-50/50 dark:hover:bg-zinc-800">
                         <td className="p-2.5 border-r text-gray-400 text-center">{i + 1}</td>
                         <td className="p-2.5 border-r font-black text-[#00a65a] italic uppercase">{installmentItem.drmId || "-"}</td>
@@ -1526,7 +1535,7 @@ export default function DollarSystem() {
                         </td>
                       </tr>
                     )) : (
-                      <tr><td colSpan={17} className="p-5 text-center text-gray-500 font-medium italic dark:text-zinc-400">No partial payments recorded yet</td></tr>
+                      <tr><td colSpan={17} className="p-5 text-center text-gray-500 font-medium italic dark:text-zinc-400">{(installmentData?.receipts?.length > 0) ? "Nothing to pay Alibaba — the customer paid these installments directly" : "No partial payments recorded yet"}</td></tr>
                     )}
                   </tbody>
                 </table>
