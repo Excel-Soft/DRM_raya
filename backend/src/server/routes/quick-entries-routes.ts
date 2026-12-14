@@ -4,6 +4,7 @@ import { pool } from "../db";
 import { normalizeRole, isManagerialRole } from "../utils/role-utils";
 import { safePage, safePageSize } from "../utils/sql-safety";
 import { changeTaskStatus } from "./services/pms-transition.service";
+import { notifyFromSql, notifyUserIds } from "../utils/action-notify";
 
 function shortLog(method: string, path: string, status: number, ms: number) {
   console.log(`[${new Date().toISOString()}] ${method} ${path} -> ${status} (${ms}ms)`);
@@ -142,9 +143,14 @@ export function registerQuickEntriesRoutes(app: Express) {
     const start = Date.now();
     try {
       await pool.query(
-        `update drm.leave_requests set status='Approved', approved_by = $2, updated_at = now() where id = $1`,
+        // columns are approved_by_user_id / approved_at (approved_by did not exist -> this route 500'd)
+        `update drm.leave_requests set status='Approved', approved_by_user_id = $2, approved_at = now(), updated_at = now() where id = $1`,
         [req.params.id, req.user!.userId],
       );
+      void notifyFromSql(`select user_id as uid from drm.leave_requests where id::text = $1::text`, [req.params.id], {
+        actorId: req.user!.userId, message: "Your leave request was approved.", type: "SUCCESS",
+        module: "hr", entityType: "leave_request", entityId: req.params.id, targetUrl: "/hr/leave-request",
+      });
       shortLog(req.method, req.originalUrl, 200, Date.now() - start);
       return res.json({ success: true, message: "Approved" });
     } catch (error) {
@@ -159,9 +165,14 @@ export function registerQuickEntriesRoutes(app: Express) {
     try {
       const reason = (req.body?.reason as string) ?? null;
       await pool.query(
-        `update drm.leave_requests set status='Rejected', approved_by = $2, reason = coalesce($3, reason), updated_at = now() where id = $1`,
+        // columns are approved_by_user_id / rejection_reason (approved_by / reason did not exist -> this route 500'd)
+        `update drm.leave_requests set status='Rejected', approved_by_user_id = $2, approved_at = now(), rejection_reason = coalesce($3, rejection_reason), updated_at = now() where id = $1`,
         [req.params.id, req.user!.userId, reason],
       );
+      void notifyFromSql(`select user_id as uid from drm.leave_requests where id::text = $1::text`, [req.params.id], {
+        actorId: req.user!.userId, message: `Your leave request was rejected${reason ? `: ${reason}` : "."}`, type: "WARNING",
+        module: "hr", entityType: "leave_request", entityId: req.params.id, targetUrl: "/hr/leave-request",
+      });
       shortLog(req.method, req.originalUrl, 200, Date.now() - start);
       return res.json({ success: true, message: "Rejected" });
     } catch (error) {
@@ -262,6 +273,10 @@ export function registerQuickEntriesRoutes(app: Express) {
         `update drm.overtime_records set status='Approved', reviewed_by_user_id=$2, reviewed_at=now(), updated_at=now() where id=$1`,
         [req.params.id, req.user!.userId],
       );
+      void notifyFromSql(`select user_id as uid from drm.overtime_records where id::text = $1::text`, [req.params.id], {
+        actorId: req.user!.userId, message: "Your overtime record was approved.", type: "SUCCESS",
+        module: "hr", entityType: "overtime_record", entityId: req.params.id, targetUrl: "/hr/overtime",
+      });
       shortLog(req.method, req.originalUrl, 200, Date.now() - start);
       return res.json({ success: true, message: "Approved" });
     } catch (error) {
@@ -278,6 +293,10 @@ export function registerQuickEntriesRoutes(app: Express) {
         `update drm.overtime_records set status='Rejected', rejection_reason=$2, reviewed_by_user_id=$3, reviewed_at=now(), updated_at=now() where id=$1`,
         [req.params.id, reason, req.user!.userId],
       );
+      void notifyFromSql(`select user_id as uid from drm.overtime_records where id::text = $1::text`, [req.params.id], {
+        actorId: req.user!.userId, message: `Your overtime record was rejected${reason ? `: ${reason}` : "."}`, type: "WARNING",
+        module: "hr", entityType: "overtime_record", entityId: req.params.id, targetUrl: "/hr/overtime",
+      });
       shortLog(req.method, req.originalUrl, 200, Date.now() - start);
       return res.json({ success: true, message: "Rejected" });
     } catch (error) {

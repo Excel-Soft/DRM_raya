@@ -9,6 +9,7 @@ import { requireActionPermission } from "./middleware/action-permission";
 import { ActivityLogService } from "./services/activity-service";
 import { z } from "zod";
 import { DEPARTMENT_TEAM_ROLES, listDepartmentTeamIds } from "../middleware/penalty-permission";
+import { notifyFromSql, notifyUserIds } from "../utils/action-notify";
 
 const loanRejectSchema = z.object({ reason: z.string().trim().max(2000).optional() }).strict();
 // Old DRM "Pay Loan" form: Remaning (editable), Pay, Status (Pending/Complete).
@@ -376,6 +377,16 @@ export function registerLoanRoutes(app: Express) {
         details: `Manager-approved by role ${normalizeRole(callerRole(req))}`,
       });
 
+      {
+      const loanAmt = Number((record as any).amount) || 0;
+      const loanWhat = loanAmt ? `loan request of Rs ${Math.round(loanAmt).toLocaleString()}` : "loan request";
+      void notifyUserIds([(record as any).userId], {
+        actorId: req.user.userId,
+        message: `Your ${loanWhat} was approved by your manager and sent to HOD.`,
+        type: "SUCCESS", module: "hr", entityType: "loan_request", entityId: req.params.id, targetUrl: "/hr/loan",
+      });
+      }
+
       res.json(record);
     } catch (error) {
       console.error("Error approving loan request (manager):", error);
@@ -419,6 +430,16 @@ export function registerLoanRoutes(app: Express) {
         resourceId: req.params.id,
         details: `HOD-approved by role ${normalizeRole(callerRole(req))}`,
       });
+
+      {
+      const loanAmt = Number((record as any).amount) || 0;
+      const loanWhat = loanAmt ? `loan request of Rs ${Math.round(loanAmt).toLocaleString()}` : "loan request";
+      void notifyUserIds([(record as any).userId], {
+        actorId: req.user.userId,
+        message: `Your ${loanWhat} was approved by HOD.`,
+        type: "SUCCESS", module: "hr", entityType: "loan_request", entityId: req.params.id, targetUrl: "/hr/loan",
+      });
+      }
 
       res.json(record);
     } catch (error) {
@@ -467,6 +488,16 @@ export function registerLoanRoutes(app: Express) {
         details: `Rejected by role ${normalizeRole(callerRole(req))}`,
       });
 
+      {
+      const loanAmt = Number((record as any).amount) || 0;
+      const loanWhat = loanAmt ? `loan request of Rs ${Math.round(loanAmt).toLocaleString()}` : "loan request";
+      void notifyUserIds([(record as any).userId], {
+        actorId: req.user.userId,
+        message: `Your ${loanWhat} was rejected${reason ? `: ${reason}` : "."}`,
+        type: "WARNING", module: "hr", entityType: "loan_request", entityId: req.params.id, targetUrl: "/hr/loan",
+      });
+      }
+
       res.json(record);
     } catch (error) {
       console.error("Error rejecting loan request:", error);
@@ -500,6 +531,16 @@ export function registerLoanRoutes(app: Express) {
         resourceId: req.params.id,
         details: `Marked completed by admin`,
       });
+
+      {
+      const loanAmt = Number((record as any).amount) || 0;
+      const loanWhat = loanAmt ? `loan request of Rs ${Math.round(loanAmt).toLocaleString()}` : "loan request";
+      void notifyUserIds([(record as any).userId], {
+        actorId: req.user.userId,
+        message: `Your loan${loanAmt ? ` of Rs ${Math.round(loanAmt).toLocaleString()}` : ""} is marked completed.`,
+        type: "SUCCESS", module: "hr", entityType: "loan_request", entityId: req.params.id, targetUrl: "/hr/loan",
+      });
+      }
 
       res.json(record);
     } catch (error) {
@@ -582,6 +623,14 @@ export function registerLoanRoutes(app: Express) {
         resourceType: "loan_request",
         resourceId: req.params.id,
         details: `Installment amount: ${paymentAmount}, new remaining: ${newRemaining}, status: ${newStatus}`,
+      });
+
+      void notifyUserIds([loan.userId], {
+        actorId: req.user.userId,
+        message: newStatus === "Completed"
+          ? `Loan installment${paymentAmount > 0 ? ` of Rs ${Math.round(paymentAmount).toLocaleString()}` : ""} recorded. Your loan is now fully paid.`
+          : `Loan installment of Rs ${Math.round(paymentAmount).toLocaleString()} recorded. Remaining: Rs ${Math.round(newRemaining).toLocaleString()}.`,
+        type: "INFO", module: "hr", entityType: "loan_request", entityId: req.params.id, targetUrl: "/hr/loan",
       });
 
       res.json(record);

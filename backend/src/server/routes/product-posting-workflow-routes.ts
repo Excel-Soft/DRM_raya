@@ -4,6 +4,8 @@ import path from "path";
 import fs from "fs";
 import { pool } from "../db";
 import { NotificationService } from "./services/notification-service";
+import { notifyProjectCreated, notifyRoles, notifyUserIds } from "../utils/action-notify";
+import { notifyTaskParties } from "./services/pms-transition.service";
 import { projectsRepository } from "../repositories/projects.repository";
 import { tasksRepository } from "../repositories/tasks.repository";
 import { taskStatusHistoryRepository } from "../repositories/task-status-history.repository";
@@ -242,6 +244,13 @@ router.post("/manager/links/send-to-qa", async (req: any, res: any) => {
             [linkIds],
         );
         invalidatePpLegacyCache("pp-links-summary");
+        if (result.rowCount) {
+            void notifyRoles(["qa_manager"], {
+                actorId: req.user.userId,
+                message: `${result.rowCount} Product Posting link(s) were sent to QA for review.`,
+                module: "pms", entityType: "task_link", targetUrl: "/pms",
+            });
+        }
         res.json({ success: true, sent: result.rowCount });
     } catch (error) {
         console.error("Error sending links to QA:", error);
@@ -269,6 +278,11 @@ router.post("/manager/links/:id/resubmit", async (req: any, res: any) => {
         );
         if (result.rowCount === 0) return res.status(404).json({ error: "Rejected link not found" });
         invalidatePpLegacyCache("pp-links-summary");
+        void notifyRoles(["qa_manager"], {
+            actorId: req.user.userId,
+            message: "A rejected Product Posting link was corrected and resubmitted to QA.",
+            module: "pms", entityType: "task_link", entityId: String(req.params.id), targetUrl: "/pms",
+        });
         res.json({ success: true });
     } catch (error) {
         console.error("Error resubmitting link:", error);
@@ -400,7 +414,16 @@ router.post("/:id/hod-approve", async (req: any, res: any) => {
              WHERE id = $1 RETURNING *`,
             [id, userId || null]
         );
-        
+
+        if (rows[0]?.sales_exec_id) {
+            void notifyUserIds([rows[0].sales_exec_id], {
+                actorId: userId || null,
+                type: "SUCCESS",
+                message: `Your product posting invoice for ${rows[0].company_name || "the company"} was approved by HOD and sent to Accounts.`,
+                module: "product_posting", entityType: "product_posting_invoice", entityId: String(id),
+                targetUrl: "/product-posting/invoices",
+            });
+        }
         return res.json({ success: true, data: rows[0] });
     } catch (error) {
         console.error("Error in hod-approve:", error);
@@ -500,12 +523,12 @@ router.post("/:id/account-approve", async (req: any, res: any) => {
                     }
                 }
 
-                await pool.query(
+                const newProj = await pool.query(
                     `INSERT INTO drm.projects (
                         invoice_id, name, customer_id, owner_user_id, status, department_type, invoice_type, created_at, updated_at
                     ) VALUES (
                         $1, $2, $3, $4, 'Active', $5, $6, now(), now()
-                    )`,
+                    ) RETURNING id`,
                     [
                         invoice.id,
                         invoice.project_name || invoice.invoice_type || 'Product Posting',
@@ -516,6 +539,8 @@ router.post("/:id/account-approve", async (req: any, res: any) => {
                     ]
                 );
                 
+                void notifyProjectCreated(newProj.rows[0]?.id, userId || null);
+
                 // Notify sales executive
                 if (invoice.sales_exec_id) {
                     await NotificationService.notify({
@@ -619,12 +644,12 @@ router.post("/:id/generate-project", async (req: any, res: any) => {
             }
         }
 
-        await pool.query(
+        const newProj = await pool.query(
             `INSERT INTO drm.projects (
                 invoice_id, name, customer_id, owner_user_id, status, department_type, invoice_type, created_at, updated_at
             ) VALUES (
                 $1, $2, $3, $4, 'Active', $5, $6, now(), now()
-            )`,
+            ) RETURNING id`,
             [
                 invoice.id,
                 invoice.project_name || invoice.invoice_type || 'Product Posting',
@@ -634,6 +659,7 @@ router.post("/:id/generate-project", async (req: any, res: any) => {
                 invoice.invoice_type
             ]
         );
+        void notifyProjectCreated(newProj.rows[0]?.id, getUserId(req) || null);
 
         return res.json({ success: true, data: { status: 'Active', held: false, linked: true, created: true }});
     } catch (error) {
@@ -1491,6 +1517,10 @@ router.post("/tasks/:id/qa-review", async (req: any, res: any) => {
                 toStatus: "Completed" as any,
                 notes: JSON.stringify({ reason: remarks || "Approved by QA", level: level || undefined, qaComplete: true }),
             } as any);
+            void notifyTaskParties(req.params.id, {
+                assignee: true, manager: true, actorId: userId || null, type: "SUCCESS",
+                message: (l) => `Task ${l} was approved by QA.`,
+            });
             return res.json({ success: true });
         }
 
@@ -1511,6 +1541,10 @@ router.post("/tasks/:id/qa-review", async (req: any, res: any) => {
             toStatus: "Blocked" as any,
             notes: JSON.stringify({ reason: remarks || "Returned by QA", qaReturn: true }),
         } as any);
+        void notifyTaskParties(req.params.id, {
+            assignee: true, manager: true, actorId: userId || null, type: "WARNING",
+            message: (l) => `Task ${l} was returned by QA for changes.${remarks ? ` Reason: ${remarks}` : ""}`,
+        });
 
         res.json({ success: true });
     } catch (error) {
@@ -1589,6 +1623,19 @@ router.post("/qa/links/:id/approve", async (req: any, res: any) => {
             [req.params.id, getUserId(req)],
         );
         if (result.rowCount === 0) return res.status(404).json({ error: "Link not found or already reviewed" });
+        void (async () => {
+            const taskId = result.rows[0].task_id;
+            const left = await pool.query(
+                `select count(*)::int as n from drm.task_files where task_id = $1 and send_to_qa = true and qa_status is null`,
+                [taskId],
+            );
+            if ((left.rows[0]?.n ?? 1) === 0) {
+                await notifyTaskParties(taskId, {
+                    roles: ["product_posting_manager", "posting_assistant_manager"], actorId: req.user.userId, type: "SUCCESS",
+                    message: (l) => `All pending links on task ${l} were approved by QA. The task can now be sent to QA.`,
+                });
+            }
+        })().catch((e) => console.error("[pp] link-approve notify failed", e));
 
         // Do NOT auto-set sent_to_qa_at / qa_reviewed_at when the last link
         // is approved. Product Posting managers must manually click
@@ -1628,10 +1675,20 @@ router.post("/qa/links/:id/reject", (req: any, res: any, next: any) => {
                 set qa_status = 'rejected', qa_comment = $2, qa_reject_image_url = $3,
                     qa_reviewed_at = now(), qa_reviewed_by = $4
               where id = $1 and send_to_qa = true and qa_status is null
-             returning id`,
+             returning id, task_id, uploaded_by_user_id`,
             [req.params.id, comment, imageUrl, getUserId(req)],
         );
         if (result.rowCount === 0) return res.status(404).json({ error: "Link not found or already reviewed" });
+        void notifyUserIds([result.rows[0].uploaded_by_user_id], {
+            actorId: req.user.userId, type: "WARNING",
+            message: `QA rejected a link you submitted. Reason: ${comment}`,
+            module: "pms", entityType: "task", entityId: String(result.rows[0].task_id ?? ""), targetUrl: "/pms",
+        });
+        void notifyRoles(["product_posting_manager", "posting_assistant_manager"], {
+            actorId: req.user.userId, type: "WARNING",
+            message: `QA rejected a Product Posting link. Reason: ${comment}`,
+            module: "pms", entityType: "task", entityId: String(result.rows[0].task_id ?? ""), targetUrl: "/pms",
+        });
         res.json({ success: true });
     } catch (error) {
         console.error("Error rejecting link:", error);
@@ -1768,6 +1825,10 @@ router.post("/tasks/:id/verification-review", async (req: any, res: any) => {
                 toStatus: "Completed" as any,
                 notes: JSON.stringify({ reason: remarks || "Approved by Verification", level: level || undefined, verificationComplete: true }),
             } as any);
+            void notifyTaskParties(req.params.id, {
+                assignee: true, manager: true, actorId: userId || null, type: "SUCCESS",
+                message: (l) => `Task ${l} was approved by Verification.`,
+            });
             return res.json({ success: true });
         }
 
@@ -1789,6 +1850,10 @@ router.post("/tasks/:id/verification-review", async (req: any, res: any) => {
             toStatus: "Blocked" as any,
             notes: JSON.stringify({ reason: remarks || "Returned by Verification", verificationReturn: true }),
         } as any);
+        void notifyTaskParties(req.params.id, {
+            assignee: true, manager: true, actorId: userId || null, type: "WARNING",
+            message: (l) => `Task ${l} was returned by Verification for changes.${remarks ? ` Reason: ${remarks}` : ""}`,
+        });
 
         res.json({ success: true });
     } catch (error) {

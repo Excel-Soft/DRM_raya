@@ -592,6 +592,7 @@ router.post("/:id/complete", async (req: Request, res: Response) => {
       actorUserId: uid,
       actorRoles: actorRoles(req),
       notes,
+      notify: false, // notifyTaskSubmittedForReview below tells the manager
     });
     if (!transition.success) {
       return res.status(transition.status || 400).json({ error: transition.error, code: (transition as any).code });
@@ -620,6 +621,7 @@ router.post("/:id/complete", async (req: Request, res: Response) => {
           actorUserId: uid,
           actorRoles: ["product_posting_manager"],
           notes: JSON.stringify({ reason: "Auto-approved (Product Posting)", autoManagerApproved: true }),
+          notify: false, // automatic step, the executive is the actor
         });
         if (approved.success) finalStatus = approved.task.status;
         else console.error("[tasks/complete] PP auto-approve failed:", approved.error);

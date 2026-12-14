@@ -15,7 +15,8 @@ import { projectAssignmentsRepository } from "../repositories/project-assignment
 import { taskTimeLogsRepository } from "../repositories/task-time-logs.repository";
 import { taskStatusHistoryRepository } from "../repositories/task-status-history.repository";
 import { taskTemplatesRepository } from "../repositories/task-templates.repository";
-import { changeTaskStatus, changeProjectStatus } from "./services/pms-transition.service";
+import { changeTaskStatus, changeProjectStatus, notifyTaskParties } from "./services/pms-transition.service";
+import { notifyProjectCreated, notifyUserIds } from "../utils/action-notify";
 import { getConfigValue, patchConfig } from "./services/gm-sales-config.service";
 import { PROJECT_GENERATION_MODE } from "../../shared/gm-sales-constants";
 import {
@@ -2460,6 +2461,11 @@ function getPeriodRange(periodRaw: string) {
           notes: JSON.stringify({ reason: "Manager complete — sent to QA", managerComplete: true, stage }),
         } as any);
       }
+      void notifyTaskParties(req.params.id, {
+        roles: ["qa_manager"],
+        actorId: req.user.userId,
+        message: (l) => `Task ${l} was sent to QA for review.`,
+      });
       res.json({ success: true, sentToQaAt: updated.rows[0].sent_to_qa_at });
     } catch (error) {
       console.error("Error sending task to QA:", error);
@@ -2512,6 +2518,12 @@ function getPeriodRange(periodRaw: string) {
         `UPDATE drm.tasks SET verification_reviewed_at = now() WHERE id = $1 RETURNING verification_reviewed_at`,
         [req.params.id],
       );
+      void notifyTaskParties(req.params.id, {
+        assignee: true,
+        actorId: req.user.userId,
+        type: "SUCCESS",
+        message: (l) => `Your task ${l} was approved and closed by the manager.`,
+      });
       res.json({ success: true, verificationReviewedAt: updated.rows[0].verification_reviewed_at });
     } catch (error) {
       console.error("Error closing task:", error);
@@ -2566,6 +2578,18 @@ function getPeriodRange(periodRaw: string) {
         `UPDATE drm.tasks SET qa_reviewed_at = now() WHERE id = $1 RETURNING qa_reviewed_at`,
         [req.params.id],
       );
+      void notifyTaskParties(req.params.id, {
+        roles: ["verification_manager"],
+        actorId: req.user.userId,
+        message: (l) => `Task ${l} passed QA and was sent to Verification.`,
+      });
+      void notifyTaskParties(req.params.id, {
+        assignee: true,
+        manager: true,
+        actorId: req.user.userId,
+        type: "SUCCESS",
+        message: (l) => `Task ${l} was approved by QA and sent to Verification.`,
+      });
       res.json({ success: true, qaReviewedAt: updated.rows[0].qa_reviewed_at });
     } catch (error) {
       console.error("Error sending task to verification:", error);
@@ -2896,6 +2920,7 @@ function getPeriodRange(periodRaw: string) {
       console.log(`[PMS] Creating project: ${validated.name} for user ${validated.ownerUserId}`);
       const project = await projectsRepository.create(validated);
       console.log(`[PMS] Project created successfully: ${project.id}`);
+      void notifyProjectCreated(project.id, req.user.userId);
 
       // Cross-department handoff: a project routed to an execution department.
       // Records the ledger row and notifies that department's managers (resolved
@@ -4093,6 +4118,15 @@ function getPeriodRange(periodRaw: string) {
       if (!updated) {
         return res.status(409).json({ error: "This approval has already been decided and is no longer pending." });
       }
+      void notifyUserIds([(approval as any).requestedBy], {
+        actorId: req.user.userId,
+        type: "SUCCESS",
+        message: `Your ${(approval as any).stage || "project"} approval request was approved.`,
+        module: "pms",
+        entityType: "project",
+        entityId: String((approval as any).projectId ?? ""),
+        targetUrl: "/pms",
+      });
       res.json(updated);
     } catch (error) {
       console.error("Error approving request:", error);
@@ -4120,6 +4154,15 @@ function getPeriodRange(periodRaw: string) {
       if (!updated) {
         return res.status(409).json({ error: "This approval has already been decided and is no longer pending." });
       }
+      void notifyUserIds([(approval as any).requestedBy], {
+        actorId: req.user.userId,
+        type: "WARNING",
+        message: `Your ${(approval as any).stage || "project"} approval request was rejected.${comment ? ` Reason: ${comment}` : ""}`,
+        module: "pms",
+        entityType: "project",
+        entityId: String((approval as any).projectId ?? ""),
+        targetUrl: "/pms",
+      });
       res.json(updated);
     } catch (error) {
       console.error("Error rejecting request:", error);
@@ -4163,6 +4206,15 @@ function getPeriodRange(periodRaw: string) {
       });
 
       const approval = await projectApprovalsRepository.create(validated);
+      void notifyUserIds([(approval as any)?.approverUserId], {
+        actorId: req.user.userId,
+        type: "INFO",
+        message: `A ${(approval as any)?.stage || "project"} approval request is waiting for your decision.`,
+        module: "pms",
+        entityType: "project",
+        entityId: String(req.params.id),
+        targetUrl: "/pms",
+      });
 
       res.status(201).json(approval);
     } catch (error) {

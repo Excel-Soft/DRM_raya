@@ -22,6 +22,7 @@ import {
 import { eq, desc, sql, and, gte, lte } from "drizzle-orm";
 import { z } from "zod";
 import { NotificationService } from "./services/notification-service";
+import { notifyUserIds, notifyFromSql, notifyProjectCreated } from "../utils/action-notify";
 import {
   companyHasActiveGm,
   companyHasBlockingTempGm,
@@ -2151,6 +2152,7 @@ export function registerAccountRoutes(app: Express) {
       // re-running this idempotent action must not create duplicate financial
       // or approval-stage rows for an already-existing project.
       if (created) {
+        // (department managers are notified inside createOrLinkProjectForGm)
         try {
           await getOrCreateProductPostingWorkflow(projectId);
         } catch (wfErr) {
@@ -2568,12 +2570,28 @@ export function registerAccountRoutes(app: Express) {
                    notes           = CASE WHEN $2::text IS NOT NULL THEN coalesce(notes,'') || ' [Account Rejected: ' || $2 || ']' ELSE notes END,
                    updated_at      = now()
              where id = $1 and approval_status = 'pending_managers' and account_manager_status = 'pending'${rejectScope}
-             returning id, drm_id, status, approval_status, notes, created_at, updated_at
+             returning id, drm_id, status, approval_status, notes, created_at, updated_at, company_name
           `,
         rejectParams,
       );
       if (!rows[0]) return res.status(404).json({ error: "GM entry not found or already processed" });
       await revertGmInvoicesToHodOnReject(rows[0].id, req.user.userId, req);
+      void notifyFromSql(
+        `SELECT coalesce(g.sales_person_id::text, c.owner_user_id::text, g.created_by::text) AS uid,
+                g.created_by::text AS uid2
+           FROM drm.gm_entries g LEFT JOIN drm.customers c ON c.id = g.customer_id
+          WHERE g.id = $1`,
+        [rows[0].id],
+        {
+          actorId: req.user.userId,
+          message: `Your GM entry ${rows[0].drm_id ? `${rows[0].drm_id} ` : ""}for '${rows[0].company_name || "Unknown"}' was rejected by the Account Manager${reason ? `: ${reason}` : "."}`,
+          type: "WARNING",
+          module: "gm",
+          entityType: "gm_entry",
+          entityId: String(rows[0].id),
+          targetUrl: "/gm-pool",
+        },
+      );
       res.json({ success: true, id: rows[0].id, drmId: rows[0].drm_id, status: "Account Rejected", approvalStatus: "rejected_by_account_manager" });
     } catch (error) {
       console.error("Error rejecting GM entry:", error);
@@ -2909,6 +2927,7 @@ export function registerAccountRoutes(app: Express) {
 
       // Start projects (once per item).
       const started: string[] = [];
+      const startedProjectIds: string[] = [];
       for (const it of parts) {
         if (it.started) continue;
         const itemPaid = Number(it.paid) + it.share;
@@ -2919,17 +2938,20 @@ export function registerAccountRoutes(app: Express) {
             GROUP BY 1 ORDER BY count(*) DESC LIMIT 1`,
           [it.item],
         );
-        await client.query(
+        const insProj = await client.query(
           `INSERT INTO drm.projects
              (customer_id, name, description, owner_user_id, department_type, project_type, status, start_date, notes, created_by)
-           VALUES ($1, $2, $2, $3, $4, 'INVOICE_ROOT', 'Active', now(), $5, $6)`,
+           VALUES ($1, $2, $2, $3, $4, 'INVOICE_ROOT', 'Active', now(), $5, $6)
+           RETURNING id`,
           [inv.customer_id, it.item, inv.sales_user_id || userId, dept.rows[0]?.department_type ?? null,
            `make-invoice item ${it.id}`, userId],
         );
         started.push(it.item);
+        if (insProj.rows[0]?.id) startedProjectIds.push(String(insProj.rows[0].id));
       }
 
       await client.query("COMMIT");
+      for (const pid of startedProjectIds) void notifyProjectCreated(pid, userId);
       res.status(201).json({ success: true, received, fullyPaid, projectsStarted: started });
     } catch (error: any) {
       await client.query("ROLLBACK").catch(() => {});
@@ -3428,7 +3450,7 @@ export function registerAccountRoutes(app: Express) {
           const ownerUserId = existing.createdByUserId;
           const projectName = `Proj-${(existing.customerName || "").replace(/\s+/g, '-').substring(0, 15) || existing.id.substring(0, 8)}`;
           
-          await createOrLinkProjectForLegacySource({
+          const legacyGen: any = await createOrLinkProjectForLegacySource({
             sourceId: existing.id,
             customerId: existing.customerId,
             ownerUserId,
@@ -3437,10 +3459,24 @@ export function registerAccountRoutes(app: Express) {
             actorUserId,
             req,
           });
+          // (department managers are notified inside createOrLinkProjectForLegacySource)
         } catch (genErr) {
           console.error("Error auto-creating project on invoice status update:", genErr);
           // Non-fatal, allow the update to succeed
         }
+      }
+
+      if (writable.status !== undefined && String(writable.status) !== String(existing.status)) {
+        const st = String(writable.status);
+        void notifyUserIds([existing.createdByUserId], {
+          actorId: (req.user as any)?.userId ?? (req.user as any)?.id,
+          message: `Your invoice ${existing.invoiceNumber || ""} for '${existing.customerName || "Unknown"}' status changed to ${st} by Accounts.`.replace(/\s+/g, " "),
+          type: st === "Paid" ? "SUCCESS" : /cancel|void|overdue|reject/i.test(st) ? "WARNING" : "INFO",
+          module: "account",
+          entityType: "invoice",
+          entityId: String(existing.id),
+          targetUrl: "/sales/dashboard",
+        });
       }
 
       await AuditLogService.record({
@@ -3754,6 +3790,17 @@ export function registerAccountRoutes(app: Express) {
         [status, req.params.id]
       );
       if (rows.length === 0) return res.status(404).json({ error: "Entry not found" });
+      if (status !== "pending") {
+        void notifyUserIds([rows[0].created_by], {
+          actorId: (req.user as any)?.userId,
+          message: `Your Temp GM for '${rows[0].company_name || "Unknown"}' has been ${status === "approved" ? "approved" : "rejected"}${status === "rejected" && rows[0].comment ? `: ${rows[0].comment}` : "."}`,
+          type: status === "approved" ? "SUCCESS" : "WARNING",
+          module: "gm",
+          entityType: "temp_gm_entry",
+          entityId: String(rows[0].id),
+          targetUrl: "/gm-pool",
+        });
+      }
       res.json(rows[0]);
     } catch (error) {
       console.error("Error updating temp GM entry:", error);
@@ -3952,6 +3999,28 @@ export function registerAccountRoutes(app: Express) {
         [req.params.id, parsed.data.status],
       );
       if (rows.length === 0) return res.status(404).json({ error: "Entry not found" });
+      {
+        const st = parsed.data.status;
+        if (st !== "Pending") {
+          void notifyFromSql(
+            `SELECT created_by_user_id::text AS uid FROM drm.refund_gm_entries WHERE id = $1`,
+            [rows[0].id],
+            {
+              actorId: req.user.userId,
+              message: st === "Approved"
+                ? "Your Refund GM request has been approved."
+                : st === "Clear"
+                ? "Your Refund GM request has been cleared."
+                : "Your Refund GM request has been rejected.",
+              type: st === "Rejected" ? "WARNING" : "SUCCESS",
+              module: "gm",
+              entityType: "refund_gm_entry",
+              entityId: String(rows[0].id),
+              targetUrl: "/gm-pool",
+            },
+          );
+        }
+      }
       res.json(rows[0]);
     } catch (error) {
       console.error("Error updating refund GM status:", error);
@@ -4403,6 +4472,15 @@ export function registerAccountRoutes(app: Express) {
             invoiceNumber: cur.rows[0]?.invoiceNumber,
           });
         }
+        void notifyUserIds([row.createdBy], {
+          actorId: actorUserId,
+          message: `Your invoice for '${row.company || "Unknown"}' was marked Not Pay by the Account Manager${note ? `: ${note}` : "."}`,
+          type: "WARNING",
+          module: "invoice-workflow",
+          entityType: "invoice",
+          entityId: String(id),
+          targetUrl: "/sales/dashboard",
+        });
         return res.json({ success: true, notPay: true });
       }
 
@@ -4633,6 +4711,19 @@ export function registerAccountRoutes(app: Express) {
         quotation = { ...upd.rows[0], source: 'standard_invoice' };
       }
 
+      if (!approving && quotation?.createdBy) {
+        const label = quotation.source === 'quotation' ? 'quotation' : 'invoice';
+        void notifyUserIds([quotation.createdBy], {
+          actorId: actorUserId,
+          message: `Your ${label} for '${quotation.company || row.company || "Unknown"}' was rejected by the Account Manager${note ? `: ${note}` : "."}`,
+          type: "WARNING",
+          module: "invoice-workflow",
+          entityType: label,
+          entityId: String(quotation.id ?? id),
+          targetUrl: "/sales/dashboard",
+        });
+      }
+
       if (approving) {
         const ownerUserId = quotation.createdBy;
         const projectName = customProjectName || (quotation.source === 'product_posting' ? 'Alibaba Product Posting' : `Proj-${(quotation.company || "").replace(/\s+/g, '-').substring(0, 15) || quotation.id.substring(0, 8)}`);
@@ -4795,6 +4886,9 @@ export function registerAccountRoutes(app: Express) {
             // entries. (The sales-exec approval notification above no longer
             // depends on this gate — see the D-018 comment above.)
             if (genResult.created) {
+              // invoice-to-project.service notifies for its own projects; only the
+              // Product Posting inline INSERT above needs it here.
+              if (genResult === productPostingGenResult) void notifyProjectCreated(newProjectId, actorUserId);
               if (amount) {
                 const financialId = crypto.randomUUID();
                 await pool.query(
@@ -5029,6 +5123,25 @@ export function registerAccountRoutes(app: Express) {
 
           return rows[0];
         });
+
+        if (updatedRow && status !== 'pending') {
+          const bad = ['rejected', 'cancelled', 'voided', 'refund'].includes(status);
+          void notifyFromSql(
+            `SELECT coalesce(g.sales_person_id::text, a.created_by::text) AS uid, a.created_by::text AS uid2
+               FROM drm.ab_payments a LEFT JOIN drm.gm_entries g ON g.id = a.gm_entry_id
+              WHERE a.id::text = $1::text`,
+            [String(id)],
+            {
+              actorId: userId,
+              message: `AB payment for '${updatedRow.company_name || "Unknown"}' is now ${status}${bad && reason ? `: ${String(reason).trim()}` : "."}`,
+              type: status === 'paid' ? "SUCCESS" : bad ? "WARNING" : "INFO",
+              module: "dollar_system",
+              entityType: "ab_payment",
+              entityId: String(id),
+              targetUrl: "/gm-pool",
+            },
+          );
+        }
 
         return res.json({ success: true, data: updatedRow });
       } catch (err: any) {
@@ -7870,6 +7983,20 @@ export function registerAccountRoutes(app: Express) {
          RETURNING *`,
         [id, userId]
       );
+      {
+        const b = result.rows[0];
+        if (b) {
+          void notifyUserIds([b.created_by_user_id], {
+            actorId: userId,
+            message: `Your dollar buy of $${b.dollar_amount ?? ""}${b.buyer_name ? ` from ${b.buyer_name}` : ""} has been confirmed by Accounts.`,
+            type: "SUCCESS",
+            module: "dollar_system",
+            entityType: "dollar_buying",
+            entityId: String(b.id),
+            targetUrl: "/account/dollar-system",
+          });
+        }
+      }
       res.json(result.rows[0]);
     } catch (err) {
       console.error("Failed to confirm buying record:", err);

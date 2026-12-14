@@ -4,6 +4,7 @@ import { insertOvertimeRecordSchema } from "@shared/schema";
 import { isManagerialRole, normalizeRole, ROLES } from "../utils/role-utils";
 import { requireActionPermission } from "./middleware/action-permission.js";
 import { ActivityLogService } from "./services/activity-service.js";
+import { notifyFromSql, notifyUserIds } from "../utils/action-notify.js";
 import { z } from "zod";
 
 const overtimeRejectSchema = z.object({
@@ -280,6 +281,16 @@ export function registerOvertimeRoutes(app: Express) {
         details: `Approved by role ${normalizeRole(callerRole(req))}`,
       });
 
+      {
+      const otDate = (record as any).date ? new Date((record as any).date) : null;
+      const otWhat = [ (record as any).taskTitle ? `'${(record as any).taskTitle}'` : "", otDate && !isNaN(otDate.getTime()) ? `on ${otDate.toLocaleDateString("en-GB", { day: "2-digit", month: "short" })}` : "" ].filter(Boolean).join(" ");
+      void notifyUserIds([(record as any).userId], {
+        actorId: userId,
+        message: `Your overtime${otWhat ? ` ${otWhat}` : ""} was approved.`,
+        type: "SUCCESS", module: "hr", entityType: "overtime_record", entityId: req.params.id, targetUrl: "/hr/overtime",
+      });
+      }
+
       res.json(record);
     } catch (error) {
       console.error("Error approving overtime record:", error);
@@ -326,6 +337,16 @@ export function registerOvertimeRoutes(app: Express) {
         resourceId: req.params.id,
         details: `Rejected by role ${normalizeRole(callerRole(req))}`,
       });
+
+      {
+      const otDate = (record as any).date ? new Date((record as any).date) : null;
+      const otWhat = [ (record as any).taskTitle ? `'${(record as any).taskTitle}'` : "", otDate && !isNaN(otDate.getTime()) ? `on ${otDate.toLocaleDateString("en-GB", { day: "2-digit", month: "short" })}` : "" ].filter(Boolean).join(" ");
+      void notifyUserIds([(record as any).userId], {
+        actorId: userId,
+        message: `Your overtime${otWhat ? ` ${otWhat}` : ""} was rejected${reason ? `: ${reason}` : "."}`,
+        type: "WARNING", module: "hr", entityType: "overtime_record", entityId: req.params.id, targetUrl: "/hr/overtime",
+      });
+      }
 
       res.json(record);
     } catch (error) {

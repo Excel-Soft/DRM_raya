@@ -3,6 +3,7 @@ import multer from "multer";
 import path from "path";
 import fs from "fs";
 import { pool } from "../db";
+import { managerRolesForDepartment, notifyRoles, notifyUserIds } from "../utils/action-notify";
 
 const router = Router();
 
@@ -215,6 +216,20 @@ router.post("/:id/documents", (req, res, next) => {
             client.release();
         }
 
+        void (async () => {
+            const pr = await pool.query(
+                `SELECT p.name, p.department_type, c.company_name FROM drm.projects p
+                   LEFT JOIN drm.customers c ON c.id = p.customer_id WHERE p.id = $1`, [id]);
+            const row = pr.rows[0] || {};
+            const dept = managerRolesForDepartment(projDept) || managerRolesForDepartment(row.department_type);
+            if (!dept) return;
+            await notifyRoles(dept.roles, {
+                actorId: req.user.userId,
+                message: `New project document uploaded for '${row.name || "project"}'${row.company_name ? ` (${row.company_name})` : ""} and is waiting for verification.`,
+                module: "pms", entityType: "project", entityId: String(id), targetUrl: "/pms",
+            });
+        })().catch((e) => console.error("[project-doc] upload notify failed", e));
+
         res.status(200).json({ success: true, message: "Document uploaded successfully" });
     } catch (error) {
         console.error("Error uploading document:", error);
@@ -240,7 +255,7 @@ router.put("/documents/:id/verify", async (req: any, res: any) => {
         const status = action === 'APPROVE' ? 'APPROVED' : 'REJECTED';
         
         const docRes = await pool.query(
-            `UPDATE drm.project_documents SET status = $1, updated_at = now() WHERE id = $2 RETURNING id, project_id`,
+            `UPDATE drm.project_documents SET status = $1, updated_at = now() WHERE id = $2 RETURNING id, project_id, uploaded_by_user_id`,
             [status, id]
         );
         
@@ -272,7 +287,20 @@ router.put("/documents/:id/verify", async (req: any, res: any) => {
                 [projectId]
             );
         }
-        
+
+        void (async () => {
+            const pr = await pool.query(`SELECT name, owner_user_id FROM drm.projects WHERE id = $1`, [projectId]);
+            const name = pr.rows[0]?.name || "project";
+            await notifyUserIds([docRes.rows[0].uploaded_by_user_id, pr.rows[0]?.owner_user_id], {
+                actorId: req.user?.userId || req.user?.id,
+                type: status === 'APPROVED' ? "SUCCESS" : "WARNING",
+                message: status === 'APPROVED'
+                    ? `The document for project '${name}' was verified by the department.`
+                    : `The document for project '${name}' was rejected. Please upload it again.${reason ? ` Reason: ${reason}` : ""}`,
+                module: "pms", entityType: "project", entityId: String(projectId), targetUrl: "/pms",
+            });
+        })().catch((e) => console.error("[project-doc] verify notify failed", e));
+
         return res.json({ success: true });
     } catch (error) {
         console.error("Error verifying document:", error);
