@@ -11,6 +11,7 @@ import {
   resolveDownstreamKindForQuotation,
   validateQuotationItemsForCustomer,
   findDuplicateQuotationForService,
+  inferDownstreamKindFromQuotation,
   duplicateQuotationMessage,
   type QuotationItemEligibility,
 } from "../services/sales-workflow.service";
@@ -1091,22 +1092,44 @@ export function registerQuotationRoutes(app: Express) {
       await ensureQuotationTables();
       const result = await pool.query(
         `select q.id, q.company, q.confirmed_at, q.created_at, u.name as created_by_name, q.hod_comment,
-                coalesce(string_agg(distinct qi.detail, ', ') filter (where qi.detail is not null and qi.detail != ''), '') as service_details
+                coalesce(string_agg(distinct qi.detail, ', ') filter (where qi.detail is not null and qi.detail != ''), '') as service_details,
+                -- Company type: NC = never had a GM, RC = last GM within a year (active member),
+                -- EC = last GM older than a year (membership expired).
+                case when lg.last_gm is null then 'NC'
+                     when lg.last_gm >= now() - interval '1 year' then 'RC'
+                     else 'EC' end as company_type
            from quotations q
            left join quotation_items qi on qi.quotation_id = q.id
            left join drm.users u on u.id::text = q.created_by
+           left join lateral (
+             select max(g.created_at) as last_gm from drm.gm_entries g
+              where g.customer_id::text = q.customer_id::text and coalesce(g.is_deleted, false) = false
+                and coalesce(g.approval_status, '') not ilike '%reject%'
+           ) lg on true
           -- old-DRM quotations carry hod_status 'Pending' (= no HOD decision yet)
           where q.confirmed_at is not null and (q.hod_status is null or lower(q.hod_status) = 'pending')
-          group by q.id, u.name
+          group by q.id, u.name, lg.last_gm
           order by q.confirmed_at desc
           limit 200`,
       );
+      // GM (membership package) vs Service quotation — same classifier the GM/invoice flow uses.
+      const kinds = new Map<string, string | null>();
+      if (result.rows.length) {
+        const kc = await pool.connect();
+        try {
+          for (const r of result.rows) kinds.set(String(r.id), await inferDownstreamKindFromQuotation(kc, String(r.id)));
+        } finally {
+          kc.release();
+        }
+      }
       res.json({
         success: true,
         data: result.rows.map((r: any, idx: number) => ({
           rowNumber: idx + 1,
           id: r.id,
           company: r.company,
+          sourceKind: kinds.get(String(r.id)) === "gm" ? "GM" : kinds.get(String(r.id)) === "invoice" ? "Service" : null,
+          companyType: r.company_type,
           serviceDetails: r.service_details || "-",
           createdBy: r.created_by_name || "-",
           confirmedAt: r.confirmed_at,

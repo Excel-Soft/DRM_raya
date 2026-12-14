@@ -446,12 +446,59 @@ export class HodRepository {
 
       console.log("[HOD REPOSITORY] getPendingApprovals result:", { itemsCount: list.rows.length, total: total.rows[0]?.count });
       return {
-        items: list.rows,
+        items: await this.withSourceAndCompanyType(list.rows),
         total: total.rows[0]?.count ?? 0,
       };
     } catch (error) {
       console.error("[HOD] getPendingApprovals failed", { error, page, limit });
       throw error;
+    }
+  }
+
+  /**
+   * Invoice rows: whether the invoice came from a GM (auto Minisite / Listing Page) or is a
+   * service invoice, and the company type — NC (new), RC (renewal) or EC (expired). A GM
+   * invoice takes its GM's own type; otherwise NC = no GM yet, RC = last GM within a year,
+   * EC = last GM older than a year.
+   */
+  private async withSourceAndCompanyType(rows: ApprovalRecord[]): Promise<ApprovalRecord[]> {
+    const ids = rows
+      .filter((r: any) => r.source === "invoices" || r.source === "product_posting_invoices")
+      .map((r: any) => String(r.id));
+    if (!ids.length) return rows;
+    try {
+      const custRule = (col: string) => `(select case when max(g2.created_at) is null then 'NC'
+                       when max(g2.created_at) >= now() - interval '1 year' then 'RC' else 'EC' end
+                  from drm.gm_entries g2
+                 where g2.customer_id::text = ${col}::text and coalesce(g2.is_deleted, false) = false
+                   and coalesce(g2.approval_status, '') not ilike '%reject%')`;
+      const res = await pool.query(
+        `select pp.id::text as id,
+                case when pp.gm_id is not null then 'GM' else 'Service' end as source_kind,
+                coalesce(
+                  case when g.id is null then null
+                       when g.entry_type in ('1') or g.entry_type ilike 'new%' or g.renwal::text = '1' then 'NC'
+                       when g.entry_type in ('0', '3') or g.entry_type ilike 'rc%' or g.entry_type ilike 'renew%' or g.renwal::text in ('0', '3') then 'RC'
+                       when g.entry_type in ('2') or g.entry_type ilike 'ec%' or g.entry_type ilike 'expir%' or g.renwal::text = '2' then 'EC'
+                  end,
+                  ${custRule("pp.customer_id")}) as company_type
+           from drm.product_posting_invoices pp
+           left join drm.gm_entries g on g.id::text = pp.gm_id::text
+          where pp.id::text = any($1::text[])
+         union all
+         select i.id::text, 'Service', ${custRule("i.customer_id")}
+           from drm.invoices i
+          where i.id::text = any($1::text[])`,
+        [ids],
+      );
+      const byId = new Map(res.rows.map((x: any) => [String(x.id), x]));
+      return rows.map((r: any) => {
+        const x: any = byId.get(String(r.id));
+        return x ? { ...r, sourceKind: x.source_kind, companyType: x.company_type } : r;
+      });
+    } catch (e) {
+      console.error("[HOD] source/company type lookup failed (non-fatal)", e);
+      return rows;
     }
   }
 
