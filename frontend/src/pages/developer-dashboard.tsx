@@ -1,3 +1,4 @@
+import { DashboardPromotionAside } from "@/components/dashboard-promotion-aside";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 
 // PLACEHOLDER: the real developer-dashboard page was missing from this
@@ -5,7 +6,10 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 // Replace with the real implementation once it's restored.
 export default function DeveloperDashboard() {
   return (
-    <div className="p-4">
+    <div className="p-4 space-y-4">
+      <div className="flex justify-end">
+        <DashboardPromotionAside className="w-full max-w-sm" />
+      </div>
       <Card>
         <CardHeader>
           <CardTitle>Developer Dashboard</CardTitle>

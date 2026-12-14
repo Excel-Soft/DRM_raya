@@ -1,3 +1,4 @@
+import { DashboardPromotionAside } from "@/components/dashboard-promotion-aside";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { queryClient, apiRequest, extractApiError } from "@/lib/queryClient";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -559,6 +560,9 @@ export default function SuperAdminDashboard() {
                         </DialogContent>
                     </Dialog>
                 </div>
+            </div>
+            <div className="flex justify-end">
+                <DashboardPromotionAside className="w-full max-w-sm" />
             </div>
 
             <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-4">

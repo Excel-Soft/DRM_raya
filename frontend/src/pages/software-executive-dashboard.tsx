@@ -1,3 +1,4 @@
+import { DashboardPromotionAside } from "@/components/dashboard-promotion-aside";
 import { useMemo, useState } from "react";
 import {
   ArrowRightCircle, ArrowRightLeft, ChevronDown, ChevronLeft, ChevronRight,
@@ -1435,12 +1436,7 @@ export default function SoftwareExecutiveDashboard() {
           {/* Right Column */}
           <div className="space-y-6">
             
-            {/* Banner */}
-            <div className="bg-[#517a68] rounded-[24px] p-8 text-white relative overflow-hidden shadow-[0_2px_10px_rgba(0,0,0,0.05)] h-[200px] flex flex-col justify-center">
-              <div className="absolute right-0 top-0 w-64 h-64 bg-white dark:bg-zinc-900/5 rounded-full blur-3xl -translate-y-1/2 translate-x-1/3"></div>
-              <div className="text-[11px] font-bold text-emerald-100 tracking-wider uppercase mb-2 relative z-10">Software Dept</div>
-              <h3 className="text-[28px] font-bold leading-[1.15] relative z-10">Accelerate Your<br/>Development Cycle</h3>
-            </div>
+            <DashboardPromotionAside />
 
             {/* Activities */}
             <div className="bg-white dark:bg-zinc-900 rounded-[24px] p-6 shadow-[0_2px_10px_rgba(0,0,0,0.02)]">

@@ -1,3 +1,4 @@
+import { DashboardPromotionAside } from "@/components/dashboard-promotion-aside";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { queryClient, apiRequest } from "@/lib/queryClient";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -223,6 +224,9 @@ export default function AdminDashboard() {
         <div className="flex-1 space-y-1 p-1 overflow-auto bg-background wide-page text-[12px]">
             <div className="flex items-center justify-between">
                 <h2 className="text-[14px] font-bold tracking-tight uppercase">Admin Control Panel</h2>
+            </div>
+            <div className="flex justify-end">
+                <DashboardPromotionAside className="w-full max-w-sm" />
             </div>
 
             <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-4">

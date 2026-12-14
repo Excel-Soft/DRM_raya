@@ -1,3 +1,4 @@
+import { PromotionBannerWidget } from "@/components/promotion-banner-widget";
 import { useState, useEffect } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "wouter";
@@ -285,32 +286,8 @@ export default function AiDeptExecutiveDashboard() {
 
                 {/* Promotion Banners (4 cols) — real carousel, mirrors it-executive-dashboard.tsx */}
                 <div className="col-span-12 lg:col-span-4">
-                    <h2 className="text-[16px] font-bold text-slate-700 mb-4 dark:text-zinc-400">Promotion Baners</h2>
-                    {activeBanner?.bannerUrl ? (
-                        <Card className="overflow-hidden border-none shadow-sm rounded-xl relative h-[120px] group">
-                            <img src={activeBanner.bannerUrl} alt="Promotion Banner" className="w-full h-full object-cover" />
-                            {promotions.length > 1 && (
-                                <div className="absolute inset-0 flex items-center justify-between px-2 bg-gradient-to-t from-black/10 to-transparent">
-                                    <button
-                                        onClick={() => setBannerIndex((i) => (i - 1 + promotions.length) % promotions.length)}
-                                        className="w-6 h-6 flex items-center justify-center text-white/70 hover:text-white cursor-pointer opacity-0 group-hover:opacity-100 transition-opacity"
-                                    >
-                                        <ChevronRight className="rotate-180 h-4 w-4" />
-                                    </button>
-                                    <button
-                                        onClick={() => setBannerIndex((i) => (i + 1) % promotions.length)}
-                                        className="w-6 h-6 flex items-center justify-center text-white/70 hover:text-white cursor-pointer opacity-0 group-hover:opacity-100 transition-opacity"
-                                    >
-                                        <ChevronRight className="h-4 w-4" />
-                                    </button>
-                                </div>
-                            )}
-                        </Card>
-                    ) : (
-                        <Card className="border-none shadow-sm rounded-xl h-[120px] flex items-center justify-center text-sm text-muted-foreground">
-                            No active promotions
-                        </Card>
-                    )}
+                    <h2 className="text-[16px] font-bold text-slate-700 mb-4 dark:text-zinc-400">Promotion Banners</h2>
+                    <PromotionBannerWidget />
                 </div>
             </div>
 

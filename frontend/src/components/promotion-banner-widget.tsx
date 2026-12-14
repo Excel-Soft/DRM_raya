@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ChevronLeft, ChevronRight, Loader2 } from "lucide-react";
+import { ChevronLeft, ChevronRight } from "lucide-react";
 import { Card } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
 import { apiRequestJson } from "@/lib/queryClient";
 import { cn } from "@/lib/utils";
 
@@ -11,10 +12,9 @@ type Promotion = {
   title?: string | null;
 };
 
-// Real company-wide (or role-targeted — see drm/promotion.tsx's Target Role
-// field) banner carousel. GET /api/drm/promotions?scope=banner surfaces
-// approved+active promotions, open to any authenticated role. Reusable: drop
-// onto any dashboard.
+// Company-wide (or role-targeted — see drm/promotion.tsx's Target Role field) banner carousel.
+// GET /api/drm/promotions?scope=banner returns approved + active promotions for the caller's role.
+// The one banner used on every role dashboard (via DashboardPromotionAside).
 const LEGACY_PROMO_BASE =
   (import.meta.env.VITE_LEGACY_PROMOTION_ASSET_BASE as string | undefined)?.replace(/\/?$/, "/") ||
   "https://webexcels.pk/drm/assets/images/promotions/";
@@ -26,88 +26,87 @@ function resolveBannerSrc(url: string | null | undefined): string | null {
   return LEGACY_PROMO_BASE + raw.split("/").map((p) => encodeURIComponent(p)).join("/");
 }
 
-export function PromotionBannerWidget() {
+// Banners are designed at 1600 x 438; the box keeps that shape so the whole image shows (no cropping).
+const BANNER_ASPECT = "aspect-[1600/438]";
+
+export function PromotionBannerWidget({ hideWhenEmpty = false }: { hideWhenEmpty?: boolean }) {
   const [bannerIndex, setBannerIndex] = useState(0);
-  const [imageFailed, setImageFailed] = useState(false);
+  // Slides whose image fails to load are dropped instead of showing a placeholder.
+  const [failed, setFailed] = useState<Set<string>>(() => new Set());
 
   const promotionsQuery = useQuery<{ data: Promotion[] }>({
     queryKey: ["/api/drm/promotions", "banner"],
     queryFn: () => apiRequestJson<{ data: Promotion[] }>("GET", "/api/drm/promotions?scope=banner"),
   });
-  const promotions = promotionsQuery.data?.data ?? [];
-  const activeBanner = promotions[bannerIndex % Math.max(promotions.length, 1)];
-  const bannerSrc = resolveBannerSrc(activeBanner?.bannerUrl);
+  const slides = useMemo(
+    () =>
+      (promotionsQuery.data?.data ?? [])
+        .map((p) => ({ ...p, src: resolveBannerSrc(p.bannerUrl) }))
+        .filter((p): p is Promotion & { src: string } => !!p.src && !failed.has(p.id)),
+    [promotionsQuery.data, failed],
+  );
+  const count = slides.length;
+  const index = count ? bannerIndex % count : 0;
+  const active = slides[index];
 
+  // Auto-advance every 5s when there's more than one banner.
   useEffect(() => {
-    setImageFailed(false);
-  }, [bannerSrc, bannerIndex]);
-
-  // Auto-advance every 4s when there's more than one banner to slide through.
-  useEffect(() => {
-    if (promotions.length <= 1) return;
-    const id = setInterval(() => {
-      setBannerIndex((i) => (i + 1) % promotions.length);
-    }, 4000);
+    if (count <= 1) return;
+    const id = setInterval(() => setBannerIndex((i) => (i + 1) % count), 5000);
     return () => clearInterval(id);
-  }, [promotions.length]);
+  }, [count]);
 
   if (promotionsQuery.isLoading) {
-    return (
-      <Card className="dashboard-card overflow-hidden h-[185px] flex items-center justify-center">
-        <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
-      </Card>
-    );
+    return <Skeleton className={cn("w-full rounded-xl", BANNER_ASPECT)} />;
   }
 
-  if (!bannerSrc) {
+  if (!active) {
+    if (hideWhenEmpty) return null;
     return (
-      <Card className="dashboard-card overflow-hidden h-[185px] flex items-center justify-center text-sm text-muted-foreground">
+      <Card className="dashboard-card overflow-hidden h-16 flex items-center justify-center text-sm text-muted-foreground">
         No active promotions
       </Card>
     );
   }
 
   return (
-    <Card className="dashboard-card overflow-hidden relative h-[185px] group">
-      {!imageFailed ? (
-        <img
-          src={bannerSrc}
-          alt={activeBanner?.title || "Promotion Banner"}
-          className="w-full h-full object-cover"
-          onError={() => setImageFailed(true)}
-        />
-      ) : (
-        <div className="w-full h-full bg-gradient-to-br from-emerald-600 to-emerald-800 flex items-center justify-center px-4 text-center">
-          <p className="text-sm font-bold text-white">{activeBanner?.title || "Promotion"}</p>
-        </div>
-      )}
-      {activeBanner.title && (
-        <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/60 to-transparent px-4 py-3">
-          <p className="text-[13px] font-bold text-white">{activeBanner.title}</p>
-        </div>
-      )}
-      {promotions.length > 1 && (
+    <Card className={cn("dashboard-card overflow-hidden relative w-full group bg-white p-0 dark:bg-zinc-900", BANNER_ASPECT)}>
+      <img
+        key={active.id}
+        src={active.src}
+        alt={active.title || "Promotion banner"}
+        title={active.title || undefined}
+        className="absolute inset-0 h-full w-full object-contain"
+        onError={() => setFailed((prev) => new Set(prev).add(active.id))}
+      />
+      {count > 1 && (
         <>
           <button
-            onClick={() => setBannerIndex((i) => (i - 1 + promotions.length) % promotions.length)}
-            className="absolute left-2 top-1/2 -translate-y-1/2 h-8 w-8 rounded-full bg-white/80 flex items-center justify-center shadow opacity-0 group-hover:opacity-100 hover:bg-white transition-opacity"
+            type="button"
+            aria-label="Previous promotion"
+            title="Previous"
+            onClick={() => setBannerIndex((i) => (i - 1 + count) % count)}
+            className="absolute left-2 top-1/2 -translate-y-1/2 h-8 w-8 rounded-full bg-white/85 flex items-center justify-center shadow opacity-0 group-hover:opacity-100 hover:bg-white transition-opacity"
           >
             <ChevronLeft className="h-4 w-4" />
           </button>
           <button
-            onClick={() => setBannerIndex((i) => (i + 1) % promotions.length)}
-            className="absolute right-2 top-1/2 -translate-y-1/2 h-8 w-8 rounded-full bg-white/80 flex items-center justify-center shadow opacity-0 group-hover:opacity-100 hover:bg-white transition-opacity"
+            type="button"
+            aria-label="Next promotion"
+            title="Next"
+            onClick={() => setBannerIndex((i) => (i + 1) % count)}
+            className="absolute right-2 top-1/2 -translate-y-1/2 h-8 w-8 rounded-full bg-white/85 flex items-center justify-center shadow opacity-0 group-hover:opacity-100 hover:bg-white transition-opacity"
           >
             <ChevronRight className="h-4 w-4" />
           </button>
-          <div className="absolute bottom-2 left-1/2 -translate-x-1/2 flex gap-1.5">
-            {promotions.map((_, i) => (
-              <span
-                key={i}
-                className={cn(
-                  "h-1.5 w-1.5 rounded-full transition-colors",
-                  i === bannerIndex % promotions.length ? "bg-white" : "bg-white/40"
-                )}
+          <div className="absolute bottom-1.5 left-1/2 -translate-x-1/2 flex gap-1.5 rounded-full bg-black/25 px-2 py-1">
+            {slides.map((s, i) => (
+              <button
+                key={s.id}
+                type="button"
+                aria-label={`Show promotion ${i + 1}`}
+                onClick={() => setBannerIndex(i)}
+                className={cn("h-1.5 w-1.5 rounded-full transition-colors", i === index ? "bg-white" : "bg-white/50")}
               />
             ))}
           </div>

@@ -1,9 +1,9 @@
 import { PromotionBannerWidget } from "@/components/promotion-banner-widget";
 import { cn } from "@/lib/utils";
 
-/** Standard right-sidebar promotion block on role dashboards (Executive / Manager / Admin). */
+/** Standard promotion block at the top of the right column on every role dashboard. */
 export function DashboardPromotionAside({
-  title = "Promotion Baners",
+  title = "Promotion Banners",
   className,
   titleClassName,
 }: {
