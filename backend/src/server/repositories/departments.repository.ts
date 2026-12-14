@@ -4,6 +4,7 @@ export interface Department {
   id: string;
   code: string;
   name: string;
+  email: string | null;
   isActive: boolean;
   sortOrder: number;
   createdBy: string | null;
@@ -17,6 +18,7 @@ function mapRow(row: any): Department {
     id: row.id,
     code: row.code,
     name: row.name,
+    email: row.email ?? null,
     isActive: row.is_active,
     sortOrder: row.sort_order,
     createdBy: row.created_by ?? null,
@@ -29,6 +31,7 @@ function mapRow(row: any): Department {
 export interface DepartmentInput {
   code: string;
   name: string;
+  email?: string | null;
   isActive?: boolean;
   sortOrder?: number;
 }
@@ -37,7 +40,7 @@ class DepartmentsRepository {
   async list(includeInactive: boolean): Promise<Department[]> {
     const where = includeInactive ? "true" : "is_active = true";
     const { rows } = await pool.query(
-      `SELECT id, code, name, is_active, sort_order, created_at, updated_at
+      `SELECT id, code, name, email, is_active, sort_order, created_at, updated_at
        FROM drm.departments
        WHERE ${where}
        ORDER BY sort_order ASC, name ASC`,
@@ -47,7 +50,7 @@ class DepartmentsRepository {
 
   async findByName(name: string): Promise<Department | null> {
     const { rows } = await pool.query(
-      `SELECT id, code, name, is_active, sort_order, created_at, updated_at
+      `SELECT id, code, name, email, is_active, sort_order, created_at, updated_at
        FROM drm.departments
        WHERE lower(name) = lower($1)
        LIMIT 1`,
@@ -58,7 +61,7 @@ class DepartmentsRepository {
 
   async findByCode(code: string): Promise<Department | null> {
     const { rows } = await pool.query(
-      `SELECT id, code, name, is_active, sort_order, created_at, updated_at
+      `SELECT id, code, name, email, is_active, sort_order, created_at, updated_at
        FROM drm.departments
        WHERE lower(code) = lower($1)
        LIMIT 1`,
@@ -69,10 +72,10 @@ class DepartmentsRepository {
 
   async create(data: DepartmentInput, _userId: string | null): Promise<Department> {
     const { rows } = await pool.query(
-      `INSERT INTO drm.departments (code, name, is_active, sort_order)
-       VALUES ($1, $2, COALESCE($3, true), COALESCE($4, 0))
-       RETURNING id, code, name, is_active, sort_order, created_at, updated_at`,
-      [data.code.trim(), data.name.trim(), data.isActive, data.sortOrder],
+      `INSERT INTO drm.departments (code, name, is_active, sort_order, email)
+       VALUES ($1, $2, COALESCE($3, true), COALESCE($4, 0), $5)
+       RETURNING id, code, name, email, is_active, sort_order, created_at, updated_at`,
+      [data.code.trim(), data.name.trim(), data.isActive, data.sortOrder, data.email?.trim() || null],
     );
     return mapRow(rows[0]);
   }
@@ -88,6 +91,10 @@ class DepartmentsRepository {
     if (data.name !== undefined) {
       fields.push(`name = $${i++}`);
       params.push(data.name.trim());
+    }
+    if (data.email !== undefined) {
+      fields.push(`email = $${i++}`);
+      params.push(data.email?.trim() || null);
     }
     if (data.isActive !== undefined) {
       fields.push(`is_active = $${i++}`);
@@ -105,7 +112,7 @@ class DepartmentsRepository {
     const { rows } = await pool.query(
       `UPDATE drm.departments SET ${fields.join(", ")}
        WHERE id = $${i}
-       RETURNING id, code, name, is_active, sort_order, created_at, updated_at`,
+       RETURNING id, code, name, email, is_active, sort_order, created_at, updated_at`,
       params,
     );
     return rows[0] ? mapRow(rows[0]) : null;
@@ -113,7 +120,7 @@ class DepartmentsRepository {
 
   async findById(id: string): Promise<Department | null> {
     const { rows } = await pool.query(
-      `SELECT id, code, name, is_active, sort_order, created_at, updated_at
+      `SELECT id, code, name, email, is_active, sort_order, created_at, updated_at
        FROM drm.departments WHERE id = $1`,
       [id],
     );

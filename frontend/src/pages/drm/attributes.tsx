@@ -33,7 +33,8 @@ import { QaAttributeTree } from "@/components/qa-attribute-tree";
 import { BuyerDetailTree } from "@/components/buyer-detail-tree";
 import { DepartmentsManager } from "@/components/departments-manager";
 import { CompanyBusinessTypeTree } from "@/components/company-business-type-tree";
-import { LegacyAttributeTree } from "@/components/legacy-attribute-tree";
+import { AttributeTreeManager } from "@/components/attribute-tree-manager";
+import { RolesManager } from "@/components/roles-manager";
 
 const ATTRIBUTE_CATEGORIES = [
     "Company Detail",
@@ -56,6 +57,7 @@ const ATTRIBUTE_CATEGORIES = [
     "Portfolio Categories",
     "Alibaba Packages",
     "Departments",
+    "Role",
 ];
 
 function attributeNameColumnLabel(category: string): string {
@@ -129,6 +131,8 @@ export default function AttributesPage() {
     const isCompanyBusinessTypeCategory = selectedCategory === "Company Business Type";
     const isAlibabaPackagesCategory = selectedCategory === "Alibaba Packages";
     const isPortfolioCategoriesCategory = selectedCategory === "Portfolio Categories";
+    // "Role" is drm.roles (the assignable DRM roles) with its own add / edit / delete UI.
+    const isRoleCategory = selectedCategory === "Role";
     const extraColumnCount = (isPenaltyCategory ? 1 : 0) + (isGovtLeaveCategory ? 1 : 0) + (isAccountTaskCategory ? 2 : 0);
     const nameColumnLabel = attributeNameColumnLabel(selectedCategory);
 
@@ -147,7 +151,8 @@ export default function AttributesPage() {
             !isDepartmentCategory &&
             !isCompanyBusinessTypeCategory &&
             !isAlibabaPackagesCategory &&
-            !isPortfolioCategoriesCategory,
+            !isPortfolioCategoriesCategory &&
+            !isRoleCategory,
     });
 
     // Add mutation — mutationRequest throws on non-2xx so 401/403 messages
@@ -231,17 +236,11 @@ export default function AttributesPage() {
                 ) : isCompanyBusinessTypeCategory ? (
                     <CompanyBusinessTypeTree />
                 ) : isAlibabaPackagesCategory ? (
-                    <LegacyAttributeTree
-                        title="Alibaba Packages"
-                        queryKey="/api/attributes/alibaba-packages/tree"
-                        apiPath="/api/attributes/alibaba-packages/tree"
-                    />
+                    <AttributeTreeManager kind="alibaba-packages" title="Alibaba Packages" />
                 ) : isPortfolioCategoriesCategory ? (
-                    <LegacyAttributeTree
-                        title="Portfolio Categories"
-                        queryKey="/api/attributes/portfolio-categories/tree"
-                        apiPath="/api/attributes/portfolio-categories/tree"
-                    />
+                    <AttributeTreeManager kind="portfolio-categories" title="Portfolio Categories" />
+                ) : isRoleCategory ? (
+                    <RolesManager />
                 ) : (
                     <>
                         <div className="flex items-center justify-between mb-6">

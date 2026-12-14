@@ -1,5 +1,44 @@
 import { pool } from "../db";
 
+// Old-DRM rows are never deleted from legacy_archive: "delete" on the Attributes page
+// records them in drm.legacy_attribute_hidden and the lists / pickers leave them out.
+type LegacySourceTable =
+    | "webxl_attribute"
+    | "webxl_questions"
+    | "webxl_whatsapp"
+    | "webxl_penalty_head"
+    | "webxl_dollar_buyer"
+    | "webxl_department"
+    | "webxl_ab_packages"
+    | "webxl_portfolio_categories";
+
+/** SQL condition: the legacy row `alias` of `table` has not been hidden. */
+export function legacyNotHiddenSql(table: LegacySourceTable, alias: string): string {
+    return `NOT EXISTS (SELECT 1 FROM drm.legacy_attribute_hidden hh
+                         WHERE hh.source_table = '${table}' AND hh.legacy_pk = ${alias}._legacy_pk::text)`;
+}
+
+/** Hide the legacy rows of `table` matching `where` (params $1..). Returns how many newly hidden or already hidden. */
+async function hideLegacyRows(
+    table: LegacySourceTable,
+    where: string,
+    params: unknown[],
+    userId: string | null | undefined,
+): Promise<number> {
+    const n = params.length + 1;
+    const { rows } = await pool.query<{ n: number }>(
+        `WITH t AS (SELECT _legacy_pk::text AS pk FROM legacy_archive.${table} WHERE ${where}),
+              ins AS (
+                INSERT INTO drm.legacy_attribute_hidden (source_table, legacy_pk, hidden_by)
+                SELECT '${table}', pk, $${n}::uuid FROM t
+                ON CONFLICT (source_table, legacy_pk) DO NOTHING
+              )
+         SELECT count(*)::int AS n FROM t`,
+        [...params, userId ?? null],
+    );
+    return rows[0]?.n ?? 0;
+}
+
 /**
  * Legacy drm-attributes UI mapping (webexcels.pk): sidebar labels did not always
  * match migration refId names. Example: "Company Detail" listed business types
@@ -82,8 +121,9 @@ export async function fetchLegacyQaRows(): Promise<AttributeListRow[]> {
         _legacy_pk::text AS legacy_pk,
         trim(coalesce(qid, '0')) AS qid,
         trim(detail) AS detail
-      FROM legacy_archive.webxl_questions
+      FROM legacy_archive.webxl_questions q
       WHERE nullif(trim(detail), '') IS NOT NULL
+        AND ${legacyNotHiddenSql("webxl_questions", "q")}
       ORDER BY _legacy_pk::int ASC
     `);
 
@@ -130,7 +170,8 @@ export async function fetchLegacyWhatsappRows(): Promise<AttributeListRow[]> {
         _legacy_pk::text AS legacy_pk,
         nullif(trim(title), '') AS title,
         nullif(trim(message), '') AS message
-      FROM legacy_archive.webxl_whatsapp
+      FROM legacy_archive.webxl_whatsapp w
+      WHERE ${legacyNotHiddenSql("webxl_whatsapp", "w")}
       ORDER BY _legacy_pk::int ASC
     `);
     return rows.map((row) => ({
@@ -151,8 +192,9 @@ export async function fetchLegacyWhatsappRows(): Promise<AttributeListRow[]> {
 export async function fetchLegacyPenaltyHeadRows(): Promise<AttributeListRow[]> {
     const { rows } = await pool.query<{ legacy_pk: string; head: string; amount: string | null }>(`
       SELECT _legacy_pk::text AS legacy_pk, trim(head) AS head, nullif(trim(amount), '') AS amount
-      FROM legacy_archive.webxl_penalty_head
+      FROM legacy_archive.webxl_penalty_head ph
       WHERE nullif(trim(head), '') IS NOT NULL
+        AND ${legacyNotHiddenSql("webxl_penalty_head", "ph")}
       ORDER BY _legacy_pk::int ASC
     `);
     return rows.map((row) => ({
@@ -192,6 +234,7 @@ export async function fetchLegacyBuyerDetailRows(): Promise<AttributeListRow[]> 
         nullif(trim(u.name), '') AS user_name
       FROM legacy_archive.webxl_dollar_buyer b
       LEFT JOIN legacy_archive.webxl_user u ON u._legacy_pk::text = trim(b.user_id)
+      WHERE ${legacyNotHiddenSql("webxl_dollar_buyer", "b")}
       ORDER BY b._legacy_pk::int ASC
     `);
 
@@ -238,8 +281,9 @@ export type LegacyDepartmentRow = {
 export async function fetchLegacyDepartmentRows(): Promise<LegacyDepartmentRow[]> {
     const { rows } = await pool.query<{ legacy_pk: string; name: string; email: string | null }>(`
       SELECT _legacy_pk::text AS legacy_pk, trim(name) AS name, nullif(trim(email), '') AS email
-      FROM legacy_archive.webxl_department
+      FROM legacy_archive.webxl_department d
       WHERE nullif(trim(name), '') IS NOT NULL
+        AND ${legacyNotHiddenSql("webxl_department", "d")}
       ORDER BY _legacy_pk::int ASC
     `);
     return rows.map((row) => ({
@@ -265,8 +309,9 @@ async function fetchRefIdHierarchyTree(
         trim(id) AS legacy_id,
         trim(name) AS name,
         trim(coalesce(ref_id, '0')) AS parent_ref
-      FROM legacy_archive.${table}
+      FROM legacy_archive.${table} t
       WHERE nullif(trim(name), '') IS NOT NULL
+        AND ${legacyNotHiddenSql(table, "t")}
       ORDER BY trim(name) ASC
     `);
 
@@ -331,6 +376,7 @@ export async function fetchLegacyAttributesForCategory(
       WHERE trim(a."refId") = ANY($1::text[])
         AND nullif(trim(a.name), '') IS NOT NULL
         AND a._legacy_pk::text <> ALL($2::text[])
+        AND ${legacyNotHiddenSql("webxl_attribute", "a")}
       ORDER BY a._legacy_pk::int
     `,
         [refIds, LEGACY_MISFILE_IDS],
@@ -415,40 +461,22 @@ export function parseLegacyQuestionId(id: string): string | null {
     return pk || null;
 }
 
-/** Delete one legacy Q&A row; questions (qid 0) also remove their answers. */
-export async function deleteLegacyQuestionRow(legacyPk: string): Promise<boolean> {
+/** Hide one legacy Q&A row; a question (qid 0) also hides its answers. */
+export async function deleteLegacyQuestionRow(legacyPk: string, userId?: string | null): Promise<boolean> {
     const { rows } = await pool.query<{ id: string; qid: string }>(
-        `
-      SELECT trim(id) AS id, trim(coalesce(qid, '0')) AS qid
-      FROM legacy_archive.webxl_questions
-      WHERE _legacy_pk::text = $1
-      LIMIT 1
-    `,
+        `SELECT trim(id) AS id, trim(coalesce(qid, '0')) AS qid
+           FROM legacy_archive.webxl_questions WHERE _legacy_pk::text = $1 LIMIT 1`,
         [legacyPk],
     );
     if (!rows.length) return false;
-    const row = rows[0];
-    if (row.qid === "0") {
-        await pool.query(`DELETE FROM legacy_archive.webxl_questions WHERE trim(qid) = $1`, [row.id]);
-        const { rowCount } = await pool.query(
-            `DELETE FROM legacy_archive.webxl_questions WHERE _legacy_pk::text = $1`,
-            [legacyPk],
-        );
-        return (rowCount ?? 0) > 0;
+    if (rows[0].qid === "0") {
+        await hideLegacyRows("webxl_questions", "trim(qid) = $1", [rows[0].id], userId);
     }
-    const { rowCount } = await pool.query(
-        `DELETE FROM legacy_archive.webxl_questions WHERE _legacy_pk::text = $1`,
-        [legacyPk],
-    );
-    return (rowCount ?? 0) > 0;
+    return (await hideLegacyRows("webxl_questions", "_legacy_pk::text = $1", [legacyPk], userId)) > 0;
 }
 
-export async function deleteLegacyAttributeRow(legacyPk: string): Promise<boolean> {
-    const { rowCount } = await pool.query(
-        `DELETE FROM legacy_archive.webxl_attribute WHERE _legacy_pk::text = $1`,
-        [legacyPk],
-    );
-    return (rowCount ?? 0) > 0;
+export async function deleteLegacyAttributeRow(legacyPk: string, userId?: string | null): Promise<boolean> {
+    return (await hideLegacyRows("webxl_attribute", "_legacy_pk::text = $1", [legacyPk], userId)) > 0;
 }
 
 function parseLegacyPrefixedId(id: string, prefix: string): string | null {
@@ -467,37 +495,26 @@ export const parseLegacyPortfolioCatId = (id: string) => parseLegacyPrefixedId(i
 async function deleteLegacyHierarchyRow(
     table: "webxl_ab_packages" | "webxl_portfolio_categories",
     legacyPk: string,
+    userId?: string | null,
 ): Promise<boolean> {
     const { rows } = await pool.query<{ legacy_id: string }>(
         `SELECT trim(id) AS legacy_id FROM legacy_archive.${table} WHERE _legacy_pk::text = $1 LIMIT 1`,
         [legacyPk],
     );
     if (!rows.length) return false;
-    await pool.query(`DELETE FROM legacy_archive.${table} WHERE trim(ref_id) = $1`, [rows[0].legacy_id]);
-    const { rowCount } = await pool.query(
-        `DELETE FROM legacy_archive.${table} WHERE _legacy_pk::text = $1`,
-        [legacyPk],
-    );
-    return (rowCount ?? 0) > 0;
+    await hideLegacyRows(table, "trim(ref_id) = $1", [rows[0].legacy_id], userId);
+    return (await hideLegacyRows(table, "_legacy_pk::text = $1", [legacyPk], userId)) > 0;
 }
 
-export async function deleteLegacyWhatsappRow(legacyPk: string): Promise<boolean> {
-    const { rowCount } = await pool.query(
-        `DELETE FROM legacy_archive.webxl_whatsapp WHERE _legacy_pk::text = $1`,
-        [legacyPk],
-    );
-    return (rowCount ?? 0) > 0;
-}
+const hideOne = (table: LegacySourceTable) => async (legacyPk: string, userId?: string | null): Promise<boolean> =>
+    (await hideLegacyRows(table, "_legacy_pk::text = $1", [legacyPk], userId)) > 0;
 
-export async function deleteLegacyPenaltyHeadRow(legacyPk: string): Promise<boolean> {
-    const { rowCount } = await pool.query(
-        `DELETE FROM legacy_archive.webxl_penalty_head WHERE _legacy_pk::text = $1`,
-        [legacyPk],
-    );
-    return (rowCount ?? 0) > 0;
-}
+export const deleteLegacyWhatsappRow = hideOne("webxl_whatsapp");
+export const deleteLegacyPenaltyHeadRow = hideOne("webxl_penalty_head");
+export const deleteLegacyDepartmentRow = hideOne("webxl_department");
 
-export async function deleteLegacyBuyerRow(legacyPk: string): Promise<boolean> {
+/** Hide a legacy buyer; a main buyer (ref_id 0) also hides its references. */
+export async function deleteLegacyBuyerRow(legacyPk: string, userId?: string | null): Promise<boolean> {
     const { rows } = await pool.query<{ legacy_id: string; ref_id: string; user_id: string | null }>(
         `SELECT trim(id) AS legacy_id, trim(coalesce(ref_id,'0')) AS ref_id, nullif(trim(user_id), '') AS user_id
          FROM legacy_archive.webxl_dollar_buyer WHERE _legacy_pk::text = $1 LIMIT 1`,
@@ -505,33 +522,22 @@ export async function deleteLegacyBuyerRow(legacyPk: string): Promise<boolean> {
     );
     if (!rows.length) return false;
     if (rows[0].ref_id === "0") {
-        await pool.query(
-            `DELETE FROM legacy_archive.webxl_dollar_buyer
-             WHERE trim(ref_id) = $1 OR ($2::text IS NOT NULL AND trim(ref_id) = $2)`,
+        await hideLegacyRows(
+            "webxl_dollar_buyer",
+            "trim(ref_id) = $1 OR ($2::text IS NOT NULL AND trim(ref_id) = $2)",
             [rows[0].legacy_id, rows[0].user_id],
+            userId,
         );
     }
-    const { rowCount } = await pool.query(
-        `DELETE FROM legacy_archive.webxl_dollar_buyer WHERE _legacy_pk::text = $1`,
-        [legacyPk],
-    );
-    return (rowCount ?? 0) > 0;
+    return (await hideLegacyRows("webxl_dollar_buyer", "_legacy_pk::text = $1", [legacyPk], userId)) > 0;
 }
 
-export async function deleteLegacyDepartmentRow(legacyPk: string): Promise<boolean> {
-    const { rowCount } = await pool.query(
-        `DELETE FROM legacy_archive.webxl_department WHERE _legacy_pk::text = $1`,
-        [legacyPk],
-    );
-    return (rowCount ?? 0) > 0;
+export async function deleteLegacyAbPackageRow(legacyPk: string, userId?: string | null): Promise<boolean> {
+    return deleteLegacyHierarchyRow("webxl_ab_packages", legacyPk, userId);
 }
 
-export async function deleteLegacyAbPackageRow(legacyPk: string): Promise<boolean> {
-    return deleteLegacyHierarchyRow("webxl_ab_packages", legacyPk);
-}
-
-export async function deleteLegacyPortfolioCatRow(legacyPk: string): Promise<boolean> {
-    return deleteLegacyHierarchyRow("webxl_portfolio_categories", legacyPk);
+export async function deleteLegacyPortfolioCatRow(legacyPk: string, userId?: string | null): Promise<boolean> {
+    return deleteLegacyHierarchyRow("webxl_portfolio_categories", legacyPk, userId);
 }
 
 export function mergeAttributeLists(

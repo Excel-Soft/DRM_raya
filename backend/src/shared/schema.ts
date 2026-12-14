@@ -2859,6 +2859,9 @@ export const projectDetails = drmSchema.table("project_details", {
   evidenceUrl: text("evidence_url"), // Logo/Banner/Certificates link
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  // Soft delete (Attributes page): rows with deleted_at are left out of every list.
+  deletedAt: timestamp("deleted_at", { withTimezone: true }),
+  deletedBy: uuid("deleted_by"),
 });
 
 export const projectDocuments = drmSchema.table("project_documents", {

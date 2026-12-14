@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { db } from "../db";
 import { attributes } from "@shared/schema";
-import { eq, asc, inArray } from "drizzle-orm";
+import { eq, asc, inArray, and, or, isNull } from "drizzle-orm";
 import {
     deleteLegacyAbPackageRow,
     deleteLegacyAttributeRow,
@@ -11,11 +11,9 @@ import {
     deleteLegacyPortfolioCatRow,
     deleteLegacyQuestionRow,
     deleteLegacyWhatsappRow,
-    fetchAlibabaPackagesTree,
     fetchCompanyBusinessCategoryTree,
     fetchLegacyAttributesForCategory,
     fetchLegacyDepartmentRows,
-    fetchPortfolioCategoriesTree,
     filterModernRowsForSidebar,
     mergeAttributeLists,
     parseLegacyAbPackageId,
@@ -32,6 +30,9 @@ import {
 import { z } from "zod";
 import { requireActionPermission } from "./middleware/action-permission.middleware";
 import { AuditLogService } from "./services/audit-log.service";
+import { requireRole } from "../middleware/auth.middleware";
+import { ATTRIBUTE_DELETE_ROLES, ATTRIBUTE_WRITE_ROLES } from "../utils/attribute-roles";
+import { createTreeItem, deleteTreeItem, fetchAttributeTree, parseTreeKind, updateTreeItem } from "../utils/attribute-trees";
 
 const router = Router();
 
@@ -93,28 +94,89 @@ router.get(
     },
 );
 
+// Alibaba Packages / Portfolio Categories: editable trees in drm.ab_packages /
+// drm.portfolio_categories (copied from the legacy archive, which is never written).
+// Add / edit: everyone who can open the Attributes page; delete: admin and HOD only.
 router.get(
-    "/attributes/alibaba-packages/tree",
+    "/attributes/:kind(alibaba-packages|portfolio-categories)/tree",
     requireActionPermission("attributes.view"),
-    async (_req, res) => {
+    async (req, res) => {
         try {
-            res.json(await fetchAlibabaPackagesTree());
+            res.json(await fetchAttributeTree(parseTreeKind(String(req.params.kind))!));
         } catch (error) {
-            console.error("Error fetching alibaba packages tree:", error);
-            res.status(500).json({ error: "Failed to fetch alibaba packages" });
+            console.error("Error fetching attribute tree:", error);
+            res.status(500).json({ error: "Failed to fetch items" });
         }
     },
 );
 
-router.get(
-    "/attributes/portfolio-categories/tree",
-    requireActionPermission("attributes.view"),
-    async (_req, res) => {
+const treeItemSchema = z.object({
+    name: z.string().trim().min(1).max(200).optional(),
+    parentId: z.string().uuid().nullable().optional(),
+    price: z.coerce.number().min(0).nullable().optional(),
+    kind: z.enum(["package", "service"]).nullable().optional(),
+});
+
+router.post(
+    "/attributes/:kind(alibaba-packages|portfolio-categories)/items",
+    requireRole(...ATTRIBUTE_WRITE_ROLES),
+    async (req, res) => {
+        const kind = parseTreeKind(String(req.params.kind))!;
+        const parsed = treeItemSchema.safeParse(req.body);
+        if (!parsed.success || !parsed.data.name) return res.status(400).json({ error: "Name is required" });
         try {
-            res.json(await fetchPortfolioCategoriesTree());
+            const item = await createTreeItem(kind, parsed.data, actorId(req) ?? null);
+            await AuditLogService.record({
+                actorUserId: actorId(req), action: "attributes.create", module: "attributes",
+                entityType: kind, entityId: item.id, after: parsed.data, req,
+            });
+            res.status(201).json(item);
+        } catch (error: any) {
+            res.status(400).json({ error: error?.message || "Failed to add item" });
+        }
+    },
+);
+
+router.patch(
+    "/attributes/:kind(alibaba-packages|portfolio-categories)/items/:id",
+    requireRole(...ATTRIBUTE_WRITE_ROLES),
+    async (req, res) => {
+        const kind = parseTreeKind(String(req.params.kind))!;
+        const parsed = treeItemSchema.safeParse(req.body);
+        if (!parsed.success || !z.string().uuid().safeParse(req.params.id).success) {
+            return res.status(400).json({ error: "Invalid data" });
+        }
+        try {
+            const item = await updateTreeItem(kind, String(req.params.id), parsed.data, actorId(req) ?? null);
+            if (!item) return res.status(404).json({ error: "Item not found" });
+            await AuditLogService.record({
+                actorUserId: actorId(req), action: "attributes.update", module: "attributes",
+                entityType: kind, entityId: item.id, after: parsed.data, req,
+            });
+            res.json(item);
+        } catch (error: any) {
+            res.status(400).json({ error: error?.message || "Failed to update item" });
+        }
+    },
+);
+
+router.delete(
+    "/attributes/:kind(alibaba-packages|portfolio-categories)/items/:id",
+    requireRole(...ATTRIBUTE_DELETE_ROLES),
+    async (req, res) => {
+        const kind = parseTreeKind(String(req.params.kind))!;
+        if (!z.string().uuid().safeParse(req.params.id).success) return res.status(400).json({ error: "Invalid id" });
+        try {
+            const removed = await deleteTreeItem(kind, String(req.params.id), actorId(req) ?? null);
+            if (!removed) return res.status(404).json({ error: "Item not found" });
+            await AuditLogService.record({
+                actorUserId: actorId(req), action: "attributes.delete", module: "attributes",
+                entityType: kind, entityId: String(req.params.id), before: { names: removed }, req,
+            });
+            res.json({ success: true, removed });
         } catch (error) {
-            console.error("Error fetching portfolio categories tree:", error);
-            res.status(500).json({ error: "Failed to fetch portfolio categories" });
+            console.error("Error deleting attribute tree item:", error);
+            res.status(500).json({ error: "Failed to delete item" });
         }
     },
 );
@@ -137,7 +199,7 @@ router.get(
                 entries = await db
                     .select()
                     .from(attributes)
-                    .where(inArray(attributes.category, modernCategories))
+                    .where(and(inArray(attributes.category, modernCategories), isNull(attributes.deletedAt)))
                     .orderBy(asc(attributes.createdAt));
                 entries = await filterModernRowsForSidebar(category, entries);
             }
@@ -207,7 +269,7 @@ router.delete(
             const id = String(req.params.id);
             const legacyAttrPk = parseLegacyAttributeId(id);
             if (legacyAttrPk) {
-                const deleted = await deleteLegacyAttributeRow(legacyAttrPk);
+                const deleted = await deleteLegacyAttributeRow(legacyAttrPk, actorId(req) ?? null);
                 if (!deleted) {
                     return res.status(404).json({ error: "Legacy attribute not found" });
                 }
@@ -224,7 +286,7 @@ router.delete(
             }
             const legacyQuestionPk = parseLegacyQuestionId(id);
             if (legacyQuestionPk) {
-                const deleted = await deleteLegacyQuestionRow(legacyQuestionPk);
+                const deleted = await deleteLegacyQuestionRow(legacyQuestionPk, actorId(req) ?? null);
                 if (!deleted) {
                     return res.status(404).json({ error: "Legacy Q&A row not found" });
                 }
@@ -242,7 +304,7 @@ router.delete(
 
             const legacyArchiveDeletes: Array<{
                 pk: string | null;
-                remove: (id: string) => Promise<boolean>;
+                remove: (id: string, userId?: string | null) => Promise<boolean>;
                 entityType: string;
                 legacySource: string;
             }> = [
@@ -255,7 +317,7 @@ router.delete(
             ];
             for (const entry of legacyArchiveDeletes) {
                 if (!entry.pk) continue;
-                const deleted = await entry.remove(entry.pk);
+                const deleted = await entry.remove(entry.pk, actorId(req) ?? null);
                 if (!deleted) {
                     return res.status(404).json({ error: "Legacy row not found" });
                 }
@@ -276,7 +338,11 @@ router.delete(
                 .from(attributes)
                 .where(eq(attributes.id, id));
 
-            await db.delete(attributes).where(eq(attributes.id, id));
+            // Soft delete (and its child rows, e.g. a question's answers / a buyer's references).
+            await db
+                .update(attributes)
+                .set({ deletedAt: new Date(), deletedBy: actorId(req) ?? null })
+                .where(and(or(eq(attributes.id, id), eq(attributes.parentId, id)), isNull(attributes.deletedAt)));
 
             await AuditLogService.record({
                 actorUserId: actorId(req),
