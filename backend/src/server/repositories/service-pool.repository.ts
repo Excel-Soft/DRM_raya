@@ -86,7 +86,7 @@ export class ServicePoolRepository {
       }
 
       if (currentQ) {
-        whereParts.push(`spe.started_at >= date_trunc('quarter', now())`);
+        whereParts.push(`spe.started_at >= (date_trunc('quarter', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')`);
       }
     }
 
@@ -339,7 +339,7 @@ export class ServicePoolRepository {
         COUNT(*) FILTER (WHERE spe.status = 'active') AS "allInService",
         COUNT(*) FILTER (WHERE spe.dropout_category = 'dropout_in_1_year') AS "dropoutIn1Year",
         COUNT(*) FILTER (WHERE spe.dropout_category = 'dropout_more_than_1_year') AS "dropoutMoreThan1Year",
-        COUNT(*) FILTER (WHERE spe.started_at >= date_trunc('quarter', now())) AS "currentQ",
+        COUNT(*) FILTER (WHERE spe.started_at >= (date_trunc('quarter', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')) AS "currentQ",
         (
           SELECT COUNT(*) FROM (
             SELECT spe2.customer_id FROM drm.service_pool_entries spe2

@@ -328,7 +328,7 @@ export async function fetchLegacyMonthBuyingUsd(pool: Pool): Promise<number> {
     `SELECT coalesce(sum(${NUM("dollars")}), 0)::float AS usd
      FROM legacy_archive.webxl_dollars_received_history
      WHERE date_trunc('month', NULLIF(left(coalesce(buy_date, create_at), 10), '')::date)
-           = date_trunc('month', CURRENT_DATE)`,
+           = date_trunc('month', ((now() AT TIME ZONE 'Asia/Karachi')::date))`,
   );
   return Number(rows[0]?.usd || 0);
 }

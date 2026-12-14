@@ -155,9 +155,9 @@ async function loadLegacyDdDelayQueue(limit = 150): Promise<DdLegacyQueueRow[]> 
          AND (
            (
              btrim(a.assign_date) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'
-             AND btrim(a.assign_date) >= to_char((current_date - interval '3 months')::date, 'YYYY-MM-DD')
+             AND btrim(a.assign_date) >= to_char((((now() AT TIME ZONE 'Asia/Karachi')::date) - interval '3 months')::date, 'YYYY-MM-DD')
            )
-           OR left(btrim(coalesce(a.last_update, '')), 10) = to_char(current_date, 'YYYY-MM-DD')
+           OR left(btrim(coalesce(a.last_update, '')), 10) = to_char(((now() AT TIME ZONE 'Asia/Karachi')::date), 'YYYY-MM-DD')
          )
     ),
     latest_assign AS (

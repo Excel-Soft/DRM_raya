@@ -22,6 +22,8 @@ import {
 import { eq, desc, sql, and, gte, lte } from "drizzle-orm";
 import { z } from "zod";
 import { NotificationService } from "./services/notification-service";
+import { notifyUserIds, notifyFromSql, notifyProjectCreated, notifyHodsOfSubmission } from "../utils/action-notify";
+import { pkTodayYmd, pkMidnight, dateColumnYmd } from "../utils/pk-time";
 import {
   companyHasActiveGm,
   companyHasBlockingTempGm,
@@ -393,7 +395,7 @@ async function ensureLoanTermsReadyForReceivable(
               admin_approved_by = COALESCE($2, admin_approved_by),
               admin_approved_at = COALESCE(admin_approved_at, now()),
               admin_comment = COALESCE(admin_comment, 'Auto-approved on Account Manager final approval'),
-              agreed_return_date = COALESCE(agreed_return_date, (CURRENT_DATE + INTERVAL '30 days')::date),
+              agreed_return_date = COALESCE(agreed_return_date, (((now() AT TIME ZONE 'Asia/Karachi')::date) + INTERVAL '30 days')::date),
               loan_amount_usd = CASE WHEN COALESCE(loan_amount_usd, 0) = 0 THEN $3 ELSE loan_amount_usd END,
               updated_at = now()
         WHERE gm_id = $1`,
@@ -1241,12 +1243,12 @@ export function registerAccountRoutes(app: Express) {
           COALESCE(SUM(loan_amount) FILTER (WHERE gm_type_canonical='LOAN'),0)::numeric AS loan_amount,
           COUNT(*) FILTER (
             WHERE gm_type_canonical='LOAN' AND return_status IS DISTINCT FROM 'RETURNED'
-              AND agreed_return_date IS NOT NULL AND agreed_return_date < CURRENT_DATE
+              AND agreed_return_date IS NOT NULL AND agreed_return_date < ((now() AT TIME ZONE 'Asia/Karachi')::date)
           )::int AS loan_overdue_count,
           COUNT(*) FILTER (
             WHERE gm_type_canonical='LOAN' AND return_status IS DISTINCT FROM 'RETURNED'
-              AND agreed_return_date IS NOT NULL AND agreed_return_date >= CURRENT_DATE
-              AND agreed_return_date <= CURRENT_DATE + $${dueSoonIdx}::int
+              AND agreed_return_date IS NOT NULL AND agreed_return_date >= ((now() AT TIME ZONE 'Asia/Karachi')::date)
+              AND agreed_return_date <= ((now() AT TIME ZONE 'Asia/Karachi')::date) + $${dueSoonIdx}::int
           )::int AS loan_due_soon_count
         FROM base
       `;
@@ -1273,13 +1275,13 @@ export function registerAccountRoutes(app: Express) {
       if (q.loanStatus === "OVERDUE") {
         loanStatusSql =
           " AND e.is_loan::text IN ('1','true') AND l.return_status IS DISTINCT FROM 'RETURNED'" +
-          " AND l.agreed_return_date IS NOT NULL AND l.agreed_return_date < CURRENT_DATE";
+          " AND l.agreed_return_date IS NOT NULL AND l.agreed_return_date < ((now() AT TIME ZONE 'Asia/Karachi')::date)";
       } else if (q.loanStatus === "DUE_SOON") {
         const dueSoonIdxRecent = recentFilters.nextIdx;
         loanStatusExtraParams.push(q.dueSoonDays);
         loanStatusSql =
           " AND e.is_loan::text IN ('1','true') AND l.return_status IS DISTINCT FROM 'RETURNED'" +
-          ` AND l.agreed_return_date IS NOT NULL AND l.agreed_return_date >= CURRENT_DATE AND l.agreed_return_date <= CURRENT_DATE + $${dueSoonIdxRecent}::int`;
+          ` AND l.agreed_return_date IS NOT NULL AND l.agreed_return_date >= ((now() AT TIME ZONE 'Asia/Karachi')::date) AND l.agreed_return_date <= ((now() AT TIME ZONE 'Asia/Karachi')::date) + $${dueSoonIdxRecent}::int`;
       }
       const limitIdx = recentFilters.nextIdx + loanStatusExtraParams.length;
       const recentParams = [...recentFilters.params, ...loanStatusExtraParams, q.recentLimit];
@@ -1398,7 +1400,7 @@ export function registerAccountRoutes(app: Express) {
         return "NONE";
       };
 
-      const todayStart = new Date(new Date().toDateString());
+      const todayYmd = pkTodayYmd();
       const recentGms = recentRes.rows.map((r: any) => {
         const type = r.gm_type_canonical as string;
         // amount_usd is already net of the Alibaba discount — see note on order_dollar above.
@@ -1408,7 +1410,7 @@ export function registerAccountRoutes(app: Express) {
           type === "LOAN" &&
           r.return_status !== "RETURNED" &&
           !!r.agreed_return_date &&
-          new Date(r.agreed_return_date) < todayStart;
+          (dateColumnYmd(r.agreed_return_date) ?? "9999-12-31") < todayYmd;
         return {
           id: r.id,
           gmType: type,
@@ -1612,12 +1614,12 @@ export function registerAccountRoutes(app: Express) {
         notes: r.notes ?? null,
       }));
 
-      const todayStart = new Date(new Date().toDateString());
+      const todayYmd = pkTodayYmd();
       let loanTerms: any = null;
       if (loanRes.rows.length > 0) {
         const l = loanRes.rows[0];
         const overdue =
-          l.return_status !== "RETURNED" && !!l.agreed_return_date && new Date(l.agreed_return_date) < todayStart;
+          l.return_status !== "RETURNED" && !!l.agreed_return_date && (dateColumnYmd(l.agreed_return_date) ?? "9999-12-31") < todayYmd;
         loanTerms = {
           loanAmountUsd: l.loan_amount_usd != null ? String(l.loan_amount_usd) : null,
           companyCopayUsd: l.company_copay_usd != null ? String(l.company_copay_usd) : null,
@@ -2151,6 +2153,7 @@ export function registerAccountRoutes(app: Express) {
       // re-running this idempotent action must not create duplicate financial
       // or approval-stage rows for an already-existing project.
       if (created) {
+        // (department managers are notified inside createOrLinkProjectForGm)
         try {
           await getOrCreateProductPostingWorkflow(projectId);
         } catch (wfErr) {
@@ -2568,12 +2571,28 @@ export function registerAccountRoutes(app: Express) {
                    notes           = CASE WHEN $2::text IS NOT NULL THEN coalesce(notes,'') || ' [Account Rejected: ' || $2 || ']' ELSE notes END,
                    updated_at      = now()
              where id = $1 and approval_status = 'pending_managers' and account_manager_status = 'pending'${rejectScope}
-             returning id, drm_id, status, approval_status, notes, created_at, updated_at
+             returning id, drm_id, status, approval_status, notes, created_at, updated_at, company_name
           `,
         rejectParams,
       );
       if (!rows[0]) return res.status(404).json({ error: "GM entry not found or already processed" });
       await revertGmInvoicesToHodOnReject(rows[0].id, req.user.userId, req);
+      void notifyFromSql(
+        `SELECT coalesce(g.sales_person_id::text, c.owner_user_id::text, g.created_by::text) AS uid,
+                g.created_by::text AS uid2
+           FROM drm.gm_entries g LEFT JOIN drm.customers c ON c.id = g.customer_id
+          WHERE g.id = $1`,
+        [rows[0].id],
+        {
+          actorId: req.user.userId,
+          message: `Your GM entry ${rows[0].drm_id ? `${rows[0].drm_id} ` : ""}for '${rows[0].company_name || "Unknown"}' was rejected by the Account Manager${reason ? `: ${reason}` : "."}`,
+          type: "WARNING",
+          module: "gm",
+          entityType: "gm_entry",
+          entityId: String(rows[0].id),
+          targetUrl: "/gm-pool",
+        },
+      );
       res.json({ success: true, id: rows[0].id, drmId: rows[0].drm_id, status: "Account Rejected", approvalStatus: "rejected_by_account_manager" });
     } catch (error) {
       console.error("Error rejecting GM entry:", error);
@@ -2909,6 +2928,7 @@ export function registerAccountRoutes(app: Express) {
 
       // Start projects (once per item).
       const started: string[] = [];
+      const startedProjectIds: string[] = [];
       for (const it of parts) {
         if (it.started) continue;
         const itemPaid = Number(it.paid) + it.share;
@@ -2919,17 +2939,20 @@ export function registerAccountRoutes(app: Express) {
             GROUP BY 1 ORDER BY count(*) DESC LIMIT 1`,
           [it.item],
         );
-        await client.query(
+        const insProj = await client.query(
           `INSERT INTO drm.projects
              (customer_id, name, description, owner_user_id, department_type, project_type, status, start_date, notes, created_by)
-           VALUES ($1, $2, $2, $3, $4, 'INVOICE_ROOT', 'Active', now(), $5, $6)`,
+           VALUES ($1, $2, $2, $3, $4, 'INVOICE_ROOT', 'Active', now(), $5, $6)
+           RETURNING id`,
           [inv.customer_id, it.item, inv.sales_user_id || userId, dept.rows[0]?.department_type ?? null,
            `make-invoice item ${it.id}`, userId],
         );
         started.push(it.item);
+        if (insProj.rows[0]?.id) startedProjectIds.push(String(insProj.rows[0].id));
       }
 
       await client.query("COMMIT");
+      for (const pid of startedProjectIds) void notifyProjectCreated(pid, userId);
       res.status(201).json({ success: true, received, fullyPaid, projectsStarted: started });
     } catch (error: any) {
       await client.query("ROLLBACK").catch(() => {});
@@ -3333,6 +3356,18 @@ export function registerAccountRoutes(app: Express) {
         );
       }
 
+      // Pending invoices land in the HOD approval queue (/api/hod/approvals) — tell the HODs.
+      if (invoice && ["pending", "waiting"].includes(String((invoice as any).status || "").toLowerCase())) {
+        void notifyHodsOfSubmission({
+          actorId: getUserId(req),
+          what: `invoice ${(invoice as any).invoiceNumber || ""}`.trim(),
+          company: (invoice as any).customerName,
+          module: "invoice",
+          entityType: "invoice",
+          entityId: String(invoice.id),
+        });
+      }
+
       res.status(201).json(invoice);
     } catch (error) {
       if (error instanceof z.ZodError) {
@@ -3428,7 +3463,7 @@ export function registerAccountRoutes(app: Express) {
           const ownerUserId = existing.createdByUserId;
           const projectName = `Proj-${(existing.customerName || "").replace(/\s+/g, '-').substring(0, 15) || existing.id.substring(0, 8)}`;
           
-          await createOrLinkProjectForLegacySource({
+          const legacyGen: any = await createOrLinkProjectForLegacySource({
             sourceId: existing.id,
             customerId: existing.customerId,
             ownerUserId,
@@ -3437,10 +3472,24 @@ export function registerAccountRoutes(app: Express) {
             actorUserId,
             req,
           });
+          // (department managers are notified inside createOrLinkProjectForLegacySource)
         } catch (genErr) {
           console.error("Error auto-creating project on invoice status update:", genErr);
           // Non-fatal, allow the update to succeed
         }
+      }
+
+      if (writable.status !== undefined && String(writable.status) !== String(existing.status)) {
+        const st = String(writable.status);
+        void notifyUserIds([existing.createdByUserId], {
+          actorId: (req.user as any)?.userId ?? (req.user as any)?.id,
+          message: `Your invoice ${existing.invoiceNumber || ""} for '${existing.customerName || "Unknown"}' status changed to ${st} by Accounts.`.replace(/\s+/g, " "),
+          type: st === "Paid" ? "SUCCESS" : /cancel|void|overdue|reject/i.test(st) ? "WARNING" : "INFO",
+          module: "account",
+          entityType: "invoice",
+          entityId: String(existing.id),
+          targetUrl: "/sales/dashboard",
+        });
       }
 
       await AuditLogService.record({
@@ -3754,6 +3803,17 @@ export function registerAccountRoutes(app: Express) {
         [status, req.params.id]
       );
       if (rows.length === 0) return res.status(404).json({ error: "Entry not found" });
+      if (status !== "pending") {
+        void notifyUserIds([rows[0].created_by], {
+          actorId: (req.user as any)?.userId,
+          message: `Your Temp GM for '${rows[0].company_name || "Unknown"}' has been ${status === "approved" ? "approved" : "rejected"}${status === "rejected" && rows[0].comment ? `: ${rows[0].comment}` : "."}`,
+          type: status === "approved" ? "SUCCESS" : "WARNING",
+          module: "gm",
+          entityType: "temp_gm_entry",
+          entityId: String(rows[0].id),
+          targetUrl: "/gm-pool",
+        });
+      }
       res.json(rows[0]);
     } catch (error) {
       console.error("Error updating temp GM entry:", error);
@@ -3952,6 +4012,28 @@ export function registerAccountRoutes(app: Express) {
         [req.params.id, parsed.data.status],
       );
       if (rows.length === 0) return res.status(404).json({ error: "Entry not found" });
+      {
+        const st = parsed.data.status;
+        if (st !== "Pending") {
+          void notifyFromSql(
+            `SELECT created_by_user_id::text AS uid FROM drm.refund_gm_entries WHERE id = $1`,
+            [rows[0].id],
+            {
+              actorId: req.user.userId,
+              message: st === "Approved"
+                ? "Your Refund GM request has been approved."
+                : st === "Clear"
+                ? "Your Refund GM request has been cleared."
+                : "Your Refund GM request has been rejected.",
+              type: st === "Rejected" ? "WARNING" : "SUCCESS",
+              module: "gm",
+              entityType: "refund_gm_entry",
+              entityId: String(rows[0].id),
+              targetUrl: "/gm-pool",
+            },
+          );
+        }
+      }
       res.json(rows[0]);
     } catch (error) {
       console.error("Error updating refund GM status:", error);
@@ -4403,6 +4485,15 @@ export function registerAccountRoutes(app: Express) {
             invoiceNumber: cur.rows[0]?.invoiceNumber,
           });
         }
+        void notifyUserIds([row.createdBy], {
+          actorId: actorUserId,
+          message: `Your invoice for '${row.company || "Unknown"}' was marked Not Pay by the Account Manager${note ? `: ${note}` : "."}`,
+          type: "WARNING",
+          module: "invoice-workflow",
+          entityType: "invoice",
+          entityId: String(id),
+          targetUrl: "/sales/dashboard",
+        });
         return res.json({ success: true, notPay: true });
       }
 
@@ -4633,6 +4724,19 @@ export function registerAccountRoutes(app: Express) {
         quotation = { ...upd.rows[0], source: 'standard_invoice' };
       }
 
+      if (!approving && quotation?.createdBy) {
+        const label = quotation.source === 'quotation' ? 'quotation' : 'invoice';
+        void notifyUserIds([quotation.createdBy], {
+          actorId: actorUserId,
+          message: `Your ${label} for '${quotation.company || row.company || "Unknown"}' was rejected by the Account Manager${note ? `: ${note}` : "."}`,
+          type: "WARNING",
+          module: "invoice-workflow",
+          entityType: label,
+          entityId: String(quotation.id ?? id),
+          targetUrl: "/sales/dashboard",
+        });
+      }
+
       if (approving) {
         const ownerUserId = quotation.createdBy;
         const projectName = customProjectName || (quotation.source === 'product_posting' ? 'Alibaba Product Posting' : `Proj-${(quotation.company || "").replace(/\s+/g, '-').substring(0, 15) || quotation.id.substring(0, 8)}`);
@@ -4795,6 +4899,9 @@ export function registerAccountRoutes(app: Express) {
             // entries. (The sales-exec approval notification above no longer
             // depends on this gate — see the D-018 comment above.)
             if (genResult.created) {
+              // invoice-to-project.service notifies for its own projects; only the
+              // Product Posting inline INSERT above needs it here.
+              if (genResult === productPostingGenResult) void notifyProjectCreated(newProjectId, actorUserId);
               if (amount) {
                 const financialId = crypto.randomUUID();
                 await pool.query(
@@ -4978,7 +5085,7 @@ export function registerAccountRoutes(app: Express) {
 
           const effectivePaidDate = paidDate
             ? String(paidDate)
-            : (status === 'paid' ? new Date().toISOString().slice(0, 10) : null);
+            : (status === 'paid' ? pkTodayYmd() : null);
 
           const { rows } = await client.query(`
             UPDATE drm.ab_payments
@@ -5029,6 +5136,25 @@ export function registerAccountRoutes(app: Express) {
 
           return rows[0];
         });
+
+        if (updatedRow && status !== 'pending') {
+          const bad = ['rejected', 'cancelled', 'voided', 'refund'].includes(status);
+          void notifyFromSql(
+            `SELECT coalesce(g.sales_person_id::text, a.created_by::text) AS uid, a.created_by::text AS uid2
+               FROM drm.ab_payments a LEFT JOIN drm.gm_entries g ON g.id = a.gm_entry_id
+              WHERE a.id::text = $1::text`,
+            [String(id)],
+            {
+              actorId: userId,
+              message: `AB payment for '${updatedRow.company_name || "Unknown"}' is now ${status}${bad && reason ? `: ${String(reason).trim()}` : "."}`,
+              type: status === 'paid' ? "SUCCESS" : bad ? "WARNING" : "INFO",
+              module: "dollar_system",
+              entityType: "ab_payment",
+              entityId: String(id),
+              targetUrl: "/gm-pool",
+            },
+          );
+        }
 
         return res.json({ success: true, data: updatedRow });
       } catch (err: any) {
@@ -5534,16 +5660,14 @@ export function registerAccountRoutes(app: Express) {
             COALESCE(SUM(amount_pkr) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid') AND coalesce(is_loan,0) <> 0), 0) as client_loanfirst_amount,
             COUNT(*) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid') AND (coalesce(is_loan,0) <> 0) = false AND coalesce(is_partial_payment,0) <> 0) as client_partial_count,
             COALESCE(SUM(amount_pkr) FILTER (WHERE status IN ('Approved', 'Completed') AND payment_status IN ('Cash Received', 'Online Paid', 'Customer Paid') AND (coalesce(is_loan,0) <> 0) = false AND coalesce(is_partial_payment,0) <> 0), 0) as client_partial_amount
-          -- Customer Paid: the customer paid Alibaba the package price, not us — only its extra
-          -- discount (PKR) is our money, and only once that extra discount is marked paid
-          -- (old DRM cash_in_hand: Customer Paid -> extra_pkr_discount). Unpaid ones are left out.
+          -- Customer Paid: the customer paid Alibaba directly and its extra discount is paid by
+          -- us to Alibaba (ab_payments) — no money reached us, so it is not Client Payment.
           FROM (
             SELECT g.id, g.status, g.payment_status, g.is_loan, g.is_partial_payment, g.is_deleted,
                    g.created_at, g.account_manager_approved_at,
                    CASE WHEN g.payment_status = 'Customer Paid' THEN coalesce(g.extra_discount_pkr, 0) ELSE g.amount_pkr END AS amount_pkr
               FROM drm.gm_entries g
              WHERE g.payment_status IS DISTINCT FROM 'Customer Paid'
-                OR (coalesce(g.extra_discount_pkr, 0) > 0 AND EXISTS (SELECT 1 FROM drm.ab_payments ap WHERE ap.gm_drm_id = g.drm_id AND coalesce(ap.is_deleted, false) = false AND ap.status = 'paid'))
           ) gm_entries
           WHERE coalesce(is_deleted, false) = false ${dateWhere.replace(/created_at/g, "coalesce(account_manager_approved_at, created_at)")} ${NOT_LEGACY('gm_entries', 'gm_entries.id')}
         ),
@@ -5637,10 +5761,10 @@ export function registerAccountRoutes(app: Express) {
         -- the page's own date-range filter), mirroring the legacy's LastQueStart/CurQueEnd split.
         balance_stats AS (
           SELECT
-            COUNT(*) FILTER (WHERE created_at >= date_trunc('quarter', CURRENT_DATE) - INTERVAL '3 months' AND created_at < date_trunc('quarter', CURRENT_DATE)) as balance_last_quarter_count,
-            COALESCE(SUM(amount_usd) FILTER (WHERE created_at >= date_trunc('quarter', CURRENT_DATE) - INTERVAL '3 months' AND created_at < date_trunc('quarter', CURRENT_DATE)), 0) as balance_last_quarter_amount,
-            COUNT(*) FILTER (WHERE created_at >= date_trunc('quarter', CURRENT_DATE) AND created_at < date_trunc('quarter', CURRENT_DATE) + INTERVAL '3 months') as balance_current_quarter_count,
-            COALESCE(SUM(amount_usd) FILTER (WHERE created_at >= date_trunc('quarter', CURRENT_DATE) AND created_at < date_trunc('quarter', CURRENT_DATE) + INTERVAL '3 months'), 0) as balance_current_quarter_amount
+            COUNT(*) FILTER (WHERE created_at >= date_trunc('quarter', ((now() AT TIME ZONE 'Asia/Karachi')::date)) - INTERVAL '3 months' AND created_at < date_trunc('quarter', ((now() AT TIME ZONE 'Asia/Karachi')::date))) as balance_last_quarter_count,
+            COALESCE(SUM(amount_usd) FILTER (WHERE created_at >= date_trunc('quarter', ((now() AT TIME ZONE 'Asia/Karachi')::date)) - INTERVAL '3 months' AND created_at < date_trunc('quarter', ((now() AT TIME ZONE 'Asia/Karachi')::date))), 0) as balance_last_quarter_amount,
+            COUNT(*) FILTER (WHERE created_at >= date_trunc('quarter', ((now() AT TIME ZONE 'Asia/Karachi')::date)) AND created_at < date_trunc('quarter', ((now() AT TIME ZONE 'Asia/Karachi')::date)) + INTERVAL '3 months') as balance_current_quarter_count,
+            COALESCE(SUM(amount_usd) FILTER (WHERE created_at >= date_trunc('quarter', ((now() AT TIME ZONE 'Asia/Karachi')::date)) AND created_at < date_trunc('quarter', ((now() AT TIME ZONE 'Asia/Karachi')::date)) + INTERVAL '3 months'), 0) as balance_current_quarter_amount
           FROM drm.gm_entries
           WHERE coalesce(is_deleted, false) = false AND status IN ('Approved', 'Completed') ${NOT_LEGACY('gm_entries', 'gm_entries.id')}
         ),
@@ -5977,7 +6101,7 @@ export function registerAccountRoutes(app: Express) {
   // whether the current user can act on the next pending stage.
   app.get("/api/account/ab-closing/today", requireFinancialPermission(FINANCIAL_ACTIONS.abClosingView, { roles: FINANCIAL_VIEW_ROLES }), async (req, res) => {
     try {
-      const today = new Date().toISOString().slice(0, 10);
+      const today = pkTodayYmd();
       const { rows } = await pool.query(`SELECT * FROM drm.ab_closing_history WHERE closing_date = $1`, [today]);
       const row = rows[0] || null;
 
@@ -6034,7 +6158,7 @@ export function registerAccountRoutes(app: Express) {
         return res.status(403).json({ error: "Only HOD/Super HOD/Admin can confirm the HOD stage" });
       }
 
-      const today = new Date().toISOString().slice(0, 10);
+      const today = pkTodayYmd();
       const existing = await pool.query(`SELECT * FROM drm.ab_closing_history WHERE closing_date = $1`, [today]);
       const prev = existing.rows[0];
 
@@ -6186,9 +6310,8 @@ export function registerAccountRoutes(app: Express) {
                      coalesce(account_manager_approved_at, created_at) AS created_at
               FROM drm.gm_entries g
               WHERE coalesce(is_deleted,false)=false AND status IN ('Approved', 'Completed')
-                -- Customer Paid: only its extra discount, once paid (see client_stats)
-                AND (g.payment_status IS DISTINCT FROM 'Customer Paid'
-                     OR (coalesce(g.extra_discount_pkr, 0) > 0 AND EXISTS (SELECT 1 FROM drm.ab_payments ap WHERE ap.gm_drm_id = g.drm_id AND coalesce(ap.is_deleted, false) = false AND ap.status = 'paid')))
+                -- Customer Paid is not Client Payment (see client_stats)
+                AND g.payment_status IS DISTINCT FROM 'Customer Paid'
                 AND payment_status IN ('Cash Received','Online Paid','Customer Paid')
                 ${extra}
                 ${range("coalesce(account_manager_approved_at, created_at)")}
@@ -6344,8 +6467,8 @@ export function registerAccountRoutes(app: Express) {
         case "balance-current-quarter": {
           columns = COLS.gm;
           const quarterWhere = metric === "balance-last-quarter"
-            ? "created_at >= date_trunc('quarter', CURRENT_DATE) - INTERVAL '3 months' AND created_at < date_trunc('quarter', CURRENT_DATE)"
-            : "created_at >= date_trunc('quarter', CURRENT_DATE) AND created_at < date_trunc('quarter', CURRENT_DATE) + INTERVAL '3 months'";
+            ? "created_at >= date_trunc('quarter', ((now() AT TIME ZONE 'Asia/Karachi')::date)) - INTERVAL '3 months' AND created_at < date_trunc('quarter', ((now() AT TIME ZONE 'Asia/Karachi')::date))"
+            : "created_at >= date_trunc('quarter', ((now() AT TIME ZONE 'Asia/Karachi')::date)) AND created_at < date_trunc('quarter', ((now() AT TIME ZONE 'Asia/Karachi')::date)) + INTERVAL '3 months'";
           ({ rows } = await pool.query(`
             SELECT drm_id, company_name, sales_person_name, payment_status, amount_usd, amount_pkr, created_at
             FROM drm.gm_entries
@@ -7095,10 +7218,9 @@ export function registerAccountRoutes(app: Express) {
       // account manager manually confirms it into Buy; dollar_allocations
       // rows record it actually being spent (Sell) against a Paid Alibaba
       // payment.
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-      const tomorrow = new Date(today);
-      tomorrow.setDate(tomorrow.getDate() + 1);
+      // Pakistani business day (00:00-24:00 PKT); both columns compared are timestamptz.
+      const today = pkMidnight();
+      const tomorrow = new Date(today.getTime() + 24 * 60 * 60 * 1000);
 
       // Balance tab: existing/overall balance — confirmed buys that still
       // have an unused/remaining dollar balance. Not day-scoped on purpose;
@@ -7870,6 +7992,20 @@ export function registerAccountRoutes(app: Express) {
          RETURNING *`,
         [id, userId]
       );
+      {
+        const b = result.rows[0];
+        if (b) {
+          void notifyUserIds([b.created_by_user_id], {
+            actorId: userId,
+            message: `Your dollar buy of $${b.dollar_amount ?? ""}${b.buyer_name ? ` from ${b.buyer_name}` : ""} has been confirmed by Accounts.`,
+            type: "SUCCESS",
+            module: "dollar_system",
+            entityType: "dollar_buying",
+            entityId: String(b.id),
+            targetUrl: "/account/dollar-system",
+          });
+        }
+      }
       res.json(result.rows[0]);
     } catch (err) {
       console.error("Failed to confirm buying record:", err);
@@ -8270,7 +8406,7 @@ export function registerAccountRoutes(app: Express) {
     const [ty, tm] = today.split("-").map(Number);
     const { rows: tasks } = await pool.query(
       `SELECT id::text, name, date_label, branch, to_char(created_at AT TIME ZONE 'Asia/Karachi', 'YYYY-MM-DD') AS created
-         FROM drm.attributes WHERE category = 'Account Monthly Task' ORDER BY created_at`);
+         FROM drm.attributes WHERE category = 'Account Monthly Task' AND deleted_at IS NULL ORDER BY created_at`);
     const { rows: paidNew } = await pool.query(
       `SELECT attribute_id::text AS aid, to_char(due_date, 'YYYY-MM-DD') AS due, paid_at
          FROM drm.account_monthly_task_payments WHERE due_date >= (now() - interval '70 days')::date`);

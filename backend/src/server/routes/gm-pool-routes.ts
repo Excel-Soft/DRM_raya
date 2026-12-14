@@ -16,6 +16,45 @@ import {
 import { CrossDepartmentStatusService } from "./services/cross-department-status.service.js";
 import { checkGmNotRefunded } from "./services/gm-refund-guard.service.js";
 import { NotificationService } from "./services/notification-service.js";
+import { notifyFromSql, notifyUserIds } from "../utils/action-notify";
+
+/**
+ * Bell notification to the sales person who owns a GM entry: sales_person_id, else created_by,
+ * else the customer's owner (same order as the existing HOD-approve notification). With
+ * `withdrawalRequester` the person who asked for the withdrawal is notified too. The message
+ * builder gets the company name. Fire-and-forget: never throws.
+ */
+function notifyGmOwner(
+  gmId: string,
+  actorId: string | null | undefined,
+  build: (company: string) => string,
+  type: string,
+  opts?: { withdrawalRequester?: boolean },
+): void {
+  void (async () => {
+    try {
+      const { rows } = await pool.query(
+        `select coalesce(
+                  case when g.sales_person_id::text ~* '^[0-9a-f]{8}-' then g.sales_person_id::text end,
+                  case when g.created_by::text ~* '^[0-9a-f]{8}-' then g.created_by::text end,
+                  c.owner_user_id::text) as uid,
+                g.withdrawal_requested_by::text as wr,
+                coalesce(nullif(trim(g.company_name), ''), 'Unknown') as company
+           from drm.gm_entries g
+           left join drm.customers c on c.id = g.customer_id
+          where g.id::text = $1::text`,
+        [String(gmId)],
+      );
+      const r = rows[0];
+      if (!r) return;
+      await notifyUserIds([r.uid, opts?.withdrawalRequester ? r.wr : null], {
+        actorId, message: build(r.company), type, module: "gm", entityType: "gm_entry", entityId: String(gmId), targetUrl: "/sales/dashboard",
+      });
+    } catch (e) {
+      console.error("[gm-pool] notifyGmOwner failed:", (e as any)?.message ?? e);
+    }
+  })();
+}
 import { requireGmSalesActionPermission, GM_SALES_ACTION_KEYS, resolveAllowedRoles } from "../utils/gm-sales-permissions";
 import { getConfig } from "./services/gm-sales-config.service.js";
 import { recordGmSalesAudit, GM_SALES_AUDIT_ACTIONS } from "./services/gm-sales-audit.js";
@@ -445,7 +484,7 @@ export async function ensureLoanReceivableOnFinalApproval(
                 admin_approved_by = COALESCE($2, admin_approved_by),
                 admin_approved_at = COALESCE(admin_approved_at, now()),
                 admin_comment = COALESCE(admin_comment, 'Auto-approved on Account Manager final approval'),
-                agreed_return_date = COALESCE(agreed_return_date, (CURRENT_DATE + INTERVAL '30 days')::date),
+                agreed_return_date = COALESCE(agreed_return_date, (((now() AT TIME ZONE 'Asia/Karachi')::date) + INTERVAL '30 days')::date),
                 loan_amount_usd = CASE WHEN COALESCE(loan_amount_usd, 0) = 0 THEN $3 ELSE loan_amount_usd END,
                 updated_at = now()
           WHERE gm_id = $1`,
@@ -1937,6 +1976,8 @@ export function registerGmPoolRoutes(app: Express) {
       );
       if (result.rowCount === 0) return res.status(404).json({ error: "GM entry not found or already processed" });
       await revertGmInvoicesToHodOnReject(id, req.user.userId, req);
+      notifyGmOwner(String(id), req.user.userId,
+        (co) => `Your GM entry for '${co}' was rejected by the Account Manager. Reason: ${comment}`, "WARNING");
       res.json({ success: true, message: "Rejected by Account Manager", data: result.rows[0] });
     } catch (error) {
       res.status(500).json({ error: "Failed to reject GM entry" });
@@ -2044,6 +2085,8 @@ export function registerGmPoolRoutes(app: Express) {
         smRejectParams
       );
       if (result.rowCount === 0) return res.status(404).json({ error: "GM entry not found or already processed" });
+      notifyGmOwner(String(id), req.user.userId,
+        (co) => `Your GM entry for '${co}' was rejected by the Sales Manager. Reason: ${comment || "Rejected by Sales Manager"}`, "WARNING");
       res.json({ success: true, message: "Rejected by Sales Manager", data: result.rows[0] });
     } catch (error) {
       res.status(500).json({ error: "Failed to reject GM entry" });
@@ -2181,6 +2224,8 @@ export function registerGmPoolRoutes(app: Express) {
         notify: false,
         req,
       });
+      notifyGmOwner(String(id), req.user.userId,
+        (co) => `Your GM entry for '${co}' got final approval from the Super HOD.`, "SUCCESS");
 
       res.json({ success: true, message: "Final approval by Super HOD!", data: result.rows[0] });
     } catch (error) {
@@ -2301,6 +2346,19 @@ export function registerGmPoolRoutes(app: Express) {
         throw e;
       } finally {
         client.release();
+      }
+      // A pending update request is approved right after this call (HOD update-requests
+      // approve notifies the requester), so only direct Super HOD edits notify here.
+      if (result.rows[0] && result.rows[0].update_request_status !== "pending_super_hod") {
+        void notifyFromSql(
+          `select coalesce(case when update_requested_by::text ~* '^[0-9a-f]{8}-' then update_requested_by::text end,
+                           case when sales_person_id::text ~* '^[0-9a-f]{8}-' then sales_person_id::text end,
+                           case when created_by::text ~* '^[0-9a-f]{8}-' then created_by::text end) as uid
+             from drm.gm_entries where id::text = $1::text`,
+          [String(id)],
+          { actorId: req.user.userId, type: "INFO", module: "gm", entityType: "gm_entry", entityId: String(id), targetUrl: "/sales/dashboard",
+            message: `Your GM entry for '${result.rows[0]?.company_name || "Unknown"}' was updated by the Super HOD.` },
+        );
       }
       res.json({ success: true, message: "Entry updated by Super HOD", data: result.rows[0] });
     } catch (err) {
@@ -2506,6 +2564,9 @@ export function registerGmPoolRoutes(app: Express) {
         [id]
       );
       await client.query("COMMIT");
+      notifyGmOwner(String(id), req.user.userId,
+        (co) => `Your withdrawal request for GM '${co}' was approved by the HOD. The entry is now withdrawn (HOD Rejected).`,
+        "SUCCESS", { withdrawalRequester: true });
       return res.json({
         success: true,
         message: "Withdrawal approved. Entry marked as Withdrawn and returned to Sales as HOD Rejected.",
@@ -2538,6 +2599,9 @@ export function registerGmPoolRoutes(app: Express) {
         withdrawRejectParams
       );
       if (!result.rowCount) return res.status(404).json({ error: "No pending withdrawal request found" });
+      notifyGmOwner(String(id), req.user.userId,
+        (co) => `Your withdrawal request for GM '${co}' was rejected by the HOD. The entry stays active.`,
+        "WARNING", { withdrawalRequester: true });
       return res.json({ success: true, message: "Withdrawal request rejected." });
     } catch (err) {
       console.error("[gm-pool] withdraw-reject error:", err);
@@ -2589,6 +2653,8 @@ export function registerGmPoolRoutes(app: Express) {
         [id]
       );
       if (!result.rowCount) return res.status(404).json({ error: "GM entry not found" });
+      notifyGmOwner(String(id), req.user.userId,
+        (co) => `Your GM entry for '${co}' was withdrawn by the HOD and moved back to Pending HOD approval.`, "INFO");
       return res.json({ success: true, message: "Entry withdrawn" });
     } catch (err) {
       return res.status(500).json({ error: "Failed to withdraw entry" });
@@ -3599,6 +3665,8 @@ export function registerGmPoolRoutes(app: Express) {
           after: { adminApprovalStatus: "REJECTED" },
           req,
         });
+        notifyGmOwner(String(id), req.user.userId,
+          (co) => `Loan terms for your GM entry '${co}' were rejected by Admin. Reason: ${input.comment}`, "WARNING");
         return sendSuccess(res, { terms: upd.rows[0], message: "Loan terms rejected." });
       } catch (err) {
         if (err instanceof z.ZodError) return sendError(res, 400, "VALIDATION", "A rejection reason is required", zodIssues(err));
@@ -3669,12 +3737,12 @@ export function registerGmPoolRoutes(app: Express) {
                 lt.return_status AS "returnStatus", lt.returned_at AS "returnedAt",
                 CASE
                   WHEN lt.return_status = 'RETURNED' THEN 'RETURNED'
-                  WHEN lt.agreed_return_date IS NOT NULL AND lt.agreed_return_date < CURRENT_DATE THEN 'OVERDUE'
+                  WHEN lt.agreed_return_date IS NOT NULL AND lt.agreed_return_date < ((now() AT TIME ZONE 'Asia/Karachi')::date) THEN 'OVERDUE'
                   ELSE 'PENDING'
                 END AS "derivedStatus",
                 CASE
                   WHEN lt.return_status <> 'RETURNED' AND lt.agreed_return_date IS NOT NULL
-                    THEN (CURRENT_DATE - lt.agreed_return_date)
+                    THEN (((now() AT TIME ZONE 'Asia/Karachi')::date) - lt.agreed_return_date)
                   ELSE NULL
                 END AS "daysOverdue"
            FROM drm.gm_entries g

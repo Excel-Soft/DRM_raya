@@ -85,7 +85,7 @@ export async function checkOverdueLoans() {
              JOIN drm.gm_entries e ON e.id::text = t.gm_id::text
              WHERE (t.return_status IS DISTINCT FROM 'RETURNED')
                AND t.agreed_return_date IS NOT NULL
-               AND t.agreed_return_date < CURRENT_DATE`
+               AND t.agreed_return_date < ((now() AT TIME ZONE 'Asia/Karachi')::date)`
         );
 
         for (const loan of overdueLoans.rows) {

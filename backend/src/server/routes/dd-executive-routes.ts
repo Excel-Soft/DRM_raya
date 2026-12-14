@@ -82,10 +82,10 @@ const LEGACY_TASK_NOT_MOVED_SQL = `NOT EXISTS (
 
 /** Period start for the summary cards ("" = OverAll / no limit). */
 function summaryPeriodStartSql(period: string): string {
-    if (period === "TD" || period === "LD") return "CURRENT_DATE";
-    if (period === "WK") return "date_trunc('week', CURRENT_DATE)";
-    if (period === "MH") return "date_trunc('month', CURRENT_DATE)";
-    if (period === "QU") return "date_trunc('quarter', CURRENT_DATE)";
+    if (period === "TD" || period === "LD") return "(date_trunc('day', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')";
+    if (period === "WK") return "(date_trunc('week', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')";
+    if (period === "MH") return "(date_trunc('month', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')";
+    if (period === "QU") return "(date_trunc('quarter', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')";
     return "";
 }
 
@@ -108,10 +108,10 @@ export function registerDdExecutiveRoutes(app: Express) {
             // total instead of today's).
             const period = (req.query.period as string) || "MH";
             let periodSql = "";
-            if (period === "TD" || period === "LD") periodSql = "AND created_at >= CURRENT_DATE";
-            else if (period === "WK") periodSql = "AND created_at >= date_trunc('week', CURRENT_DATE)";
-            else if (period === "MH") periodSql = "AND created_at >= date_trunc('month', CURRENT_DATE)";
-            else if (period === "QU") periodSql = "AND created_at >= date_trunc('quarter', CURRENT_DATE)";
+            if (period === "TD" || period === "LD") periodSql = "AND created_at >= (date_trunc('day', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')";
+            else if (period === "WK") periodSql = "AND created_at >= (date_trunc('week', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')";
+            else if (period === "MH") periodSql = "AND created_at >= (date_trunc('month', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')";
+            else if (period === "QU") periodSql = "AND created_at >= (date_trunc('quarter', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')";
 
             // Fetch Task counts with period filter
             const tasksResult = await pool.query(`
@@ -143,7 +143,7 @@ export function registerDdExecutiveRoutes(app: Express) {
             const attendanceResult = await pool.query(`
                 SELECT status, check_in as "timeIn"
                 FROM drm.attendance
-                WHERE user_id::text = $1::text AND date::date = CURRENT_DATE
+                WHERE user_id::text = $1::text AND date::date = ((now() AT TIME ZONE 'Asia/Karachi')::date)
                 LIMIT 1
             `, [userId]);
 
@@ -151,7 +151,7 @@ export function registerDdExecutiveRoutes(app: Express) {
             const portfolioResult = await pool.query(`
                 SELECT
                     COUNT(*)::int as "totalPortfolio",
-                    COUNT(*) FILTER (WHERE created_at >= CURRENT_DATE)::int as "addedToday"
+                    COUNT(*) FILTER (WHERE created_at >= (date_trunc('day', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi'))::int as "addedToday"
                 FROM drm.customers
                 WHERE owner_user_id::text = $1::text
             `, [userId]);
@@ -230,7 +230,7 @@ export function registerDdExecutiveRoutes(app: Express) {
             let statusSql = filterSql;
 
             if (statusType === "today") {
-                statusSql += " AND t.updated_at >= CURRENT_DATE";
+                statusSql += " AND t.updated_at >= (date_trunc('day', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')";
             } else if (statusType === "waiting") {
                 statusSql += " AND t.status IN ('ToDo', 'Blocked')";
             }
@@ -278,7 +278,7 @@ export function registerDdExecutiveRoutes(app: Express) {
             // step by id (legacy tables have no planner stats, so no big joins).
             if (includeLegacyTasks(user)) {
                 let legacyWhere = "";
-                if (statusType === "today") legacyWhere = "AND a.assign_date >= CURRENT_DATE";
+                if (statusType === "today") legacyWhere = "AND a.assign_date >= (date_trunc('day', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')";
                 else if (statusType === "waiting") legacyWhere = `AND ${LEGACY_TASK_STATUS_SQL} = 'ToDo'`;
                 const legacy = await pool.query(`
                     SELECT a.id::text AS id, a.legacy_task_id, a.legacy_pro_id, a.assign_date, a.hours, a.min,
@@ -362,9 +362,9 @@ export function registerDdExecutiveRoutes(app: Express) {
 
             const period = (req.query.period as string) || "daily";
             let periodSql = "";
-            if (period === "daily") periodSql = "AND t.updated_at >= CURRENT_DATE";
-            else if (period === "weekly") periodSql = "AND t.updated_at >= date_trunc('week', CURRENT_DATE)";
-            else if (period === "monthly") periodSql = "AND t.updated_at >= date_trunc('month', CURRENT_DATE)";
+            if (period === "daily") periodSql = "AND t.updated_at >= (date_trunc('day', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')";
+            else if (period === "weekly") periodSql = "AND t.updated_at >= (date_trunc('week', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')";
+            else if (period === "monthly") periodSql = "AND t.updated_at >= (date_trunc('month', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')";
 
             const reportResult = await pool.query(`
                 SELECT
@@ -407,11 +407,11 @@ export function registerDdExecutiveRoutes(app: Express) {
             const { filterSql, queryParams } = resolveTaskFilter(user, userId, "t");
 
             const period = (req.query.period as string) || "MO";
-            let periodStartSql = "date_trunc('month', CURRENT_DATE)";
-            if (period === "TD") periodStartSql = "CURRENT_DATE";
-            else if (period === "WK") periodStartSql = "date_trunc('week', CURRENT_DATE)";
-            else if (period === "MH" || period === "MO") periodStartSql = "date_trunc('month', CURRENT_DATE)";
-            else if (period === "QU") periodStartSql = "date_trunc('quarter', CURRENT_DATE)";
+            let periodStartSql = "(date_trunc('month', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')";
+            if (period === "TD") periodStartSql = "(date_trunc('day', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')";
+            else if (period === "WK") periodStartSql = "(date_trunc('week', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')";
+            else if (period === "MH" || period === "MO") periodStartSql = "(date_trunc('month', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')";
+            else if (period === "QU") periodStartSql = "(date_trunc('quarter', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')";
 
             const result = await pool.query(`
                 SELECT

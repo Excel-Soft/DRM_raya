@@ -898,7 +898,7 @@ export async function getOldAttendanceView(
     mWhere = `AND a.date >= $2::date AND a.date < ($3::date + 1)`;
   } else {
     // Same default window the endpoint used before: the last 15 days.
-    mWhere = `AND a.date >= (current_date - 15) AND a.date < (current_date + 1)`;
+    mWhere = `AND a.date >= (((now() AT TIME ZONE 'Asia/Karachi')::date) - 15) AND a.date < (((now() AT TIME ZONE 'Asia/Karachi')::date) + 1)`;
   }
   const mAll = await pool.query(
     `SELECT a.id::text AS id, to_char(a.date, 'YYYY-MM-DD') AS date_text, a.date,

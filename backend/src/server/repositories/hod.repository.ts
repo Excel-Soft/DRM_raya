@@ -1,8 +1,91 @@
 import { pool } from "../db";
 import { fetchHodLegacyProjectDeadlines } from "../services/hod-dashboard-legacy.service";
 import { NotificationService } from "../services/notification-service";
+import { notifyUserIds } from "../utils/action-notify";
+import { pkMidnight } from "../utils/pk-time";
 import { WORKFLOW_ENTITY_TYPES } from "../../shared/gm-sales-constants";
 import { generateInvoicesAfterFinalGmApproval } from "../services/gm-invoice-generation.service";
+
+// Bell notification to whoever submitted an item that the HOD approved/rejected from the
+// generic HOD inbox. Fire-and-forget; never throws. `uid`/`uid2` columns are the recipients,
+// `label` describes the item in the message.
+const HOD_INBOX_SUBMITTER: Record<string, { sql: string; noun: string; module: string; entityType: string; targetUrl: string }> = {
+  project_approvals: {
+    sql: `select pa.requested_by::text as uid, coalesce(nullif(trim(p.name), ''), 'project') as label
+            from drm.project_approvals pa left join drm.projects p on p.id = pa.project_id
+           where pa.id::text = $1::text`,
+    noun: "project approval request", module: "projects", entityType: "project_approval", targetUrl: "/sales/dashboard",
+  },
+  "drm.leave_requests": {
+    sql: `select user_id::text as uid, coalesce(leave_type::text, 'leave') as label from drm.leave_requests where id::text = $1::text`,
+    noun: "leave request", module: "leave", entityType: "leave_request", targetUrl: "/hr/leave-request",
+  },
+  "drm.loan_requests": {
+    sql: `select user_id::text as uid, 'PKR ' || coalesce(amount, 0)::text as label from drm.loan_requests where id::text = $1::text`,
+    noun: "loan request", module: "loan", entityType: "loan_request", targetUrl: "/sales/dashboard",
+  },
+  "drm.overtime_records": {
+    sql: `select user_id::text as uid, '' as label from drm.overtime_records where id::text = $1::text`,
+    noun: "overtime request", module: "overtime", entityType: "overtime_record", targetUrl: "/sales/dashboard",
+  },
+  gm_entries: {
+    sql: `select coalesce(
+             case when g.sales_person_id::text ~* '^[0-9a-f]{8}-' then g.sales_person_id::text end,
+             case when g.created_by::text ~* '^[0-9a-f]{8}-' then g.created_by::text end,
+             c.owner_user_id::text) as uid,
+           coalesce(nullif(trim(g.company_name), ''), 'Unknown') as label
+           from drm.gm_entries g left join drm.customers c on c.id = g.customer_id
+          where g.id::text = $1::text`,
+    noun: "GM entry", module: "gm", entityType: "gm_entry", targetUrl: "/sales/dashboard",
+  },
+  invoices: {
+    sql: `select created_by_user_id::text as uid, coalesce(invoice_number, '') as label from drm.invoices where id::text = $1::text`,
+    noun: "invoice", module: "invoice", entityType: "invoice", targetUrl: "/sales/dashboard",
+  },
+  product_posting_invoices: {
+    sql: `select sales_exec_id::text as uid,
+                 coalesce(nullif(trim(project_name), ''), 'Product Posting Invoice') || ' - ' || coalesce(company_name, '') as label
+            from drm.product_posting_invoices where id::text = $1::text`,
+    noun: "invoice", module: "invoice-workflow", entityType: WORKFLOW_ENTITY_TYPES.INVOICE, targetUrl: "/pms/approvals",
+  },
+  quotations: {
+    sql: `select created_by::text as uid, coalesce('#' || quotation_no::text, '') as label from drm.quotations where id::text = $1::text`,
+    noun: "quotation", module: "quotation", entityType: "quotation", targetUrl: "/sales/dashboard",
+  },
+};
+
+function notifyHodInboxSubmitter(
+  source: string,
+  id: string,
+  actorId: string,
+  approved: boolean,
+  reason?: string,
+  nextStep?: string,
+): void {
+  const cfg = HOD_INBOX_SUBMITTER[source];
+  if (!cfg) return;
+  void (async () => {
+    try {
+      const { rows } = await pool.query(cfg.sql, [String(id)]);
+      const label = String(rows[0]?.label || "").trim();
+      const what = `Your ${cfg.noun}${label ? ` (${label})` : ""}`;
+      const message = approved
+        ? `${what} was approved by HOD.${nextStep ? ` ${nextStep}` : ""}`
+        : `${what} was rejected by HOD.${reason ? ` Reason: ${reason}` : ""}`;
+      await notifyUserIds(rows.map((r: any) => r.uid), {
+        actorId,
+        message,
+        type: approved ? "SUCCESS" : "WARNING",
+        module: cfg.module,
+        entityType: cfg.entityType,
+        entityId: String(id),
+        targetUrl: cfg.targetUrl,
+      });
+    } catch (e) {
+      console.error("[HOD REPOSITORY] notifyHodInboxSubmitter failed:", (e as Error)?.message || e);
+    }
+  })();
+}
 
 
 export type HodSummary = {
@@ -242,9 +325,8 @@ export function getDateFromForPeriod(period?: string): Date | null {
   switch ((period ?? "").toUpperCase()) {
     case "LD":
     case "TD": {
-      const d = new Date(now);
-      d.setHours(0, 0, 0, 0);
-      return d;
+      // Start of today in Pakistan (server runs on Europe/Berlin).
+      return pkMidnight();
     }
     case "WK":
     case "WC":
@@ -364,12 +446,59 @@ export class HodRepository {
 
       console.log("[HOD REPOSITORY] getPendingApprovals result:", { itemsCount: list.rows.length, total: total.rows[0]?.count });
       return {
-        items: list.rows,
+        items: await this.withSourceAndCompanyType(list.rows),
         total: total.rows[0]?.count ?? 0,
       };
     } catch (error) {
       console.error("[HOD] getPendingApprovals failed", { error, page, limit });
       throw error;
+    }
+  }
+
+  /**
+   * Invoice rows: whether the invoice came from a GM (auto Minisite / Listing Page) or is a
+   * service invoice, and the company type — NC (new), RC (renewal) or EC (expired). A GM
+   * invoice takes its GM's own type; otherwise NC = no GM yet, RC = last GM within a year,
+   * EC = last GM older than a year.
+   */
+  private async withSourceAndCompanyType(rows: ApprovalRecord[]): Promise<ApprovalRecord[]> {
+    const ids = rows
+      .filter((r: any) => r.source === "invoices" || r.source === "product_posting_invoices")
+      .map((r: any) => String(r.id));
+    if (!ids.length) return rows;
+    try {
+      const custRule = (col: string) => `(select case when max(g2.created_at) is null then 'NC'
+                       when max(g2.created_at) >= now() - interval '1 year' then 'RC' else 'EC' end
+                  from drm.gm_entries g2
+                 where g2.customer_id::text = ${col}::text and coalesce(g2.is_deleted, false) = false
+                   and coalesce(g2.approval_status, '') not ilike '%reject%')`;
+      const res = await pool.query(
+        `select pp.id::text as id,
+                case when pp.gm_id is not null then 'GM' else 'Service' end as source_kind,
+                coalesce(
+                  case when g.id is null then null
+                       when g.entry_type in ('1') or g.entry_type ilike 'new%' or g.renwal::text = '1' then 'NC'
+                       when g.entry_type in ('0', '3') or g.entry_type ilike 'rc%' or g.entry_type ilike 'renew%' or g.renwal::text in ('0', '3') then 'RC'
+                       when g.entry_type in ('2') or g.entry_type ilike 'ec%' or g.entry_type ilike 'expir%' or g.renwal::text = '2' then 'EC'
+                  end,
+                  ${custRule("pp.customer_id")}) as company_type
+           from drm.product_posting_invoices pp
+           left join drm.gm_entries g on g.id::text = pp.gm_id::text
+          where pp.id::text = any($1::text[])
+         union all
+         select i.id::text, 'Service', ${custRule("i.customer_id")}
+           from drm.invoices i
+          where i.id::text = any($1::text[])`,
+        [ids],
+      );
+      const byId = new Map(res.rows.map((x: any) => [String(x.id), x]));
+      return rows.map((r: any) => {
+        const x: any = byId.get(String(r.id));
+        return x ? { ...r, sourceKind: x.source_kind, companyType: x.company_type } : r;
+      });
+    } catch (e) {
+      console.error("[HOD] source/company type lookup failed (non-fatal)", e);
+      return rows;
     }
   }
 
@@ -487,15 +616,26 @@ export class HodRepository {
       case "quotations":
         await pool.query(
           `update drm.quotations
-           set save_status = 'pending_account_manager', updated_at = now()
-           where id = $1 and save_status = 'pending_hod'`,
-          [id],
+           set save_status = 'pending_account_manager',
+               hod_status = 'approved', hod_reviewed_by = $2, hod_reviewed_at = now(), updated_at = now()
+           where id = $1 and save_status = 'pending_hod'
+             and (hod_status is null or lower(hod_status) = 'pending')`,
+          [id, approverId],
         );
         finalStatus = "pending_account_manager";
         break;
       default:
         console.log("[HOD REPOSITORY] unknown source:", target.source);
         return null;
+    }
+
+    // product_posting_invoices already notifies the sales exec above.
+    if (target.source !== "product_posting_invoices") {
+      const nextStep =
+        target.source === "gm_entries" ? "It is now pending Account Manager / Sales Manager review."
+        : target.source === "quotations" ? "It is now pending Account Manager review."
+        : undefined;
+      notifyHodInboxSubmitter(target.source, id, approverId, true, undefined, nextStep);
     }
 
     return { ...target, status: finalStatus };
@@ -563,12 +703,23 @@ export class HodRepository {
           [id],
         );
         break;
-
-
-
+      case "quotations":
+        // Same end state as POST /api/quotations/:id/hod-reject: the quotation lands on the
+        // creator's Rejected tab (hod_status) and leaves the HOD inbox (save_status).
+        await pool.query(
+          `update drm.quotations
+           set save_status = 'Saved', hod_status = 'rejected', hod_reviewed_by = $2, hod_reviewed_at = now(),
+               hod_comment = coalesce(nullif($3, ''), hod_comment), updated_at = now()
+           where id = $1 and save_status = 'pending_hod'
+             and (hod_status is null or lower(hod_status) = 'pending')`,
+          [id, approverId, reason ?? null],
+        );
+        break;
       default:
         return null;
     }
+
+    notifyHodInboxSubmitter(target.source, id, approverId, false, reason);
 
     return { ...target, status: "Rejected" };
   }

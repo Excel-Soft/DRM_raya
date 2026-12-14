@@ -285,7 +285,7 @@ export function registerManagerRoutes(app: Express) {
           `select count(*) as followups_today
              from drm.follow_ups f
             where coalesce(f.is_deleted,false)=false
-              and date(f.due_at) = current_date`,
+              and date(f.due_at) = ((now() AT TIME ZONE 'Asia/Karachi')::date)`,
         ),
         pool.query(`select count(*) as team_members from drm.users where lower(role) in ('sales executive','sales_executive','sales-executive','manager','admin')`),
         pool.query(`select count(*) as renewals from drm.customers where status='Renew' and is_deleted=false`),

@@ -1,5 +1,6 @@
 import { Router, type Request, type Response } from "express";
 import { pool } from "../db";
+import { notifyUserIds } from "../utils/action-notify";
 import { requireRole } from "../middleware/auth.middleware";
 import { AuditLogService } from "./services/audit-log.service";
 import { changeTaskStatus } from "./services/pms-transition.service";
@@ -360,7 +361,7 @@ router.patch("/documents/:id/verify", requireRole(...SEO_SMM_ROLES), async (req:
     }
 
     const docRes = await pool.query(
-      `update drm.project_documents set status = $1, updated_at = now() where id = $2 returning id, project_id`,
+      `update drm.project_documents set status = $1, updated_at = now() where id = $2 returning id, project_id, uploaded_by_user_id`,
       [status, req.params.id],
     );
     if (docRes.rowCount === 0) return res.status(404).json({ error: "Document not found" });
@@ -388,6 +389,18 @@ router.patch("/documents/:id/verify", requireRole(...SEO_SMM_ROLES), async (req:
       after: { status, reason: reason || undefined },
       req,
     });
+    void (async () => {
+      const pr = await pool.query(`select name, owner_user_id from drm.projects where id = $1`, [docRes.rows[0].project_id]);
+      const name = pr.rows[0]?.name || "project";
+      await notifyUserIds([docRes.rows[0].uploaded_by_user_id, pr.rows[0]?.owner_user_id], {
+        actorId: actorId(req),
+        type: status === "APPROVED" ? "SUCCESS" : "WARNING",
+        message: status === "APPROVED"
+          ? `The document for project '${name}' was approved by the SEO/SMM department.`
+          : `The document for project '${name}' was rejected by the SEO/SMM department. Please upload it again. Reason: ${reason}`,
+        module: "pms", entityType: "project", entityId: String(docRes.rows[0].project_id), targetUrl: "/pms",
+      });
+    })().catch((e) => console.error("[SEO/SMM] document verify notify failed", e));
     res.json({ success: true });
   } catch (error) {
     console.error("Error verifying SEO/SMM document:", error);
@@ -504,13 +517,13 @@ router.get("/projects/overview", requireRole(...SEO_SMM_ROLES), async (_req: Req
 router.get("/daily-report", requireRole(...SEO_SMM_ROLES), async (req: Request, res: Response) => {
   try {
     const period = String(req.query.period || "today").toLowerCase();
-    let dateFilter = "AND t.updated_at >= CURRENT_DATE";
+    let dateFilter = "AND t.updated_at >= (date_trunc('day', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')";
     if (period === "yesterday") {
-      dateFilter = "AND t.updated_at >= CURRENT_DATE - INTERVAL '1 day' AND t.updated_at < CURRENT_DATE";
+      dateFilter = "AND t.updated_at >= (date_trunc('day', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi') - INTERVAL '1 day' AND t.updated_at < (date_trunc('day', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')";
     } else if (period === "weekly") {
-      dateFilter = "AND t.updated_at >= date_trunc('week', CURRENT_DATE)";
+      dateFilter = "AND t.updated_at >= (date_trunc('week', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')";
     } else if (period === "monthly") {
-      dateFilter = "AND t.updated_at >= date_trunc('month', CURRENT_DATE)";
+      dateFilter = "AND t.updated_at >= (date_trunc('month', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi')";
     }
 
     const { rows } = await pool.query(
