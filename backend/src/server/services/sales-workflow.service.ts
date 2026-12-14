@@ -355,7 +355,12 @@ export async function findDuplicateQuotationForService(
           -- still open: only recent ones (old-DRM quotations left "Pending" for months are stale)
           ((q.converted_invoice_id is null and q.converted_gm_id is null and q.converted_at is null)
             and q.created_at >= now() - interval '60 days')
-          or coalesce(q.converted_at, q.updated_at) >= now() - ($4::int * interval '1 day')
+          or (coalesce(q.converted_at, q.updated_at) >= now() - ($4::int * interval '1 day')
+              -- A Paid or Cancelled invoice does not block: the customer may buy the same
+              -- service again as often as needed. Only a still-open (Draft / Sent) invoice does.
+              and not exists (select 1 from drm.invoices i
+                                where i.id::text = q.converted_invoice_id::text
+                                  and i.status::text in ('Paid', 'Cancelled')))
         )
       order by q.created_at desc
       limit 1`,
