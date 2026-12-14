@@ -1,5 +1,7 @@
 // Outgoing mail for Scheduled Jobs. Reads SMTP_* from the environment (backend/.env).
-// Without SMTP_HOST/USER/PASS nothing is sent: the caller gets { status: "not_sent" } and logs it.
+// SMTP_HOST is required. SMTP_USER/SMTP_PASS are optional: leave both empty for the VPS's own
+// send-only Postfix on 127.0.0.1:25 (no login). If SMTP_USER is set, SMTP_PASS must be set too.
+// When not configured nothing is sent: the caller gets { status: "not_sent" } and logs it.
 import nodemailer, { type Transporter } from "nodemailer";
 import type { MailAttachment } from "./job-types";
 
@@ -8,18 +10,27 @@ export type MailResult = { status: "sent" | "failed" | "not_sent"; error?: strin
 let transporter: Transporter | null = null;
 
 export function smtpConfigured(): boolean {
-  return !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
+  if (!process.env.SMTP_HOST) return false;
+  return !process.env.SMTP_USER || !!process.env.SMTP_PASS;
+}
+
+function isLocalHost(host: string | undefined): boolean {
+  return host === "127.0.0.1" || host === "localhost" || host === "::1";
 }
 
 function getTransporter(): Transporter {
   if (!transporter) {
     const port = Number(process.env.SMTP_PORT || 587);
+    const host = process.env.SMTP_HOST;
+    const useAuth = !!(process.env.SMTP_USER && process.env.SMTP_PASS);
     transporter = nodemailer.createTransport({
-      host: process.env.SMTP_HOST,
+      host,
       port,
       secure: port === 465,
       requireTLS: port === 587,
-      auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+      ...(useAuth ? { auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS } } : {}),
+      // The local Postfix uses a self-signed certificate; the hop never leaves this machine.
+      ...(isLocalHost(host) ? { tls: { rejectUnauthorized: false } } : {}),
       pool: true,
       maxConnections: 2,
       rateDelta: 1000,
@@ -31,7 +42,7 @@ function getTransporter(): Transporter {
 }
 
 export async function sendMail(msg: { to: string[]; cc?: string[]; bcc?: string[]; subject: string; html: string; attachments?: MailAttachment[] }): Promise<MailResult> {
-  if (!smtpConfigured()) return { status: "not_sent", error: "SMTP is not configured (backend .env SMTP_PASS missing)" };
+  if (!smtpConfigured()) return { status: "not_sent", error: "SMTP is not configured (backend .env SMTP_HOST missing, or SMTP_USER set without SMTP_PASS)" };
   try {
     await getTransporter().sendMail({
       from: process.env.SMTP_FROM || process.env.SMTP_USER,

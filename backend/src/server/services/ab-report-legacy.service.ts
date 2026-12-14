@@ -1,4 +1,5 @@
 import type { Pool } from "pg";
+import { pkTodayYmd } from "../utils/pk-time";
 
 /**
  * AB Report figures for the data copied from the old DRM (legacy_archive.webxl_*), computed with
@@ -68,19 +69,33 @@ export function previousQuarter(d = new Date()): { start: string; end: string } 
   return { start: iso(new Date(year, lq * 3, 1)), end: iso(new Date(year, lq * 3 + 3, 0)) };
 }
 
+/** Current and previous calendar quarter by Pakistan date. */
+export function balanceQuarters(today: string = pkTodayYmd()): { cur: { start: string; end: string }; last: { start: string; end: string } } {
+  const [y, m] = today.split("-").map(Number);
+  const q = Math.floor((m - 1) / 3);
+  const iso = (x: Date) => `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, "0")}-${String(x.getDate()).padStart(2, "0")}`;
+  return {
+    cur: { start: iso(new Date(y, q * 3, 1)), end: iso(new Date(y, q * 3 + 3, 0)) },
+    last: previousQuarter(new Date(y, m - 1, 15)),
+  };
+}
+
 /**
  * @param start inclusive YYYY-MM-DD ("0001-01-01" for all time)
  * @param end   inclusive YYYY-MM-DD ("9999-12-31" for all time)
  */
 export async function computeLegacyAbStats(pool: Pool, start: string, end: string): Promise<LegacyAbStats> {
-  const lq = previousQuarter();
+  // Dollar balance is always "this quarter + last quarter" (PKT), whatever range the report is filtered to;
+  // feeding the filter range in here double-counted last quarter (all-time / last / both-quarter filters).
+  const bq = balanceQuarters();
   const p = [start, end];
   const one = async (sql: string, params: any[] = p) => (await pool.query(sql, params)).rows[0] || {};
   const ca = (r: any, c = "c", a = "a"): CountAmount => ({ count: Number(r[c] || 0), amount: Number(r[a] || 0) });
+  const plus = (x: CountAmount, y: CountAmount): CountAmount => ({ count: x.count + y.count, amount: x.amount + y.amount });
 
   const [
     gm, inst, delay, chq, rec, loanPay, rate, buy, acctPaid, mPend, bal, reqP, reqF,
-    temp, tempReasons, adv, exRec, exPaid, pend, refund, totalPkr, notFull,
+    temp, tempReasons, adv, exRec, exPaid, pend, refund, totalPkr, notFull, appBal,
   ] = await Promise.all([
     // Client payment rows by type (webxl_verify_gm, by create_date)
     one(`SELECT
@@ -161,7 +176,7 @@ export async function computeLegacyAbStats(pool: Pool, start: string, end: strin
            count(*) FILTER (WHERE ${NUM("dollars")} <> 0 AND NOT (buy_date BETWEEN $1 AND $2) AND NOT (buy_date BETWEEN $3 AND $4)) AS oth_c,
            coalesce(sum(${NUM("dollars")}) FILTER (WHERE NOT (buy_date BETWEEN $1 AND $2) AND NOT (buy_date BETWEEN $3 AND $4)), 0) AS oth_a
          FROM legacy_archive.webxl_dollar_buyer_dollars
-        WHERE show_ab = 'Show'`, [start, end, lq.start, lq.end]),
+        WHERE show_ab = 'Show'`, [bq.cur.start, bq.cur.end, bq.last.start, bq.last.end]),
     // Required to pay (overall): partial installments paid by client, Alibaba pending
     one(`SELECT count(DISTINCT gmid) AS c, coalesce(sum(${NUM("current_dollar_pay")}), 0) AS a
            FROM legacy_archive.webxl_verify_gm_delay_amount
@@ -217,6 +232,21 @@ export async function computeLegacyAbStats(pool: Pool, start: string, end: strin
            HAVING sum(${NUM("a.current_dollar_pay")}) <
                   (SELECT sum(${NUM("s.delay_dollars")}) FROM legacy_archive.webxl_verify_gm_delay_amount s WHERE s.gmid = a.gmid)
          ) t`, []),
+    // Dollar balance of buys made in this app (drm.dollar_buying): confirmed, shown on the AB report,
+    // remaining (not yet spent) dollars — same current-range / previous-quarter windows as above.
+    // Rows copied from the old DRM are skipped (already counted in webxl_dollar_buyer_dollars).
+    one(`SELECT
+           count(*) FILTER (WHERE b.date::date BETWEEN $1::date AND $2::date) AS cur_c,
+           coalesce(sum(b.remaining_usd) FILTER (WHERE b.date::date BETWEEN $1::date AND $2::date), 0) AS cur_a,
+           count(*) FILTER (WHERE b.date::date BETWEEN $3::date AND $4::date) AS last_c,
+           coalesce(sum(b.remaining_usd) FILTER (WHERE b.date::date BETWEEN $3::date AND $4::date), 0) AS last_a,
+           count(*) FILTER (WHERE NOT (b.date::date BETWEEN $1::date AND $2::date) AND NOT (b.date::date BETWEEN $3::date AND $4::date)) AS oth_c,
+           coalesce(sum(b.remaining_usd) FILTER (WHERE NOT (b.date::date BETWEEN $1::date AND $2::date) AND NOT (b.date::date BETWEEN $3::date AND $4::date)), 0) AS oth_a,
+           count(*) AS cnt
+         FROM drm.dollar_buying b
+        WHERE b.is_confirmed = true AND coalesce(b.balance_status, 'Show') = 'Show' AND coalesce(b.remaining_usd, 0) <> 0
+          AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids lm WHERE lm.modern_table = 'dollar_buying' AND lm.modern_id = b.id::text)`,
+      [bq.cur.start, bq.cur.end, bq.last.start, bq.last.end]),
   ]);
 
   return {
@@ -236,10 +266,11 @@ export async function computeLegacyAbStats(pool: Pool, start: string, end: strin
     martiniRefund: ca(buy, "refund_c", "refund_a"),
     accountPaid: ca(acctPaid),
     martiniPending: ca(mPend),
-    balanceCount: Number(bal.cnt || 0),
-    balanceCurrent: ca(bal, "cur_c", "cur_a"),
-    balanceLast: ca(bal, "last_c", "last_a"),
-    balanceOther: ca(bal, "oth_c", "oth_a"),
+    // old buyer slots + remaining dollars of buys made in this app
+    balanceCount: Number(bal.cnt || 0) + Number(appBal.cnt || 0),
+    balanceCurrent: plus(ca(bal, "cur_c", "cur_a"), ca(appBal, "cur_c", "cur_a")),
+    balanceLast: plus(ca(bal, "last_c", "last_a"), ca(appBal, "last_c", "last_a")),
+    balanceOther: plus(ca(bal, "oth_c", "oth_a"), ca(appBal, "oth_c", "oth_a")),
     requiredFull: ca(reqF),
     requiredPartial: ca(reqP),
     tempGm: ca(temp),
