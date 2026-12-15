@@ -15,6 +15,7 @@ import { notifyFromSql, notifyUserIds } from "../utils/action-notify";
 import { fetchTopSellingMetrics } from "../services/top-selling-metrics.service";
 import { fetchHodLegacyDailyReport } from "../services/hod-dashboard-legacy.service";
 import { fetchPpExecutiveLegacyDailyReport } from "./services/pp-executive-legacy.service";
+import { pkMidnight, pkTodayYmd } from "../utils/pk-time";
 
 // Bell notification to the GM owner (sales person > creator > customer owner), plus an
 // optional extra column (withdrawal / update requester). Fire-and-forget; never throws.
@@ -105,24 +106,33 @@ router.get("/daily-report", async (req, res) => {
       // Allow broader access for the Product Posting Dashboard
       const isManager = isManagerialRole(role) || isHodAllowed(role);
 
+      // Report window in Pakistan time. A task is listed when it was actually worked on inside the
+      // window: timer time logged, links/files submitted, status changed, timer running now, or
+      // assigned in the window. "Spent" = time worked inside the window only.
+      //   daily = today · yesterday = yesterday · weekly = this week (Mon..now) · all = everything
       const period = String(req.query.period || "daily").toLowerCase();
-      let dateFilter = "";
-      if (period === "daily" || period === "today") {
-        dateFilter =
-          "AND GREATEST(t.updated_at, t.created_at) >= ((((now() AT TIME ZONE 'Asia/Karachi')::date)::timestamp) AT TIME ZONE 'Asia/Karachi') - INTERVAL '7 days'";
-      } else if (period === "yesterday") {
-        dateFilter =
-          "AND GREATEST(t.updated_at, t.created_at) >= ((((now() AT TIME ZONE 'Asia/Karachi')::date)::timestamp) AT TIME ZONE 'Asia/Karachi') - INTERVAL '1 day' AND GREATEST(t.updated_at, t.created_at) < ((((now() AT TIME ZONE 'Asia/Karachi')::date)::timestamp) AT TIME ZONE 'Asia/Karachi')";
+      const todayStart = pkMidnight(pkTodayYmd());
+      const DAY = 864e5;
+      let winFrom: Date;
+      let winTo: Date = new Date();
+      if (period === "yesterday") {
+        winFrom = new Date(todayStart.getTime() - DAY);
+        winTo = todayStart;
       } else if (period === "weekly" || period === "wk") {
-        dateFilter =
-          "AND GREATEST(t.updated_at, t.created_at) >= ((((now() AT TIME ZONE 'Asia/Karachi')::date)::timestamp) AT TIME ZONE 'Asia/Karachi') - INTERVAL '30 days'";
-      } else if (period === "monthly" || period === "mo") {
-        dateFilter =
-          "AND GREATEST(t.updated_at, t.created_at) >= ((((now() AT TIME ZONE 'Asia/Karachi')::date)::timestamp) AT TIME ZONE 'Asia/Karachi') - INTERVAL '90 days'";
+        const [y, m, d] = pkTodayYmd().split("-").map(Number);
+        const dow = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+        winFrom = new Date(todayStart.getTime() - (dow === 0 ? 6 : dow - 1) * DAY);
+      } else if (period === "all" || period === "overall") {
+        winFrom = new Date(0);
+      } else {
+        winFrom = todayStart;
       }
+      const isAll = period === "all" || period === "overall";
 
+      const params: any[] = [winFrom, winTo, isAll];
+      if (!isManager) params.push(req.user!.userId);
       const queryText = `
-        SELECT 
+        SELECT
           t.id::text,
           COALESCE(NULLIF(TRIM(u.full_name), ''), NULLIF(TRIM(u.name), ''), u.username) as "name",
           COALESCE(c.company_name, i.company_name, 'Unknown') as "company",
@@ -134,26 +144,48 @@ router.get("/daily-report", async (req, res) => {
           END as "free",
           t.title as "task",
           t.status,
-          '0' as "run",
-          COALESCE(SUM(ttl.duration_minutes), 0)::int as "spent",
-          GREATEST(t.updated_at, t.created_at) as "createdAt",
+          coalesce(lk.n, 0)::text as "run",
+          round(coalesce(tl.m, 0) + coalesce(rt.m, 0))::int as "spent",
+          greatest(tl.last_at, lk.last_at, hs.last_at,
+                   CASE WHEN rt.m > 0 THEN now() END,
+                   CASE WHEN t.created_at >= $1 AND t.created_at < $2 THEN t.created_at END,
+                   CASE WHEN $3 THEN greatest(t.updated_at, t.created_at) END) as "createdAt",
           p.id as "projectId"
         FROM drm.tasks t
         LEFT JOIN drm.users u ON t.assigned_to_user_id = u.id
         LEFT JOIN drm.projects p ON t.project_id = p.id
         LEFT JOIN drm.customers c ON p.customer_id = c.id
         LEFT JOIN drm.product_posting_invoices i ON p.invoice_id = i.id
-        LEFT JOIN drm.task_time_logs ttl ON t.id = ttl.task_id
+        LEFT JOIN LATERAL (
+          SELECT sum(coalesce(l.time_spent_seconds / 60.0, l.duration_minutes::float, 0)) AS m, max(l.start_at) AS last_at
+            FROM drm.task_time_logs l
+           WHERE l.task_id = t.id AND l.start_at >= $1 AND l.start_at < $2
+             AND ($3 OR coalesce(l.notes, '') <> 'Old DRM time')
+        ) tl ON true
+        LEFT JOIN LATERAL (
+          SELECT count(*) AS n, max(f.created_at) AS last_at
+            FROM drm.task_files f
+           WHERE f.task_id = t.id AND f.created_at >= $1 AND f.created_at < $2
+        ) lk ON true
+        LEFT JOIN LATERAL (
+          SELECT max(h.changed_at) AS last_at
+            FROM drm.task_status_history h
+           WHERE h.task_id = t.id AND h.changed_at >= $1 AND h.changed_at < $2
+             AND coalesce(h.notes, '') NOT LIKE '%moved into the new flow automatically%'
+        ) hs ON true
+        LEFT JOIN LATERAL (
+          SELECT CASE WHEN t.timer_started_at IS NOT NULL AND t.timer_started_at < $2
+                      THEN greatest(0, extract(epoch from (least(now(), $2::timestamptz) - greatest(t.timer_started_at, $1::timestamptz))) / 60.0)
+                 END AS m
+        ) rt ON true
         WHERE coalesce(t.is_deleted, false) = false
-        ${isManager ? "" : "AND t.assigned_to_user_id = $1::uuid"}
-        ${dateFilter}
-        GROUP BY t.id, u.full_name, u.name, u.username, c.company_name,
-          i.company_name, i.amount, i.payment_method, p.workspace, p.name, t.title, t.status,
-          t.created_at, t.updated_at, p.id
-        ORDER BY GREATEST(t.updated_at, t.created_at) DESC
-        LIMIT 40
+        ${isManager ? "" : "AND t.assigned_to_user_id = $4::uuid"}
+          AND ($3 OR tl.m > 0 OR lk.n > 0 OR hs.last_at IS NOT NULL OR rt.m > 0
+               OR (t.created_at >= $1 AND t.created_at < $2))
+        ORDER BY "createdAt" DESC NULLS LAST
+        LIMIT ${isAll ? 300 : 200}
       `;
-      const result = await client.query(queryText, isManager ? [] : [req.user!.userId]);
+      const result = await client.query(queryText, params);
 
       const modernRows = result.rows.map((row) => ({
         ...row,
@@ -163,7 +195,7 @@ router.get("/daily-report", async (req, res) => {
       let legacyRows = isManager ? await fetchHodLegacyDailyReport(period) : [];
       const roleId = String(req.user!.roleId || "");
       if (!isManager && roleId === "product_posting_executive") {
-        legacyRows = await fetchPpExecutiveLegacyDailyReport(req.user!.userId, period);
+        legacyRows = await fetchPpExecutiveLegacyDailyReport(req.user!.userId, period, winFrom, winTo);
       }
 
       const merged = [...modernRows, ...legacyRows]
@@ -171,7 +203,7 @@ router.get("/daily-report", async (req, res) => {
           (a, b) =>
             new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime(),
         )
-        .slice(0, 40);
+        .slice(0, isAll ? 300 : 200);
 
       const response = { success: true, data: merged };
       logApi(req, 200, response);

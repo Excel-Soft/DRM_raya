@@ -56,7 +56,7 @@ function SideLink({ label, href }: { label: string; href: string }) {
 export function ProductPostingExecutiveWidget() {
     const [, setLocation] = useLocation();
     const { toast } = useToast();
-    const [assignedTab, setAssignedTab] = useState<"today" | "waiting" | "complete">("today");
+    const [assignedTab, setAssignedTab] = useState<"today" | "waiting" | "complete" | "old">("today");
     const [assignedPage, setAssignedPage] = useState(1);
     const ASSIGNED_PAGE_SIZE = 10;
     useEffect(() => { setAssignedPage(1); }, [assignedTab]);
@@ -71,6 +71,7 @@ export function ProductPostingExecutiveWidget() {
     const [overtimeMinutes, setOvertimeMinutes] = useState("30");
     const [overtimeReason, setOvertimeReason] = useState("");
     const [dailyReportPage, setDailyReportPage] = useState(1);
+    useEffect(() => { setDailyReportPage(1); }, [dailyReportPeriod]);
     const [outputNotes, setOutputNotes] = useState("");
     const [selfReviewConfirmed, setSelfReviewConfirmed] = useState(false);
     const [confirmDialogOpen, setConfirmDialogOpen] = useState(false);
@@ -234,13 +235,15 @@ export function ProductPostingExecutiveWidget() {
     // open; Complete = the executive has finished it (submitted to the manager or completed).
     const isExecutiveDone = (t: any) => t.status === "READY_FOR_QA" || t.status === "Completed";
     const isAssignedToday = (t: any) => !!t.createdAt && new Date(t.createdAt).toDateString() === new Date().toDateString();
-    const openTasks = tasks.filter((t: any) => !isExecutiveDone(t));
+    // Old-DRM tasks left unfinished for 3+ months (not moved into the new flow) get their own tab.
+    const oldUnfinishedTasks = tasks.filter((t: any) => !isExecutiveDone(t) && t.legacyStale);
+    const openTasks = tasks.filter((t: any) => !isExecutiveDone(t) && !t.legacyStale);
     const todayTasks = openTasks.filter(isAssignedToday);
     const waitingTasks = openTasks.filter((t: any) => !isAssignedToday(t));
     const completeTasks = tasks
         .filter(isExecutiveDone)
         .sort((a: any, b: any) => new Date(b.completedAt || 0).getTime() - new Date(a.completedAt || 0).getTime());
-    const assignedRows = assignedTab === "today" ? todayTasks : assignedTab === "waiting" ? waitingTasks : completeTasks;
+    const assignedRows = assignedTab === "today" ? todayTasks : assignedTab === "waiting" ? waitingTasks : assignedTab === "old" ? oldUnfinishedTasks : completeTasks;
     // First load: if nothing was assigned today, open the first tab that has the user's records.
     const [assignedTabAuto, setAssignedTabAuto] = useState(false);
     useEffect(() => {
@@ -270,22 +273,20 @@ export function ProductPostingExecutiveWidget() {
     ) ?? activitiesData?.data?.rows?.[0];
     const defaultCopy = activitiesData?.data?.defaultTargets?.copy ?? 90;
     const defaultNew = activitiesData?.data?.defaultTargets?.new ?? 10;
+    // Submitted product links carry no Copy / New flag, so they are shown as one line against
+    // the combined Copy + New target; Time = timer time logged in the selected period.
+    const postedTarget = myActivityRow?.methods?.posted?.target
+        ?? ((myActivityRow?.methods?.copy?.target ?? defaultCopy) + (myActivityRow?.methods?.new?.target ?? defaultNew));
     const activitiesRows = [
         {
-            method: "Copy Product",
-            target: myActivityRow?.methods?.copy?.target ?? defaultCopy,
-            done: myActivityRow?.methods?.copy?.done ?? 0,
+            method: "Products Posted (Copy + New)",
+            target: postedTarget,
+            done: myActivityRow?.methods?.posted?.done ?? 0,
             time: myActivityRow?.totals?.timeMinutes ?? 0,
-        },
-        {
-            method: "New Product",
-            target: myActivityRow?.methods?.new?.target ?? defaultNew,
-            done: myActivityRow?.methods?.new?.done ?? 0,
-            time: 0,
         },
     ];
 
-    const totalTimeMinutes = activitiesData?.data?.rows?.[0]?.totals?.timeMinutes || 0;
+    const totalTimeMinutes = myActivityRow?.totals?.timeMinutes || 0;
     const workingHours = 8;
     const workingMinutes = workingHours * 60;
 
@@ -343,6 +344,15 @@ export function ProductPostingExecutiveWidget() {
                             >
                                 Complete Project
                             </button>
+                            {oldUnfinishedTasks.length > 0 && (
+                                <button
+                                    onClick={() => setAssignedTab("old")}
+                                    title="Old DRM tasks not submitted for more than 3 months"
+                                    className={`px-5 py-1.5 text-[12px] font-semibold transition-colors border-l ${assignedTab === "old" ? "bg-[#00a65a] text-white" : "bg-white dark:bg-zinc-900 text-gray-600 dark:text-slate-300 hover:bg-gray-50 dark:hover:bg-zinc-800"}`}
+                                >
+                                    Old Unfinished ({oldUnfinishedTasks.length})
+                                </button>
+                            )}
                         </div>
                     </div>
                     <div className="overflow-x-auto">
@@ -447,6 +457,7 @@ export function ProductPostingExecutiveWidget() {
                                 <SelectItem value="daily">Daily Report</SelectItem>
                                 <SelectItem value="yesterday">Yesterday Report</SelectItem>
                                 <SelectItem value="weekly">Weekly Report</SelectItem>
+                                <SelectItem value="all">All Report</SelectItem>
                             </SelectContent>
                         </Select>
                     </div>
@@ -460,7 +471,7 @@ export function ProductPostingExecutiveWidget() {
                                     <th className="px-4 py-2.5 text-left font-semibold text-gray-600 dark:text-zinc-300">Free</th>
                                     <th className="px-4 py-2.5 text-left font-semibold text-gray-600 dark:text-zinc-300">Task</th>
                                     <th className="px-4 py-2.5 text-left font-semibold text-gray-600 dark:text-zinc-300">Status</th>
-                                    <th className="px-4 py-2.5 text-left font-semibold text-gray-600 dark:text-zinc-300">Run</th>
+                                    <th className="px-4 py-2.5 text-left font-semibold text-gray-600 dark:text-zinc-300">Links</th>
                                     <th className="px-4 py-2.5 text-left font-semibold text-gray-600 dark:text-zinc-300">Spent</th>
                                 </tr>
                             </thead>
@@ -561,7 +572,7 @@ export function ProductPostingExecutiveWidget() {
                                 <tr className="border-b">
                                     <th className="pb-2 text-left font-semibold text-gray-600 dark:text-zinc-300">Method</th>
                                     <th className="pb-2 text-left font-semibold text-gray-600 dark:text-zinc-300">Target</th>
-                                    <th className="pb-2 text-left font-semibold text-gray-600 dark:text-zinc-300">Time</th>
+                                    <th className="pb-2 text-left font-semibold text-gray-600 dark:text-zinc-300">Time (M)</th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -584,8 +595,8 @@ export function ProductPostingExecutiveWidget() {
                                 })}
                             </tbody>
                         </table>
-                        <div className="mt-2 pt-2 border-t text-[11px] text-gray-500 dark:text-zinc-400">
-                            Talk Time () &nbsp; W-H {workingHours}({workingMinutes} M) &nbsp; Spent({totalTimeMinutes} M)
+                        <div className="mt-2 pt-2 border-t text-center text-[11px] text-gray-500 dark:text-zinc-400">
+                            W-H {workingHours}h/day ({workingMinutes} M) &nbsp; Spent({totalTimeMinutes} M)
                         </div>
                     </div>
                 </div>

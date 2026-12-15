@@ -7,6 +7,33 @@ import { ROLES } from "../../shared/roles";
 import { pool, isDbAvailable, isNetworkOrDnsError, markDbUnavailable } from "../db";
 import { authMiddleware } from "../middleware/auth.middleware";
 import type { PoolClient } from "pg";
+import { pkMidnight, pkTodayYmd } from "../utils/pk-time";
+
+/** TD / LD / WC / MC / LM / QC / YC / ALL boundaries in Pakistan time (server runs on Berlin time). */
+function pkPeriodRange(periodRaw: string): { from: Date; to: Date } {
+  const period = String(periodRaw || "WC").toUpperCase();
+  const today = pkTodayYmd();
+  const [y, m, d] = today.split("-").map(Number);
+  const ymd = (yy: number, mm: number, dd: number) => {
+    const dt = new Date(Date.UTC(yy, mm - 1, dd));
+    return dt.toISOString().slice(0, 10);
+  };
+  const now = new Date();
+  switch (period) {
+    case "TD": return { from: pkMidnight(today), to: now };
+    case "LD": return { from: pkMidnight(ymd(y, m, d - 1)), to: new Date(pkMidnight(today).getTime() - 1) };
+    case "MC": case "MONTH": return { from: pkMidnight(ymd(y, m, 1)), to: now };
+    case "LM": return { from: pkMidnight(ymd(y, m - 1, 1)), to: new Date(pkMidnight(ymd(y, m, 1)).getTime() - 1) };
+    case "QC": return { from: pkMidnight(ymd(y, Math.floor((m - 1) / 3) * 3 + 1, 1)), to: now };
+    case "YC": return { from: pkMidnight(ymd(y, 1, 1)), to: now };
+    case "ALL": case "OVERALL": return { from: new Date(0), to: now };
+    case "WC": default: {
+      const dow = new Date(Date.UTC(y, m - 1, d)).getUTCDay(); // 0 = Sunday
+      const back = dow === 0 ? 6 : dow - 1; // week starts Monday
+      return { from: pkMidnight(ymd(y, m, d - back)), to: now };
+    }
+  }
+}
 
 type DateRange = { from: Date; to: Date };
 
@@ -1639,7 +1666,8 @@ export async function computeActivityRows(req: Request, roleList: string[]) {
       to = new Date(req.query.to as string);
       to.setHours(23, 59, 59, 999);
   } else {
-      const range = getPeriodRange(period);
+      // Pakistan-time boundaries: "TD" must start at PK midnight, not Berlin midnight.
+      const range = pkPeriodRange(period);
       from = range.from;
       to = range.to;
   }
@@ -1891,14 +1919,25 @@ export async function computeActivityRows(req: Request, roleList: string[]) {
       taskTimeParams.push(allowedUserIds);
     }
 
+    // Logged work sessions in the period (time carried over from old DRM is excluded: it is
+    // dated at the old assign date) + any timer that is running right now.
     const taskTimeQuery = `
-      SELECT
-        ttl.user_id::text as user_id,
-        COALESCE(SUM(ttl.duration_minutes), 0)::float as total_minutes
-      FROM drm.task_time_logs ttl
-      WHERE ttl.start_at BETWEEN $1 AND $2
-        ${taskTimeFilter}
-      GROUP BY ttl.user_id
+      SELECT user_id, COALESCE(SUM(m), 0)::float AS total_minutes FROM (
+        SELECT ttl.user_id::text AS user_id,
+               COALESCE(ttl.time_spent_seconds / 60.0, ttl.duration_minutes::float, 0) AS m
+          FROM drm.task_time_logs ttl
+         WHERE ttl.start_at BETWEEN $1 AND $2
+           AND coalesce(ttl.notes, '') <> 'Old DRM time'
+           ${taskTimeFilter}
+        UNION ALL
+        SELECT t.assigned_to_user_id::text,
+               extract(epoch from (now() - greatest(t.timer_started_at, $1::timestamptz))) / 60.0
+          FROM drm.tasks t
+         WHERE t.timer_started_at IS NOT NULL AND coalesce(t.is_deleted, false) = false
+           AND t.timer_started_at <= $2
+           ${taskTimeFilter.replace(/ttl\.user_id/g, "t.assigned_to_user_id")}
+      ) x
+      GROUP BY user_id
     `;
     const taskTimeRes = await pool.query(taskTimeQuery, taskTimeParams);
     taskTimeMap = taskTimeRes.rows.reduce<Record<string, number>>((acc, row) => {
@@ -1922,17 +1961,19 @@ export async function computeActivityRows(req: Request, roleList: string[]) {
       ppEvidenceParams.push(allowedUserIds);
     }
 
+    // Product links the executive submitted in the period. They are saved in drm.task_files
+    // (description = URL, no file) — product_posting_evidence_links is never written, which is why
+    // the box always showed 0. Links carry no Copy / New flag, so all count as products posted.
     const ppEvidenceQuery = `
       SELECT
-        el.created_by_user_id::text as user_id,
-        COUNT(*) filter (where lower(t.title) LIKE '%copy%' or lower(p.name) LIKE '%copy%')::int as copy_count,
-        COUNT(*) filter (where not (lower(t.title) LIKE '%copy%' or lower(p.name) LIKE '%copy%') or t.title is null)::int as new_count
-      FROM drm.product_posting_evidence_links el
-      LEFT JOIN drm.tasks t ON el.task_id = t.id
-      LEFT JOIN drm.projects p ON el.project_id = p.id
+        el.uploaded_by_user_id::text as user_id,
+        COUNT(*)::int as copy_count,
+        0::int as new_count
+      FROM drm.task_files el
       WHERE el.created_at BETWEEN $1 AND $2
-        ${ppEvidenceFilter}
-      GROUP BY el.created_by_user_id
+        AND el.file_url IS NULL AND coalesce(btrim(el.description), '') <> ''
+        ${ppEvidenceFilter.replace(/el\.created_by_user_id/g, "el.uploaded_by_user_id")}
+      GROUP BY el.uploaded_by_user_id
     `;
     const ppEvidenceRes = await pool.query(ppEvidenceQuery, ppEvidenceParams);
     ppEvidenceMap = ppEvidenceRes.rows.reduce<Record<string, { copy: number; new: number }>>((acc, row) => {
@@ -2023,6 +2064,9 @@ export async function computeActivityRows(req: Request, roleList: string[]) {
     const rolePretty = (rolePrettyNameMap[roleSlug] || userRole).toLowerCase();
 
     applyAssignedTargets(userTargets, userAssignedByKey[key] || []);
+    // Daily Copy/New targets from the target system (these are per day, not yet scaled).
+    let dailyCopyTarget: number | null = null;
+    let dailyNewTarget: number | null = null;
 
     // Override with role-specific dynamic targets if available
     if (allDailyTargets.length > 0) {
@@ -2055,8 +2099,8 @@ export async function computeActivityRows(req: Request, roleList: string[]) {
                 userTargets.meeting = targetVal;
                 if (normMethod.includes('out') || normMethod.includes('site')) userTargets.onsite = targetVal;
             }
-            if (normMethod.includes('copy')) (userTargets as any).copy = targetVal;
-            if (normMethod.includes('new')) (userTargets as any).new = targetVal;
+            if (normMethod.includes('copy')) { (userTargets as any).copy = targetVal; dailyCopyTarget = targetVal; }
+            if (normMethod.includes('new')) { (userTargets as any).new = targetVal; dailyNewTarget = targetVal; }
         });
     }
 
@@ -2087,6 +2131,10 @@ export async function computeActivityRows(req: Request, roleList: string[]) {
     if (isProductPosting) {
       methods.copy = { done: ppEvidence.copy, target: userTargets.copy };
       methods.new = { done: ppEvidence.new, target: userTargets.new };
+      // Links carry no Copy/New flag: one combined "products posted" line against both targets.
+      // Target for the whole selected period: daily Copy + New target x days in the period.
+      const dailyPosted = (dailyCopyTarget ?? 90) + (dailyNewTarget ?? 10);
+      methods.posted = { done: ppEvidence.copy + ppEvidence.new, target: dailyPosted * dayDiff };
     }
 
     const managerId = uRow.under_works && knownUserIds.has(uRow.under_works) ? uRow.under_works : null;
