@@ -129,7 +129,7 @@ export async function searchLegacyRelatedCustomers(
     ) pay ON inv.invoice_id IS NOT NULL
     LEFT JOIN LATERAL (
       SELECT v.package, v.price, v.create_date, v.pay_date
-      FROM legacy_archive.webxl_verify_gm v
+      FROM drm.webxl_verify_gm_effective v
       WHERE v.com_id = c.id
         AND (v.package IS NULL OR btrim(v.package) NOT IN ('Kwa', 'Ai', 'CAT'))
       ORDER BY NULLIF(v.id, '')::bigint DESC NULLS LAST, v.id DESC

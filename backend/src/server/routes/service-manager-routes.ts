@@ -134,7 +134,7 @@ async function resolveTeamForList(req: Request): Promise<TeamMember[]> {
 
 /**
  * GM rows with the old-DRM fields resolved: migrated rows read price / renwal /
- * package from legacy_archive.webxl_verify_gm (gm_entries has no `price`, and
+ * package from drm.webxl_verify_gm_effective (gm_entries has no `price`, and
  * its renwal column was never filled); rows created in the new app fall back
  * to entry_type and the package price.
  */
@@ -175,7 +175,7 @@ const GM_WITH_LEGACY_SQL = `
     FROM drm.gm_entries g
     LEFT JOIN migration_meta.migration_legacy_ids m
            ON m.modern_table = 'gm_entries' AND m.legacy_table = 'webxl_verify_gm' AND m.modern_id = g.id::text
-    LEFT JOIN legacy_archive.webxl_verify_gm v
+    LEFT JOIN drm.webxl_verify_gm_effective v
            ON v._source_table = 'webxl_verify_gm' AND v._legacy_pk = m.legacy_id
    WHERE coalesce(g.is_deleted,false) = false`;
 
@@ -225,7 +225,7 @@ export function registerServiceManagerRoutes(app: Express) {
              FROM drm.gm_entries g
              LEFT JOIN migration_meta.migration_legacy_ids m
                     ON m.modern_table = 'gm_entries' AND m.legacy_table = 'webxl_verify_gm' AND m.modern_id = g.id::text
-             LEFT JOIN legacy_archive.webxl_verify_gm v
+             LEFT JOIN drm.webxl_verify_gm_effective v
                     ON v._source_table = 'webxl_verify_gm' AND v._legacy_pk = m.legacy_id
             WHERE coalesce(g.is_deleted,false) = false ${gmScope}
          ), gm AS (

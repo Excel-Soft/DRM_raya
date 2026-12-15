@@ -32,7 +32,7 @@ export const extraDiscountAlertJob = catalogJob("extra_discount_alert", async ({
     const L = await computeLegacyAbStats(serialPool(c), start, end);
     const legacyUnpaid = (await c.query(
       `SELECT coalesce(sum(${LNUM("v.extra_discount")}), 0)::float8 AS a
-         FROM legacy_archive.webxl_verify_gm v
+         FROM drm.webxl_verify_gm_effective v
         WHERE left(v.create_date, 10) BETWEEN $1 AND $2 AND v.webxl_pay_status = 'Pending'
           AND NOT ${LEGACY_PAID_IN_APP("v._legacy_pk")}`, [start, end])).rows[0];
     const modernTotals = (await c.query(
@@ -44,7 +44,7 @@ export const extraDiscountAlertJob = catalogJob("extra_discount_alert", async ({
     const legacyRows = (await c.query(
       `SELECT c.cname, au.name AS person, v.package, v.price, ${LNUM("v.extra_discount")}::float8 AS extra,
               v.status, v.renwal, v.create_date
-         FROM legacy_archive.webxl_verify_gm v
+         FROM drm.webxl_verify_gm_effective v
          ${LEGACY_COMPANY("c", "v.com_id")}
          ${LEGACY_USER("au", 'c."assignId"')}
         WHERE left(v.create_date, 10) BETWEEN $1 AND $2 AND v.webxl_pay_status = 'Pending'

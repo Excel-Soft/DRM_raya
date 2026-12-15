@@ -3,7 +3,7 @@
 // still empty more than N days after the AB pay date. One combined report to management
 // (gmBvPendingJob) and one notice per assigned user (gmBvPendingUserJob).
 //
-// Old-DRM GMs: legacy_archive.webxl_verify_gm + the (com_id, user_id) webxl_gmaccount row with empty
+// Old-DRM GMs: drm.webxl_verify_gm_effective + the (com_id, user_id) webxl_gmaccount row with empty
 // user_bv_date (old rule). If the GM's copy in this app (drm.gm_entries) already has a GM BV date,
 // it is no longer pending. GMs created in this app: drm.gm_entries.gm_bv_date empty, AB pay date =
 // latest paid drm.ab_payments.paid_date (same fields as the BV Report / Paid Alibaba screens).
@@ -37,7 +37,7 @@ async function collectBvPending(c: PoolClient, days: number, today: string): Pro
      )
      SELECT v._legacy_pk, btrim(v.user_id) AS user_id, c.cname, v.package, v.status, v.pay_date, v.create_date,
             v.renwal, v.droupout, ga.user_bv_date, u.name AS user_name, nullif(btrim(u.email), '') AS user_email
-       FROM legacy_archive.webxl_verify_gm v
+       FROM drm.webxl_verify_gm_effective v
        JOIN ga ON ga.com_id = btrim(v.com_id) AND ga.user_id = btrim(v.user_id)
        ${LEGACY_COMPANY("c", "v.com_id")}
        ${LEGACY_USER("u", "v.user_id")}

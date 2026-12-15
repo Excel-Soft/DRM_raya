@@ -274,7 +274,7 @@ const LEGACY_DEP_NAMES_CTE = `
 const LEGACY_GM_CTE = `
   gm AS (
     SELECT DISTINCT ON (com_id) com_id, package, renwal
-      FROM legacy_archive.webxl_verify_gm
+      FROM drm.webxl_verify_gm_effective
      WHERE package IS NOT NULL AND lower(rtrim(package)) NOT IN ('kwa', 'ai', 'cat')
      ORDER BY com_id, id::bigint DESC
   )`;

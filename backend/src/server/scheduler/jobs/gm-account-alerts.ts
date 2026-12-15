@@ -71,7 +71,7 @@ export const paymentPendingAccountsJob = catalogJob("payment_pending_accounts", 
     const legacy = (await c.query(
       `SELECT v.create_request AS req, c.cname AS company, v.package, u.name AS person,
               ${LNUM("v.price")}::float8 AS dollars, ${LNUM("v.amount")}::float8 AS pkr
-         FROM legacy_archive.webxl_verify_gm v
+         FROM drm.webxl_verify_gm_effective v
          ${LEGACY_COMPANY("c", "v.com_id")}
          ${LEGACY_USER("u", "v.user_id")}
         WHERE v.acc_disc_status = 'Pending' AND coalesce(btrim(v.webxl_behalf), '') = ''
@@ -189,7 +189,7 @@ export const alibabaTempPaymentJob = catalogJob("alibaba_temp_payment", async ()
     const legacySql = (table: string) => `
       SELECT p.create_at, v.member_id, c.cname AS company, v.package, v.renwal, p.type, v.order_id, v.price, p.buyer_detail
         FROM legacy_archive.${table} p
-        LEFT JOIN legacy_archive.webxl_verify_gm v
+        LEFT JOIN drm.webxl_verify_gm_effective v
           ON v._source_table = 'webxl_verify_gm' AND v._legacy_pk = btrim(p.gmid) AND btrim(v.com_id) = btrim(p.com_id)
         ${LEGACY_COMPANY("c", "p.com_id")}
        WHERE lower(btrim(p.pay_status)) = 'processing'`;

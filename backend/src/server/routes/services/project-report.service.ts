@@ -145,7 +145,7 @@ const LEGACY_DETAIL_SQL = `
   ),
   vg AS (   -- verifyGm(): latest by id, excluding Kwa / Ai / CAT packages
     SELECT DISTINCT ON (v.com_id) v.com_id, v.package, v.renwal, ${D("v.create_date")} AS gm_pay
-    FROM legacy_archive.webxl_verify_gm v
+    FROM drm.webxl_verify_gm_effective v
     WHERE v.com_id IN (SELECT com_id FROM cp)
       AND v.package IS NOT NULL AND lower(rtrim(v.package)) NOT IN ('kwa', 'ai', 'cat')
     ORDER BY v.com_id, ${PK("v.id")} DESC

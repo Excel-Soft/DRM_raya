@@ -84,7 +84,7 @@ function sectionFilterSql(section: DelaySection): string {
   switch (section) {
     case "ab-doc":
       return `AND EXISTS (
-          SELECT 1 FROM legacy_archive.webxl_verify_gm v WHERE v.com_id = b.com_id
+          SELECT 1 FROM drm.webxl_verify_gm_effective v WHERE v.com_id = b.com_id
         )
         AND NOT EXISTS (
           SELECT 1 FROM legacy_archive.webxl_gm_doc g WHERE g.com_id = b.com_id

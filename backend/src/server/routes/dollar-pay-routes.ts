@@ -38,8 +38,9 @@ const NN = (col: string) =>
 /** Old MySQL string equality (case-insensitive, trailing-space-insensitive). */
 const EQ = (col: string, literal: string) => `lower(btrim(coalesce(${col}, ''))) = '${literal}'`;
 
+// webxl_verify_gm is read through drm.webxl_verify_gm_effective (archive + corrected values).
 const A = (table: string, alias: string, keyExpr: string) =>
-  `legacy_archive.${table} ${alias} ON ${alias}._source_table = '${table}' AND ${alias}._legacy_pk = btrim(${keyExpr})`;
+  `${table === "webxl_verify_gm" ? "drm.webxl_verify_gm_effective" : `legacy_archive.${table}`} ${alias} ON ${alias}._source_table = '${table}' AND ${alias}._legacy_pk = btrim(${keyExpr})`;
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const PAY_STATUSES = ["paid", "refund", "processing"] as const;

@@ -120,7 +120,7 @@ export async function fetchLegacyDailyGmRecords(
     LEFT JOIN legacy_archive.webxl_company c ON c.id = gm.com_id
     LEFT JOIN LATERAL (
       SELECT package, price, dollar_rate
-      FROM legacy_archive.webxl_verify_gm v
+      FROM drm.webxl_verify_gm_effective v
       WHERE v.com_id = gm.com_id
       ORDER BY NULLIF(v.id, '')::bigint DESC NULLS LAST, v.id DESC
       LIMIT 1

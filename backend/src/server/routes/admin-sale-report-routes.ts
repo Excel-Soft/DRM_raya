@@ -111,30 +111,30 @@ const newTarget = (r: Range) => n(
    ) x`, [r.start, r.end]);
 
 const newDone = (r: Range) => n(
-  `SELECT count(*) AS n FROM legacy_archive.webxl_verify_gm g
+  `SELECT count(*) AS n FROM drm.webxl_verify_gm_effective g
     WHERE btrim(g.renwal) = '1' AND btrim(g.acc_disc_status) = 'Approved'
       AND ${D("g.create_date")} BETWEEN $1::date AND $2::date AND ${PKG_OK}`, [r.start, r.end]);
 
 const newPaid = (r: Range) => n(
-  `SELECT count(*) AS n FROM legacy_archive.webxl_verify_gm g
+  `SELECT count(*) AS n FROM drm.webxl_verify_gm_effective g
     WHERE btrim(g.renwal) = '1' AND btrim(g.webxl_pay_status) = 'Yes' AND btrim(g.acc_disc_status) = 'Approved'
       AND ${D("g.pay_date")} BETWEEN $1::date AND $2::date AND ${PKG_OK}`, [r.start, r.end]);
 
 const lastQJump = (renwal: string, lastQ: Range, r: Range) => n(
-  `SELECT count(*) AS n FROM legacy_archive.webxl_verify_gm g
+  `SELECT count(*) AS n FROM drm.webxl_verify_gm_effective g
     WHERE btrim(g.renwal) = $5 AND ${D("g.create_date")} BETWEEN $3::date AND $4::date
       AND btrim(g.webxl_pay_status) = 'Yes' AND btrim(g.acc_disc_status) = 'Approved'
       AND ${D("g.pay_date")} BETWEEN $1::date AND $2::date AND ${PKG_OK}`, [r.start, r.end, lastQ.start, lastQ.end, renwal]);
 
 const paidRc = (r: Range) => n(
-  `SELECT count(*) AS n FROM legacy_archive.webxl_verify_gm g
+  `SELECT count(*) AS n FROM drm.webxl_verify_gm_effective g
     WHERE btrim(g.renwal) = '0' AND btrim(g.webxl_pay_status) = 'Yes'
       AND ${D("g.pay_date")} BETWEEN $1::date AND $2::date AND ${PKG_OK}`, [r.start, r.end]);
 
 // create_date BETWEEN 'start' AND 'end' on a datetime: the end day itself is cut at 00:00
 const newRevenue = (r: Range) => n(
   `SELECT round(coalesce(sum(${NUM("g.price")}), 0)) AS n
-     FROM legacy_archive.webxl_verify_gm g
+     FROM drm.webxl_verify_gm_effective g
      JOIN legacy_archive.webxl_user u ON u.user_id::text = g.user_id::text
      JOIN legacy_archive.webxl_user mgr ON mgr.user_id::text = btrim(u."underWork"::text)
     -- MySQL roleId=2 on a text like '2,25' compares its leading number
@@ -143,13 +143,13 @@ const newRevenue = (r: Range) => n(
 
 const renewRevenue = (r: Range) => n(
   `SELECT round(coalesce(sum(${NUM("g.price")}), 0)) AS n
-     FROM legacy_archive.webxl_verify_gm g
+     FROM drm.webxl_verify_gm_effective g
      JOIN legacy_archive.webxl_user u ON u.user_id::text = g.user_id::text
      JOIN legacy_archive.webxl_user mgr ON mgr.user_id::text = btrim(u."underWork"::text)
     WHERE btrim(g.renwal) = '0' AND ${T("g.create_date")} BETWEEN $1::timestamp AND $2::timestamp`, [r.start, r.end]);
 
 const renewDone = (r: Range) => n(
-  `SELECT count(*) AS n FROM legacy_archive.webxl_verify_gm g
+  `SELECT count(*) AS n FROM drm.webxl_verify_gm_effective g
     WHERE btrim(g.renwal) = '0' AND ${T("g.create_date")} BETWEEN $1::timestamp AND $2::timestamp
       AND EXISTS (SELECT 1 FROM legacy_archive.webxl_user u WHERE u.user_id::text = g.user_id::text)`, [r.start, r.end]);
 
@@ -173,7 +173,7 @@ async function renewalPercentOfUser47(q: Range): Promise<number | null> {
 }
 
 const packageSale = (pkg: string, renwal: string, r: Range) => n(
-  `SELECT count(*) AS n FROM legacy_archive.webxl_verify_gm g
+  `SELECT count(*) AS n FROM drm.webxl_verify_gm_effective g
     WHERE btrim(g.renwal) = $3 AND btrim(g.package) = $4 AND ${D("g.create_date")} BETWEEN $1::date AND $2::date`,
   [r.start, r.end, renwal, pkg]);
 
@@ -417,7 +417,7 @@ export function registerAdminSaleReportRoutes(app: Express) {
 
       const [svcDone, svcTarget, salesDone, projDone, projIn, leads, socialOld, socialNew] = await Promise.all([
         byMonth(`SELECT to_char(${D("g.create_date")}, 'YYYY-MM') AS m, count(*) AS n
-                   FROM legacy_archive.webxl_verify_gm g
+                   FROM drm.webxl_verify_gm_effective g
                   WHERE btrim(g.renwal) = '0' AND ${D("g.create_date")} BETWEEN $1::date AND $2::date GROUP BY 1`),
         byMonth(`SELECT to_char(x.d, 'YYYY-MM') AS m, count(DISTINCT x.com_id) AS n FROM (
                    SELECT sp.com_id, ${D('ga."LastExpireDate"')} AS d
@@ -426,7 +426,7 @@ export function registerAdminSaleReportRoutes(app: Express) {
                     WHERE ${D('ga."LastStartDate"')} IS NOT NULL AND ga."startData" IS NOT NULL
                  ) x WHERE x.d BETWEEN $1::date AND $2::date GROUP BY 1`),
         byMonth(`SELECT to_char(${D("g.create_date")}, 'YYYY-MM') AS m, count(*) AS n
-                   FROM legacy_archive.webxl_verify_gm g
+                   FROM drm.webxl_verify_gm_effective g
                   WHERE btrim(g.renwal) = '1' AND btrim(g.acc_disc_status) = 'Approved'
                     AND btrim(coalesce(g.package, '')) <> ALL($3::text[])
                     AND ${D("g.create_date")} BETWEEN $1::date AND $2::date GROUP BY 1`, [EXCLUDED_PACKAGES]),

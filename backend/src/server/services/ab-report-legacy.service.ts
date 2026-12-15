@@ -104,7 +104,7 @@ export async function computeLegacyAbStats(pool: Pool, start: string, end: strin
            coalesce(sum(${NUM("customer_dollars")}) FILTER (WHERE webxl_behalf NOT IN ('Installment','Delay') OR webxl_behalf IS NULL), 0) AS full_usd,
            count(*) FILTER (WHERE webxl_behalf = 'Installment') AS inst_c,
            count(*) FILTER (WHERE webxl_behalf = 'Delay') AS delay_c
-         FROM legacy_archive.webxl_verify_gm
+         FROM drm.webxl_verify_gm_effective
         WHERE acc_pay_status IN ${CASH} AND acc_disc_status = 'Approved'
           AND left(create_date, 10) BETWEEN $1 AND $2`),
     // Partial (installment) payments received (by current_pay_date)
@@ -132,14 +132,14 @@ export async function computeLegacyAbStats(pool: Pool, start: string, end: strin
     // Loan recovered (cash), by current_pay_date
     one(`SELECT count(*) AS c, coalesce(sum(${NUM("a.current_pkr")}), 0) AS a
            FROM legacy_archive.webxl_verify_gm_delay_amount a
-           LEFT JOIN legacy_archive.webxl_verify_gm g ON g._source_table = 'webxl_verify_gm' AND g._legacy_pk = a.gmid
+           LEFT JOIN drm.webxl_verify_gm_effective g ON g._source_table = 'webxl_verify_gm' AND g._legacy_pk = a.gmid
           WHERE a.delay_dollar_status = 'Delay' AND a.recovery_type = 'Cash' AND a.acc_status = 'Recoverd'
             AND a.cash_status <> 'Extra Discount Paid' AND g.acc_disc_status = 'Approved' AND g.ceo_disc_status = 'Approved'
             AND a.current_pay_date BETWEEN $1 AND $2`),
     // Loan payment (not yet paid loans of GMs created in range)
     one(`SELECT count(*) AS c, coalesce(sum(${NUM("a.delay_pkr")}), 0) AS a
            FROM legacy_archive.webxl_verify_gm_delay_amount a
-           LEFT JOIN legacy_archive.webxl_verify_gm g ON g._source_table = 'webxl_verify_gm' AND g._legacy_pk = a.gmid
+           LEFT JOIN drm.webxl_verify_gm_effective g ON g._source_table = 'webxl_verify_gm' AND g._legacy_pk = a.gmid
           WHERE a.delay_dollar_status = 'Delay'
             AND (a.acc_status IS NULL OR a.acc_status = '' OR a.acc_status <> 'Paid')
             AND (a.cash_status IS NULL OR a.cash_status = '' OR a.cash_status <> 'Extra Discount Paid')
@@ -184,7 +184,7 @@ export async function computeLegacyAbStats(pool: Pool, start: string, end: strin
             AND alibaba = 'Pending' AND ab_confirm_status IS NULL`, []),
     // Required to pay (overall): full GMs approved but not paid to Alibaba
     one(`SELECT count(*) AS c, coalesce(sum(${NUM("price")}), 0) AS a
-           FROM legacy_archive.webxl_verify_gm
+           FROM drm.webxl_verify_gm_effective
           WHERE webxl_pay_status = 'Pending' AND acc_disc_status = 'Approved' AND ceo_disc_status = 'Approved'
             AND webxl_behalf <> 'Installment'`, []),
     // Temp GM still open (overall)
@@ -202,18 +202,18 @@ export async function computeLegacyAbStats(pool: Pool, start: string, end: strin
           WHERE ${NUM("remain_amount")} > 0 AND status NOT IN ('deleted','clear') AND pay_date BETWEEN $1 AND $2`),
     // Extra discount received (by create_date)
     one(`SELECT count(*) AS c, coalesce(sum(${LNUM("extra_discount")}), 0) AS a, coalesce(sum(${LNUM("extra_pkr_discount")}), 0) AS pkr
-           FROM legacy_archive.webxl_verify_gm
+           FROM drm.webxl_verify_gm_effective
           WHERE ${LNUM("extra_discount")} > 0 AND acc_disc_status = 'Approved' AND ceo_disc_status = 'Approved'
             AND left(create_date, 10) BETWEEN $1 AND $2`),
     // Extra discount paid (by pay_date)
     one(`SELECT count(*) AS c, coalesce(sum(${LNUM("extra_discount")}), 0) AS a, coalesce(sum(${LNUM("extra_pkr_discount")}), 0) AS pkr
-           FROM legacy_archive.webxl_verify_gm
+           FROM drm.webxl_verify_gm_effective
           WHERE ${LNUM("extra_discount")} > 0 AND acc_disc_status = 'Approved' AND ceo_disc_status = 'Approved'
             AND alibaba = 'Yes' AND left(pay_date, 10) BETWEEN $1 AND $2`),
     // Pending loan recovery (overall)
     one(`SELECT count(*) AS c, coalesce(sum(${NUM("a.delay_dollars")}), 0) AS usd, coalesce(sum(${NUM("a.delay_pkr")}), 0) AS pkr
            FROM legacy_archive.webxl_verify_gm_delay_amount a
-           LEFT JOIN legacy_archive.webxl_verify_gm g ON g._source_table = 'webxl_verify_gm' AND g._legacy_pk = a.gmid
+           LEFT JOIN drm.webxl_verify_gm_effective g ON g._source_table = 'webxl_verify_gm' AND g._legacy_pk = a.gmid
           WHERE a.delay_dollar_status = 'Delay' AND a.acc_status = 'Pending'
             AND g.acc_disc_status = 'Approved' AND g.ceo_disc_status = 'Approved'`, []),
     one(`SELECT coalesce(sum(${NUM("amount")}), 0) AS a FROM legacy_archive.webxl_refund_gm
@@ -225,7 +225,7 @@ export async function computeLegacyAbStats(pool: Pool, start: string, end: strin
     one(`SELECT coalesce(round(sum(total_paid)), 0) AS a FROM (
            SELECT a.gmid, sum(${NUM("a.current_dollar_pay")}) AS total_paid
              FROM legacy_archive.webxl_verify_gm_delay_amount a
-             LEFT JOIN legacy_archive.webxl_verify_gm g ON g._source_table = 'webxl_verify_gm' AND g._legacy_pk = a.gmid
+             LEFT JOIN drm.webxl_verify_gm_effective g ON g._source_table = 'webxl_verify_gm' AND g._legacy_pk = a.gmid
             WHERE a.acc_status = 'Paid' AND a.alibaba = 'Pending' AND a.cash_status IN ${CASH}
               AND a.delay_dollar_status = 'Installment' AND g.acc_disc_status = 'Pending'
             GROUP BY a.gmid
