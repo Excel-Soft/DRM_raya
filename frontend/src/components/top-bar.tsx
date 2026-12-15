@@ -87,8 +87,24 @@ export function TopBar({
   const isCurrentlyImpersonating =
     isImpersonating || sessionStorage.getItem("isImpersonating") === "true";
 
-    if (isCurrentlyImpersonating && roleKey === "admin") {
-      await handleStopImpersonation();
+    // Acting as another role: stop acting and open the role picked in the list. If it is one of
+    // the user's own roles the server returns straight into it; otherwise act as it from admin.
+    if (isCurrentlyImpersonating) {
+      const landed = await handleStopImpersonation(roleKey);
+      if (landed === roleKey || roleKey === "admin" || landed === null) return;
+      try {
+        const res2 = await apiRequest("POST", "/api/admin/impersonate", { roleKey });
+        const d2 = await res2.json();
+        if (d2.success && d2.token) {
+          sessionStorage.setItem("token", d2.token);
+          sessionStorage.setItem("userRole", d2.actingRole || roleKey);
+          sessionStorage.setItem("isImpersonating", "true");
+          sessionStorage.setItem("roleSwitchInProgress", Date.now().toString());
+        }
+      } catch (e) {
+        console.error("Role switch after stop failed", e);
+      }
+      window.location.href = getRoleHome(roleKey);
       return;
     }
 
@@ -139,23 +155,31 @@ export function TopBar({
     }
   };
 
-  const handleStopImpersonation = async () => {
+  /** Stops acting; returns the role the user landed on (redirects there unless the caller
+   *  still has to act as a role the user doesn't own), or null on failure. */
+  const handleStopImpersonation = async (roleKey?: string): Promise<string | null> => {
     try {
-      const res = await apiRequest("POST", "/api/admin/impersonate/stop");
+      const res = await apiRequest("POST", "/api/admin/impersonate/stop", roleKey ? { roleKey } : {});
       const data = await res.json();
       if (data.success && data.token) {
-        // Save the fresh admin token and clear impersonation state
+        // Save the fresh token and clear impersonation state
         sessionStorage.setItem("token", data.token);
         sessionStorage.removeItem("isImpersonating");
+        const landed = String(data.actingRole || "admin");
+        sessionStorage.setItem("userRole", landed);
         sessionStorage.setItem("roleSwitchInProgress", Date.now().toString());
-        window.location.href = "/admin";
-      } else {
-        sessionStorage.removeItem("isImpersonating");
-        window.location.href = "/admin";
+        if (!roleKey || landed === roleKey || roleKey === "admin") {
+          window.location.href = landed === "admin" ? "/admin" : getRoleHome(landed);
+        }
+        return landed;
       }
+      sessionStorage.removeItem("isImpersonating");
+      window.location.href = "/admin";
+      return null;
     } catch (err) {
       console.error("Stop impersonation failed", err);
       toast({ title: "Failed to stop impersonation", description: "Please try again.", variant: "destructive" });
+      return null;
     }
   };
 
@@ -279,7 +303,7 @@ export function TopBar({
                 <>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem
-                    onSelect={handleStopImpersonation}
+                    onSelect={() => { void handleStopImpersonation(); }}
                     className="text-destructive focus:text-destructive"
                   >
                     Stop Impersonation

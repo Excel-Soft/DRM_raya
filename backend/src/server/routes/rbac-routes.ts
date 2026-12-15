@@ -199,12 +199,23 @@ router.post("/admin/impersonate/stop", authMiddleware, async (req: Request, res:
             return res.status(404).json({ error: "Admin user not found" });
         }
 
-        // Generate a fresh admin token (without impersonation)
+        // Generate a fresh admin token (without impersonation). Stopping impersonation means
+        // "back to Admin": a multi-role user whose stored primary role is e.g. account_manager
+        // must land on their admin role, not the primary one.
+        const adminRoles: string[] = Array.isArray((adminUser as any).roles) && (adminUser as any).roles.length
+            ? (adminUser as any).roles.map((r: string) => String(r).toLowerCase())
+            : [String((adminUser as any).role || "admin").toLowerCase()];
+        // The role the user picked in the switcher wins when it is one of their own roles.
+        const requested = String(req.body?.roleKey || "").trim().toLowerCase();
+        const backRole = requested && adminRoles.includes(requested) ? requested
+            : adminRoles.includes("admin") ? "admin"
+            : adminRoles.includes("super_admin") ? "super_admin"
+            : ((adminUser as any).roleId || (adminUser as any).role_id || "admin");
         const token = authService.generateToken({
             userId: adminUser.id,
             email: adminUser.email,
-            roleId: (adminUser as any).roleId || (adminUser as any).role_id || "admin",
-            activeRoleId: (adminUser as any).roleId || (adminUser as any).role_id || "admin",
+            roleId: backRole,
+            activeRoleId: backRole,
             roles: (adminUser as any).roles || [(adminUser as any).role || "admin"],
             branch: (adminUser as any).branch || "",
             country: (adminUser as any).country || "",
@@ -214,6 +225,7 @@ router.post("/admin/impersonate/stop", authMiddleware, async (req: Request, res:
         return res.json({
             success: true,
             message: "Impersonation stopped",
+            actingRole: backRole,
             token // Return the fresh admin token
         });
     } catch (error) {
