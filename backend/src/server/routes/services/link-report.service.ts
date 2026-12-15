@@ -38,11 +38,24 @@ async function taskFilesTableExists(): Promise<boolean> {
   return rows[0]?.ok === true;
 }
 
+// Once per server process: ALTER TABLE takes an exclusive lock on drm.task_files even when the
+// columns exist, and per-request it froze all task_files reads behind long reports.
+let verifyColumnsReady: Promise<void> | null = null;
 async function ensureTaskFileVerifyColumns() {
-  await pool.query(`ALTER TABLE drm.task_files ADD COLUMN IF NOT EXISTS verify_status text`);
-  await pool.query(`ALTER TABLE drm.task_files ADD COLUMN IF NOT EXISTS verify_note text`);
-  await pool.query(`ALTER TABLE drm.task_files ADD COLUMN IF NOT EXISTS verified_by_user_id uuid REFERENCES drm.users(id)`);
-  await pool.query(`ALTER TABLE drm.task_files ADD COLUMN IF NOT EXISTS verified_at timestamptz`);
+  if (!verifyColumnsReady) {
+    verifyColumnsReady = (async () => {
+      const { rows } = await pool.query(
+        `select count(*)::int as n from information_schema.columns
+          where table_schema = 'drm' and table_name = 'task_files'
+            and column_name in ('verify_status','verify_note','verified_by_user_id','verified_at')`);
+      if (Number(rows[0]?.n) === 4) return;
+      await pool.query(`ALTER TABLE drm.task_files ADD COLUMN IF NOT EXISTS verify_status text`);
+      await pool.query(`ALTER TABLE drm.task_files ADD COLUMN IF NOT EXISTS verify_note text`);
+      await pool.query(`ALTER TABLE drm.task_files ADD COLUMN IF NOT EXISTS verified_by_user_id uuid REFERENCES drm.users(id)`);
+      await pool.query(`ALTER TABLE drm.task_files ADD COLUMN IF NOT EXISTS verified_at timestamptz`);
+    })().catch((e) => { verifyColumnsReady = null; throw e; });
+  }
+  return verifyColumnsReady;
 }
 
 export interface LinkReportUser {
