@@ -5,7 +5,8 @@
 //
 // Old-DRM GMs: drm.webxl_verify_gm_effective + the (com_id, user_id) webxl_gmaccount row with empty
 // user_bv_date (old rule). If the GM's copy in this app (drm.gm_entries) already has a GM BV date,
-// it is no longer pending. GMs created in this app: drm.gm_entries.gm_bv_date empty, AB pay date =
+// it is no longer pending, nor when a user BV date was entered for the company here
+// (drm.legacy_bv_date_overrides). GMs created in this app: drm.gm_entries.gm_bv_date empty, AB pay date =
 // latest paid drm.ab_payments.paid_date (same fields as the BV Report / Paid Alibaba screens).
 import type { PoolClient } from "pg";
 import { pktDate } from "../cron";
@@ -50,6 +51,10 @@ async function collectBvPending(c: PoolClient, days: number, today: string): Pro
             JOIN drm.gm_entries g ON g.id = m.modern_id::uuid
            WHERE m.entity_type = 'gm_entry' AND m.legacy_table = 'webxl_verify_gm' AND m.legacy_id = v._legacy_pk
              AND g.gm_bv_date IS NOT NULL)
+        -- user BV date entered for this old company in the new app (Pending RC BV edit)
+        AND NOT EXISTS (
+          SELECT 1 FROM drm.legacy_bv_date_overrides o
+           WHERE o.com_id = btrim(v.com_id) AND o.user_bv_date IS NOT NULL)
       ORDER BY v._legacy_pk::bigint DESC`)).rows;
 
   const modern = (await c.query(

@@ -37,6 +37,13 @@ const FAMILY_VARIANTS: Record<ProjectDeptFamily, readonly string[]> = {
   ai: ["AI", "AI_DEPARTMENT", "AI Department"],
 };
 
+/** Safe SQL fragment for an old-DRM department id ("10", "9", …): its family's spellings, or LEGACY-n. */
+export function sqlDepartmentForLegacyDep(column: string, depId: string): string {
+  const id = String(depId).replace(/[^0-9]/g, "");
+  const family = (Object.keys(FAMILY_VARIANTS) as ProjectDeptFamily[]).find((f) => FAMILY_VARIANTS[f].includes(`LEGACY-${id}`));
+  return family ? sqlDepartmentFamilyIn(column, family) : `${column} IN ('${id}', 'LEGACY-${id}')`;
+}
+
 export function normalizeDepartmentTypeKey(dept: string): string {
   return dept
     .trim()

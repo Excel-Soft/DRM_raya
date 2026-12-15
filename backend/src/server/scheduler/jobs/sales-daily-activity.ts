@@ -9,9 +9,9 @@ import { pktDate, pktMidnight } from "../cron";
 import type { JobType } from "../job-types";
 
 const norm = (m: string) => String(m || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-const TEAMS: Record<string, { roleId: string; label: string }> = {
-  Sales: { roleId: "25", label: "Sales" },
-  Service: { roleId: "29", label: "Service" },
+const TEAMS: Record<string, { roleId: string; label: string; key: string }> = {
+  Sales: { roleId: "25", label: "Sales", key: "sales_executive" },
+  Service: { roleId: "29", label: "Service", key: "service_executive" },
 };
 
 export const salesDailyActivityJob: JobType = {
@@ -83,9 +83,17 @@ export const salesDailyActivityJob: JobType = {
                 (SELECT m.legacy_id FROM migration_meta.migration_legacy_ids m
                   WHERE m.modern_table = 'users' AND m.legacy_table = 'webxl_user' AND m.modern_id = u.id::text LIMIT 1) AS legacy_id
            FROM drm.users u
-          WHERE u.role_id = $1 AND coalesce(u.is_active, true)
+          -- role_id holds old DRM ids as a comma list ("25", "25,46", "2,25") or a new key
+          -- ("sales_executive"); 54 = deactivated.
+          WHERE coalesce(u.is_active, true)
+            AND (
+                 $1 = ANY(string_to_array(regexp_replace(coalesce(u.role_id, ''), '\\s', '', 'g'), ','))
+              OR lower(coalesce(u.role_id, '')) = $3
+              OR $3 = ANY(coalesce(u.roles, '{}'::text[]))
+            )
+            AND NOT ('54' = ANY(string_to_array(regexp_replace(coalesce(u.role_id, ''), '\\s', '', 'g'), ',')))
             AND ($2 = 'All' OR u.branch ILIKE $2 || '%')
-          ORDER BY 2`, [roleId, branch])).rows;
+          ORDER BY 2`, [roleId, branch, TEAMS[team].key])).rows;
       const targets = (await client.query<{ method: string; target: string }>(
         `SELECT btrim(method) AS method, target FROM legacy_archive.webxl_day_target WHERE role = $1 ORDER BY _archive_row_id`, [roleId])).rows
         .map((t) => ({ name: t.method, target: Number(String(t.target).replace(/[^0-9.]/g, "")) || 0 }))

@@ -4,9 +4,9 @@
 // date(create_at) + project_total_time days; days left (deadline - today) between 1 and 3; each
 // invoice item (pro_id) whose project (webxl_create_project.project) is a service of the department
 // (webxl_quotation_services.dep_id 10 / 9) and whose dep_finish entry is 'Pending'.
-// The new app has no screen for this; the old commission rows are still the only place with a
-// promised project time. New-app-only projects (not copied from the old DRM) are added when their
-// end_date falls 1-3 days ahead and the project is not Completed.
+// The old commission rows (final as of 8 Dec 2026, when the old DRM was shut down) leave out items
+// whose department work was finished in this app since. New-app-only projects (not copied from the
+// old DRM) are added with deadline = created + service min_day, while no task has finished.
 import { sqlDepartmentFamilyIn } from "@shared/project-department-variants";
 import { catalogJob } from "./old-email-catalog";
 import { fmtDayMon, fmtDmy, pickDepartment, pktDay, readOnly } from "./pms-email-shared";
@@ -39,23 +39,43 @@ export const projectDelayNoticeJob = catalogJob("project_delay_notice", async ({
                  FROM regexp_matches(coalesce(i.dep_finish, ''), '\\{[^{}]*\\}', 'g') AS f
                 WHERE substring(f[1] from '"pro_id"\\s*:\\s*"?([0-9]+)') = i.pro_id
                 LIMIT 1) = 'Pending'
+          -- the old DRM was shut down after 8 Dec 2026: department work finished here since then
+          AND NOT EXISTS (
+            SELECT 1 FROM migration_meta.migration_legacy_ids m
+             WHERE m.entity_type = 'create_project_row' AND m.legacy_table = 'webxl_create_project'
+               AND m.legacy_id = i.pro_id
+               AND EXISTS (SELECT 1 FROM drm.tasks t WHERE t.project_id = m.modern_id::uuid AND NOT coalesce(t.is_deleted, false)
+                         AND (t.status::text IN ('READY_FOR_QA', 'Completed') OR t.qa_reviewed_at IS NOT NULL
+                              OR t.verification_reviewed_at IS NOT NULL)))
         ORDER BY i.id DESC, i.n`,
       [dep.depId, day],
     )).rows;
+    // New-app projects: nothing records a promised project time here (end_date is never set), so the
+    // deadline is the one the delay reports use: created date + the service's min_day (old quotation
+    // services, by name). Pending = no task of the project has finished its department work yet.
     const modern = (await c.query(
-      `SELECT COALESCE(cu.company_name, inv.company_name, '-') AS company,
-              COALESCE(NULLIF(inv.project_name, ''), p.name) AS project,
-              to_char(p.end_date AT TIME ZONE 'Asia/Karachi', 'YYYY-MM-DD') AS deadline
-         FROM drm.projects p
-         LEFT JOIN drm.product_posting_invoices inv ON inv.id = p.invoice_id
-         LEFT JOIN drm.customers cu ON cu.id = COALESCE(p.customer_id, inv.customer_id)
-        WHERE coalesce(p.is_deleted, false) = false AND p.status NOT IN ('Completed', 'Cancelled')
-          AND ${sqlDepartmentFamilyIn("p.department_type", dep.family)}
-          AND p.end_date IS NOT NULL
-          AND (p.end_date AT TIME ZONE 'Asia/Karachi')::date - $1::date BETWEEN 1 AND 3
-          AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids m
-                           WHERE m.modern_table = 'projects' AND m.modern_id = p.id::text)
-        ORDER BY p.end_date`,
+      `WITH svc AS (
+         SELECT DISTINCT ON (lower(btrim(name))) lower(btrim(name)) AS name, nullif(btrim(min_day), '')::int AS min_day
+           FROM legacy_archive.webxl_quotation_services ORDER BY lower(btrim(name)), _legacy_pk
+       )
+       SELECT company, project, deadline::text AS deadline FROM (
+         SELECT COALESCE(NULLIF(btrim(cu.company_name), ''), NULLIF(btrim(inv.company_name), ''), '-') AS company,
+                COALESCE(NULLIF(btrim(p.service_type), ''), NULLIF(btrim(inv.service_type), ''), p.name) AS project,
+                (p.created_at AT TIME ZONE 'Asia/Karachi')::date + coalesce(svc.min_day, 0) AS deadline
+           FROM drm.projects p
+           LEFT JOIN drm.product_posting_invoices inv ON inv.id = p.invoice_id
+           LEFT JOIN drm.customers cu ON cu.id = COALESCE(p.customer_id, inv.customer_id)
+           LEFT JOIN svc ON svc.name = lower(COALESCE(NULLIF(btrim(p.service_type), ''), NULLIF(btrim(inv.service_type), ''), p.name))
+          WHERE coalesce(p.is_deleted, false) = false AND coalesce(p.status, '') NOT IN ('Completed', 'Cancelled')
+            AND ${sqlDepartmentFamilyIn("p.department_type", dep.family)}
+            AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids m
+                             WHERE m.modern_table = 'projects' AND m.modern_id = p.id::text)
+            AND NOT EXISTS (SELECT 1 FROM drm.tasks t WHERE t.project_id = p.id AND NOT coalesce(t.is_deleted, false)
+                         AND (t.status::text IN ('READY_FOR_QA', 'Completed') OR t.qa_reviewed_at IS NOT NULL
+                              OR t.verification_reviewed_at IS NOT NULL))
+       ) x
+       WHERE deadline - $1::date BETWEEN 1 AND 3
+       ORDER BY deadline, company`,
       [day],
     )).rows;
     return [...legacy, ...modern].map((r: any) => ({

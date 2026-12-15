@@ -9,12 +9,10 @@
 // precedence. drmRowOldText() (legacy-attendance.repository) turns a drm.attendance row into those
 // same texts, so the minutes here are the minutes on screen.
 //
-// Late rule: late when the row's late minutes (late_absent H:M) are > 0; the old DRM computes them
-// from the user's own shift start (drm.users.shift_time_in, e.g. 09:10 -> 09:11 is "0:1"). The old
-// PHP fixed rule (09:11, or 10:11 for a hard-coded list of Lahore names) is replaced by that
-// per-user shift: the Lahore late-shift group is simply the users whose shift_time_in is 10:10.
-// Rows created in the new app without late_absent fall back to late_minutes, then to
-// check-in minus shift_time_in.
+// Late rule: late when the check-in (in-app correction first) is after the user's own shift start
+// (drm.users.shift_time_in, e.g. 09:10 -> 09:11 is 1 minute late). The old PHP fixed rule (09:11,
+// or 10:11 for a hard-coded list of Lahore names) is replaced by that per-user shift. The old
+// "late_absent" H:M is not used: it also counts early-leave minutes.
 // Deactivated users (is_active = false, or role 54 "deactivated") are left out.
 import { pool } from "../../db";
 import { drmRowOldText, OLD_VIEW_EDIT_MARKER } from "../../repositories/legacy-attendance.repository";
@@ -52,16 +50,8 @@ const fmtHi = (min: number) => `${pad(Math.floor(min / 60) % 12 || 12)}:${pad(mi
 /** date("g:i A") */
 const fmtGi = (min: number) => `${Math.floor(min / 60) % 12 || 12}:${pad(min % 60)} ${min < 720 ? "AM" : "PM"}`;
 
-/** late_absent "H:M" -> minutes (0 for "True", "0:0", leave names, empty). Same as the Attendance page. */
-function lateAbsentMinutes(la: string): number {
-  const parts = String(la ?? "").trim().split(":");
-  if (parts.length !== 2) return 0;
-  const h = Number(parts[0]), m = Number(parts[1]);
-  return Number.isFinite(h) && Number.isFinite(m) ? Math.max(0, h * 60 + m) : 0;
-}
-
 /** Late employees of one PKT day (YYYY-MM-DD), read-only. */
-export async function loadLateEmployees(day: string): Promise<{ late: LateEmployee[]; checked: number; defaultShift: string }> {
+export async function loadLateEmployees(day: string, asOfMin?: number): Promise<{ late: LateEmployee[]; checked: number; defaultShift: string }> {
   const client = await pool.connect();
   try {
     await client.query("BEGIN READ ONLY");
@@ -108,8 +98,12 @@ export async function loadLateEmployees(day: string): Promise<{ late: LateEmploy
       const inMin = hmToMinutes(text.timeIn) ?? hmToMinutes(r.check_in_hm);
       if (inMin == null) continue; // no check-in: absent, not late
       const shiftMin = hmToMinutes(u.shift) ?? defaultMin;
-      let minutes = lateAbsentMinutes(text.lateAbsent);
-      if (minutes === 0 && (r.is_late || r.late_checkin) && !/:/.test(text.lateAbsent)) minutes = Math.max(0, inMin - shiftMin);
+      // Report time (11:00): afternoon / evening / night shifts have not started yet, and a
+      // check-in after the report time cannot be in this report.
+      if (asOfMin != null && (shiftMin >= asOfMin || inMin > asOfMin)) continue;
+      // Late = check-in after the user's shift start. The old DRM's late_absent (H:M) is NOT used:
+      // it also adds early-leave minutes (e.g. in 09:08, out 14:57 -> "2:18"), so it is not "late".
+      const minutes = Math.max(0, inMin - shiftMin);
       if (minutes <= 0) continue;
       // Rows copied from the old DRM ("branch=" notes) or imported from the machine's Excel
       // ("importSource" JSON) come from the thumbprint machine; anything else was entered in this app.
@@ -140,9 +134,16 @@ export async function loadLateEmployees(day: string): Promise<{ late: LateEmploy
   }
 }
 
+/** Minutes since midnight in Pakistan time. */
+function pktMinutes(now: Date): number {
+  const p = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Karachi", hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
+    .formatToParts(now).reduce((o, x) => ({ ...o, [x.type]: x.value }), {} as Record<string, string>);
+  return Number(p.hour) * 60 + Number(p.minute);
+}
+
 export const lateAttendanceEmployeeJob = catalogJob("late_attendance_employee", async ({ now }): Promise<JobBuildResult> => {
   const day = pktDate(now);
-  const { late, checked } = await loadLateEmployees(day);
+  const { late, checked } = await loadLateEmployees(day, pktMinutes(now));
   const withEmail = late.filter((e) => e.validEmail);
   const noEmail = late.length - withEmail.length;
   const messages = withEmail.map((e) => ({
@@ -167,7 +168,7 @@ const BRANCHES = ["All", "Lahore", "Sialkot"];
 export const lateAttendanceSummaryJob = catalogJob("late_attendance_summary", async ({ options, now }): Promise<JobBuildResult> => {
   const branch = BRANCHES.includes(options.branch) ? options.branch : "All";
   const day = pktDate(now);
-  const { late: all, checked } = await loadLateEmployees(day);
+  const { late: all, checked } = await loadLateEmployees(day, pktMinutes(now));
   const late = branch === "All" ? all : all.filter((e) => e.branch.toLowerCase().startsWith(branch.toLowerCase()));
 
   const groups = new Map<string, LateEmployee[]>();

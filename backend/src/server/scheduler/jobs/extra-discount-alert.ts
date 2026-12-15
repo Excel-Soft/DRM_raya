@@ -17,6 +17,9 @@ const LEGACY_PAID_IN_APP = (legacyPk: string) => `EXISTS (SELECT 1 FROM migratio
   WHERE m.entity_type = 'gm_entry' AND m.legacy_table = 'webxl_verify_gm' AND m.legacy_id = ${legacyPk}
     AND ${PAID_IN_APP("m.modern_id::uuid")})`;
 
+// gm_entries.created_at is NOW() in server time without a zone: read it as Pakistan wall clock.
+const GM_PKT = `((g.created_at)::timestamptz AT TIME ZONE 'Asia/Karachi')`;
+
 // Old prints the raw price text; format plain numbers like the sample (2,999), keep odd text as is.
 const priceText = (v: unknown) => {
   const s = String(v ?? "").trim();
@@ -39,7 +42,7 @@ export const extraDiscountAlertJob = catalogJob("extra_discount_alert", async ({
       `SELECT coalesce(sum(g.extra_discount_usd) FILTER (WHERE g.status::text IN ('Approved', 'Completed')), 0)::float8 AS received,
               coalesce(sum(g.extra_discount_usd) FILTER (WHERE NOT ${PAID_IN_APP("g.id")}), 0)::float8 AS unpaid
          FROM drm.gm_entries g
-        WHERE coalesce(g.is_deleted, false) = false AND g.created_at >= $1::date AND g.created_at < $2::date
+        WHERE coalesce(g.is_deleted, false) = false AND ${GM_PKT} >= $1::date AND ${GM_PKT} < $2::date
           AND ${NOT_LEGACY("gm_entries", "g.id")}`, [start, endEx])).rows[0];
     const legacyRows = (await c.query(
       `SELECT c.cname, au.name AS person, v.package, v.price, ${LNUM("v.extra_discount")}::float8 AS extra,
@@ -55,10 +58,10 @@ export const extraDiscountAlertJob = catalogJob("extra_discount_alert", async ({
       `SELECT g.company_name AS cname, coalesce(nullif(btrim(u.full_name), ''), u.name, g.sales_person_name) AS person,
               g.package_type AS package, coalesce(g.package_price_usd, g.amount_usd)::float8 AS price,
               coalesce(g.extra_discount_usd, 0)::float8 AS extra, g.payment_status AS status, g.renwal, g.entry_type,
-              to_char(g.created_at, 'YYYY-MM-DD HH24:MI:SS') AS create_date
+              to_char(${GM_PKT}, 'YYYY-MM-DD HH24:MI:SS') AS create_date
          FROM drm.gm_entries g
          LEFT JOIN drm.users u ON u.id = g.sales_person_id
-        WHERE coalesce(g.is_deleted, false) = false AND g.created_at >= $1::date AND g.created_at < $2::date
+        WHERE coalesce(g.is_deleted, false) = false AND ${GM_PKT} >= $1::date AND ${GM_PKT} < $2::date
           AND lower(btrim(coalesce(g.package_type, ''))) NOT IN ('kwa', 'ai', 'cat')
           AND NOT ${PAID_IN_APP("g.id")} AND ${NOT_LEGACY("gm_entries", "g.id")}
         ORDER BY g.created_at DESC`, [start, endEx])).rows;

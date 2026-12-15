@@ -3,11 +3,13 @@
 //   GET /api/pms/overall-report/departments      departments the viewer may pick (own, or all for admin / HOD)
 //   GET /api/pms/overall-report?dep=&startDate=&endDate=
 // Department scoping is the old one: a project / complaint belongs to a department when its service
-// (webxl_quotation_services) has that dep_id. Data comes from the old-DRM archive (kept current by the
-// Old Data Import), read only.
+// (webxl_quotation_services) has that dep_id. Data comes from the old-DRM archive (final as of 8 Dec
+// 2026, when the old DRM was shut down) plus the same sections from this app
+// (utils/department-new-app-sections.ts), read only.
 import type { Express, Request, Response } from "express";
 import { pool } from "../db";
 import { normalizeRole } from "../utils/role-utils";
+import { loadNewAppSections } from "../utils/department-new-app-sections";
 
 /** Old department id of the viewer's active role; null = may choose any (admin / HOD / account manager). */
 function ownDepId(role: string): string | null | undefined {
@@ -90,14 +92,31 @@ export function registerPmsOverallReportRoutes(app: Express) {
       );
 
       const attendanceUsers = ATTENDANCE_USERS[dep] || [];
+      // old-DRM logins (webxl_log_history) + logins to this app (drm.login_audit), one row per manager per day
       const attendance = attendanceUsers.length
         ? await q(
-            `SELECT DISTINCT ON (btrim(l.user_id), left(l.log_date, 10))
-                    COALESCE(btrim(u.name), btrim(l.user_id)) AS name, left(l.log_date, 10) AS date
-               FROM legacy_archive.webxl_log_history l
-               LEFT JOIN legacy_archive.webxl_user u ON u.user_id = btrim(l.user_id)
-              WHERE btrim(l.user_id) = ANY($1::text[]) AND left(l.log_date, 10) >= $2 AND left(l.log_date, 10) <= $3
-              ORDER BY btrim(l.user_id), left(l.log_date, 10), l.log_date`,
+            `WITH m AS (
+               SELECT x.id AS legacy_id, l.modern_id FROM unnest($1::text[]) x(id)
+                 LEFT JOIN migration_meta.migration_legacy_ids l
+                   ON l.entity_type = 'user' AND l.legacy_table = 'webxl_user' AND l.legacy_id = x.id
+             ),
+             ev AS (
+               SELECT btrim(l.user_id) AS legacy_id, left(l.log_date, 10) AS date
+                 FROM legacy_archive.webxl_log_history l
+                WHERE btrim(l.user_id) = ANY($1::text[]) AND left(l.log_date, 10) >= $2 AND left(l.log_date, 10) <= $3
+               UNION ALL
+               SELECT m.legacy_id, to_char(a.created_at AT TIME ZONE 'Asia/Karachi', 'YYYY-MM-DD')
+                 FROM m JOIN drm.login_audit a ON a.user_id::text = m.modern_id
+                WHERE a.event = 'login_success'
+                  AND (a.created_at AT TIME ZONE 'Asia/Karachi')::date BETWEEN $2::date AND $3::date
+             )
+             SELECT DISTINCT ON (ev.legacy_id, ev.date)
+                    COALESCE(nullif(btrim(du.full_name), ''), btrim(u.name), ev.legacy_id) AS name, ev.date
+               FROM ev
+               LEFT JOIN legacy_archive.webxl_user u ON u.user_id = ev.legacy_id
+               LEFT JOIN m ON m.legacy_id = ev.legacy_id
+               LEFT JOIN drm.users du ON du.id::text = m.modern_id
+              ORDER BY ev.legacy_id, ev.date`,
             [attendanceUsers, start, end],
           )
         : [];
@@ -133,6 +152,11 @@ export function registerPmsOverallReportRoutes(app: Express) {
                 AND btrim(cp.pro_id) NOT IN (
                   SELECT btrim(a.pro_id) FROM legacy_archive.webxl_task_assign a
                    WHERE btrim(coalesce(a.fy_status, '')) = '1' AND a.pro_id IS NOT NULL)
+                -- verified in this app after the old DRM was shut down
+                AND NOT EXISTS (
+                  SELECT 1 FROM migration_meta.migration_legacy_ids m JOIN drm.tasks t ON t.project_id = m.modern_id::uuid
+                   WHERE m.entity_type = 'create_project_row' AND m.legacy_table = 'webxl_create_project'
+                     AND m.legacy_id = btrim(cp.pro_id) AND t.verification_reviewed_at IS NOT NULL)
               ORDER BY btrim(cp.pro_id)
            ) cp
           WHERE due >= $1::date AND due <= $2::date
@@ -148,13 +172,35 @@ export function registerPmsOverallReportRoutes(app: Express) {
       );
       const compliant = await complaints("", "k.create_date");
       const resolved = await complaints(`AND btrim(k.dep_status) = 'Resolved'`, "k.dep_resolved");
+
+      // The old DRM was shut down after 8 Dec 2026: add the same sections from this app.
+      const n = await loadNewAppSections(client, dep, start, end);
       await client.query("COMMIT");
+      const asDay = (rows: any[]) => rows.map((r) => ({
+        ...r, date: String(r.date || "").slice(0, 10), ...(r.qa_date !== undefined ? { qa_date: String(r.qa_date || "").slice(0, 10) } : {}),
+      }));
+      // Total Running stays one row per company across both
+      const runningCompanies = new Set(running.map((r: any) => String(r.company || "").toLowerCase()));
+      const runningNew = n.running.filter((r) => {
+        const k = String(r.company || "").toLowerCase();
+        return runningCompanies.has(k) ? false : (runningCompanies.add(k), true);
+      });
 
       res.json({
         dep,
         sections: {
-          attendance, received, unApproved, approved, running, qaReceived, qaApproved, qaReject, delay,
-          completed, compliant, resolved,
+          attendance,
+          received: [...asDay(n.received), ...received],
+          unApproved: [...asDay(n.unApproved), ...unApproved],
+          approved: [...asDay(n.approved), ...approved],
+          running: [...asDay(runningNew), ...running],
+          qaReceived: [...asDay(n.qaReceived), ...qaReceived],
+          qaApproved: [...asDay(n.qaApproved), ...qaApproved],
+          qaReject: [...asDay(n.qaReject), ...qaReject],
+          delay: [...asDay(n.delay), ...delay],
+          completed: [...asDay(n.completed), ...completed],
+          compliant: [...asDay(n.compliant), ...compliant],
+          resolved: [...asDay(n.resolved), ...resolved],
         },
       });
     } catch (error) {
