@@ -96,7 +96,7 @@ const VERIFICATION_TAB_LABELS: Record<TabType, string> = {
     waiting: "Pending Approvals",
     delay: "Delay Projects",
     approved: "Approved Projects",
-    assigned: "Assigned Projects",
+    assigned: "Underprocess Projects",
 };
 
 const VERIFICATION_PAGE_SIZE = 10;
@@ -313,7 +313,52 @@ export default function ProductPostingDashboard() {
 
     const [activeTab, setActiveTab] = useState<TabType>("waiting");
     // Verification card shows either the project tabs or the Links for QA / Rejected Links tabs.
-    const [verifyPanel, setVerifyPanel] = useState<"projects" | "links">("projects");
+    const [verifyPanel, setVerifyPanel] = useState<"projects" | "links" | "changing">("projects");
+    // "QA Changing" tab: new-flow PP tasks with at least one link QA rejected.
+    const QA_CHANGING_KEY = "/api/product-posting/manager/qa-changing";
+    const { data: qaChangingRes, isLoading: isLoadingQaChanging } = useQuery({
+        queryKey: [QA_CHANGING_KEY],
+        queryFn: async () => {
+            const res = await apiRequest("GET", QA_CHANGING_KEY);
+            return res.json();
+        },
+        refetchInterval: 120000,
+    });
+    const [qaChangingDetail, setQaChangingDetail] = useState<any | null>(null);
+    const refreshAfterQaChangingAction = () => {
+        queryClient.invalidateQueries({ queryKey: [QA_CHANGING_KEY] });
+        queryClient.invalidateQueries({ queryKey: ["/api/product-posting/manager/queue"] });
+        queryClient.invalidateQueries({ queryKey: ["/api/pms/task-history"] });
+    };
+    const reassignExecMutation = useMutation({
+        mutationFn: async (taskId: string) =>
+            apiRequestJson("POST", `/api/product-posting/manager/tasks/${taskId}/reassign-executive`, {}),
+        onSuccess: () => {
+            toast({ title: "Reassigned", description: "Task sent back to the PP Executive to fix the rejected links." });
+            refreshAfterQaChangingAction();
+        },
+        onError: (e: any) => toast({ title: "Reassign failed", description: e?.message || "Error", variant: "destructive" }),
+    });
+    const resubmitQaMutation = useMutation({
+        mutationFn: async (taskId: string) =>
+            apiRequestJson("POST", `/api/product-posting/manager/tasks/${taskId}/resubmit-qa`, {}),
+        onSuccess: (r: any) => {
+            toast({ title: "Submitted to QA", description: `${r?.resubmitted ?? ""} link(s) sent to QA again.` });
+            refreshAfterQaChangingAction();
+        },
+        onError: (e: any) => toast({ title: "Submit to QA failed", description: e?.message || "Error", variant: "destructive" }),
+    });
+    const [verifySearch, setVerifySearch] = useState("");
+    const matchesVerifySearch = (row: any): boolean => {
+        const q = verifySearch.trim().toLowerCase();
+        if (!q) return true;
+        const pick = (v: any): string =>
+            v == null ? "" : typeof v === "object" ? Object.values(v).map(pick).join(" ") : String(v);
+        return pick(row).toLowerCase().includes(q);
+    };
+    const qaChangingAll: any[] = Array.isArray(qaChangingRes?.data) ? qaChangingRes.data : [];
+    const qaChangingRows: any[] = qaChangingAll.filter(matchesVerifySearch);
+    const qaChangingTotal: number = qaChangingAll.length;
     const [verificationPage, setVerificationPage] = useState(1);
     const [linkQaPage, setLinkQaPage] = useState(1);
     const [activityPeriod, setActivityPeriod] = useState(() => sessionStorage.getItem('globalTimePeriod') || "OverAll");
@@ -954,6 +999,7 @@ export default function ProductPostingDashboard() {
             invoiceNumber: item.invoiceNumber || null,
             invoiceDate: item.invoiceDate || null,
             productQty: item.productQty ?? null,
+            linkStats: item.linkStats ?? null,
             salesPerson: item.salesPerson || null,
             assigneeName: item.assigneeName || null,
             dueAt: item.dueAt || null,
@@ -1048,7 +1094,7 @@ export default function ProductPostingDashboard() {
         }));
     }, [hodDailyReport]);
 
-    const verificationRowsAll = dynamicTableData[activeTab];
+    const verificationRowsAll = dynamicTableData[activeTab].filter(matchesVerifySearch);
     const showAssigneeCols = activeTab === "assigned" || activeTab === "delay";
     const verificationTotalPages = Math.max(1, Math.ceil(verificationRowsAll.length / VERIFICATION_PAGE_SIZE));
     const safeVerificationPage = Math.min(verificationPage, verificationTotalPages);
@@ -1057,9 +1103,10 @@ export default function ProductPostingDashboard() {
         safeVerificationPage * VERIFICATION_PAGE_SIZE,
     );
 
-    const linkQaTotalPages = Math.max(1, Math.ceil(linksSummary.length / LINKS_QA_PAGE_SIZE));
+    const linksSummaryFiltered = linksSummary.filter(matchesVerifySearch);
+    const linkQaTotalPages = Math.max(1, Math.ceil(linksSummaryFiltered.length / LINKS_QA_PAGE_SIZE));
     const safeLinkQaPage = Math.min(linkQaPage, linkQaTotalPages);
-    const pagedLinksSummary = linksSummary.slice(
+    const pagedLinksSummary = linksSummaryFiltered.slice(
         (safeLinkQaPage - 1) * LINKS_QA_PAGE_SIZE,
         safeLinkQaPage * LINKS_QA_PAGE_SIZE,
     );
@@ -1686,7 +1733,7 @@ export default function ProductPostingDashboard() {
                                                 {t.label}{linkTabCounts[t.key] != null ? ` (${linkTabCounts[t.key]})` : ""}
                                             </Button>
                                         ))}
-                                        {(["delay"] as TabType[]).map(
+                                        {(["delay", "assigned"] as TabType[]).map(
                                             (tab) => (
                                                 <Button
                                                     key={tab}
@@ -1705,9 +1752,195 @@ export default function ProductPostingDashboard() {
                                                 </Button>
                                             )
                                         )}
+                                        <Button
+                                            size="sm"
+                                            className={cn(
+                                                "h-7 px-3",
+                                                verifyPanel === "changing"
+                                                    ? "bg-[#00a65a] text-white hover:bg-[#00a65a]/90"
+                                                    : "bg-transparent border text-foreground hover:bg-muted"
+                                            )}
+                                            style={{ fontSize: "12px" }}
+                                            variant={verifyPanel === "changing" ? "default" : "outline"}
+                                            onClick={() => setVerifyPanel("changing")}
+                                        >
+                                            QA Changing ({qaChangingTotal})
+                                        </Button>
                                     </div>
+                                    <Input
+                                        value={verifySearch}
+                                        onChange={(e) => { setVerifySearch(e.target.value); setVerificationPage(1); setLinkQaPage(1); }}
+                                        placeholder="Search company, project, tasker, invoice..."
+                                        className="h-8 w-full max-w-[340px]"
+                                        style={{ fontSize: "12px" }}
+                                    />
                                 </CardHeader>
-                                {verifyPanel === "projects" ? (
+                                {verifyPanel === "changing" ? (
+                                <CardContent className="overflow-x-auto px-3 pb-3 pt-0">
+                                    {isLoadingQaChanging ? (
+                                        <div className="space-y-2 py-2">
+                                            {Array.from({ length: 5 }).map((_, i) => (
+                                                <Skeleton key={i} className="h-8 w-full" />
+                                            ))}
+                                        </div>
+                                    ) : (
+                                    <table className="w-full" style={{ fontSize: "12px" }}>
+                                        <thead>
+                                            <tr className="bg-muted/50">
+                                                <th className="px-3 py-2 text-left font-semibold">Sr No</th>
+                                                <th className="px-3 py-2 text-left font-semibold">Company</th>
+                                                <th className="px-3 py-2 text-left font-semibold">Project</th>
+                                                <th className="px-3 py-2 text-left font-semibold">Tasker</th>
+                                                <th className="px-3 py-2 text-left font-semibold">Rejected</th>
+                                                <th className="px-3 py-2 text-left font-semibold">QA Comment</th>
+                                                <th className="px-3 py-2 text-left font-semibold">Image</th>
+                                                <th className="px-3 py-2 text-left font-semibold">Status</th>
+                                                <th className="px-3 py-2 text-left font-semibold">Date</th>
+                                                <th className="px-3 py-2 text-left font-semibold">Action</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {qaChangingRows.length === 0 ? (
+                                                <tr>
+                                                    <td colSpan={10} className="px-3 py-6 text-center text-muted-foreground">
+                                                        No QA changing projects.
+                                                    </td>
+                                                </tr>
+                                            ) : (
+                                                qaChangingRows.map((r: any, i: number) => {
+                                                    const rejected: any[] = Array.isArray(r.rejectedLinks) ? r.rejectedLinks : [];
+                                                    const comment = String(rejected[0]?.comment || "");
+                                                    const image = rejected.find((x) => x?.imageUrl)?.imageUrl || null;
+                                                    const withExec = !r.isLegacy && (r.taskStatus === "ToDo" || r.taskStatus === "InProgress");
+                                                    return (
+                                                    <tr key={r.taskId || i} className="border-b">
+                                                        <td className="px-3 py-2">{i + 1}</td>
+                                                        <td className="px-3 py-2 font-semibold">{r.companyName || "-"}</td>
+                                                        <td className="px-3 py-2">{r.projectName || "-"}</td>
+                                                        <td className="px-3 py-2">{r.assigneeName || "-"}</td>
+                                                        <td className="px-3 py-2 font-semibold text-red-600 whitespace-nowrap">{r.isLegacy ? "—" : `${r.rejectedQty} / ${r.totalLinks}`}</td>
+                                                        <td className="px-3 py-2">
+                                                            {comment ? (
+                                                                <button
+                                                                    type="button"
+                                                                    className="text-left text-red-600 underline decoration-dotted"
+                                                                    title="View full comment"
+                                                                    onClick={() => setQaChangingDetail(r)}
+                                                                >
+                                                                    {comment.length > 10 ? `${comment.slice(0, 10)}…` : comment}
+                                                                </button>
+                                                            ) : "-"}
+                                                        </td>
+                                                        <td className="px-3 py-2">
+                                                            {image ? (
+                                                                <button type="button" onClick={() => setQaChangingDetail(r)} title="View image">
+                                                                    <img src={image} alt="QA proof" className="h-9 w-9 rounded border object-cover" />
+                                                                </button>
+                                                            ) : "-"}
+                                                        </td>
+                                                        <td className="px-3 py-2">
+                                                            <span className={`rounded px-2 py-0.5 ${withExec ? "bg-blue-100 text-blue-700" : "bg-amber-100 text-amber-700"}`}>
+                                                                {withExec ? "With Executive" : "QA Changing"}
+                                                            </span>
+                                                            {r.isLegacy ? <div className="mt-1 text-[10px] text-slate-500">Old DRM</div> : null}
+                                                        </td>
+                                                        <td className="px-3 py-2 whitespace-nowrap">
+                                                            {r.changedAt ? new Date(r.changedAt).toLocaleDateString("en-GB") : "-"}
+                                                        </td>
+                                                        <td className="px-3 py-2">
+                                                            {r.isLegacy ? (
+                                                                <span className="text-[11px] text-slate-500" title="Old DRM project — view only">View only</span>
+                                                            ) : (
+                                                            <div className="flex flex-col gap-1">
+                                                                <Button
+                                                                    size="sm"
+                                                                    variant="outline"
+                                                                    className="h-7 px-2 text-[11px]"
+                                                                    disabled={withExec || reassignExecMutation.isPending}
+                                                                    onClick={() => reassignExecMutation.mutate(String(r.taskId))}
+                                                                >
+                                                                    Reassign to Executive
+                                                                </Button>
+                                                                <Button
+                                                                    size="sm"
+                                                                    className="h-7 px-2 text-[11px] bg-[#00a65a] text-white hover:bg-[#00a65a]/90"
+                                                                    disabled={resubmitQaMutation.isPending}
+                                                                    onClick={() => resubmitQaMutation.mutate(String(r.taskId))}
+                                                                >
+                                                                    Submit to QA
+                                                                </Button>
+                                                            </div>
+                                                            )}
+                                                        </td>
+                                                    </tr>
+                                                    );
+                                                })
+                                            )}
+                                        </tbody>
+                                    </table>
+                                    )}
+                                    <Dialog open={!!qaChangingDetail} onOpenChange={(o) => { if (!o) setQaChangingDetail(null); }}>
+                                        <DialogContent className="sm:max-w-[720px] max-h-[85vh] overflow-y-auto">
+                                            <DialogHeader>
+                                                <DialogTitle>
+                                                    QA Rejected Links — {qaChangingDetail?.companyName || ""}
+                                                </DialogTitle>
+                                            </DialogHeader>
+                                            <div className="space-y-3 text-sm">
+                                                {(Array.isArray(qaChangingDetail?.rejectedLinks) ? qaChangingDetail.rejectedLinks : []).map((l: any, idx: number) => (
+                                                    <div key={l.id || idx} className="rounded border p-3 space-y-2">
+                                                        <div className="text-xs text-muted-foreground">
+                                                            {idx + 1}. {l.reviewedAt ? new Date(l.reviewedAt).toLocaleString("en-GB") : ""}
+                                                        </div>
+                                                        {l.link ? (
+                                                            <a href={l.link} target="_blank" rel="noreferrer" className="block break-all text-blue-600 underline">
+                                                                {l.link}
+                                                            </a>
+                                                        ) : null}
+                                                        <div className="whitespace-pre-wrap text-red-600">
+                                                            <span className="font-semibold text-foreground">QA Comment: </span>
+                                                            {l.comment || "-"}
+                                                        </div>
+                                                        {l.imageUrl ? (
+                                                            <a href={l.imageUrl} target="_blank" rel="noreferrer">
+                                                                <img src={l.imageUrl} alt="QA proof" className="max-h-[360px] w-auto rounded border" />
+                                                            </a>
+                                                        ) : null}
+                                                        {Array.isArray(l.history) && l.history.length > 0 ? (
+                                                            <div className="mt-2 rounded bg-muted/40 p-2">
+                                                                <div className="mb-1 text-xs font-semibold">QA History</div>
+                                                                <div className="space-y-2">
+                                                                    {l.history.map((h: any, hi: number) => (
+                                                                        <div key={hi} className="border-l-2 border-slate-300 pl-2 text-xs">
+                                                                            <div className="text-muted-foreground">
+                                                                                <span className={
+                                                                                    h.action === "rejected" ? "font-semibold text-red-600"
+                                                                                        : h.action === "approved" ? "font-semibold text-emerald-600"
+                                                                                            : "font-semibold text-blue-600"
+                                                                                }>
+                                                                                    {String(h.action || "").toUpperCase()}
+                                                                                </span>
+                                                                                {h.by ? ` · ${h.by}` : ""}
+                                                                                {h.at ? ` · ${new Date(h.at).toLocaleString("en-GB")}` : ""}
+                                                                            </div>
+                                                                            {h.comment ? <div className="whitespace-pre-wrap">{h.comment}</div> : null}
+                                                                            {h.imageUrl ? (
+                                                                                <a href={h.imageUrl} target="_blank" rel="noreferrer">
+                                                                                    <img src={h.imageUrl} alt="QA proof" className="mt-1 h-16 w-auto rounded border" />
+                                                                                </a>
+                                                                            ) : null}
+                                                                        </div>
+                                                                    ))}
+                                                                </div>
+                                                            </div>
+                                                        ) : null}
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </DialogContent>
+                                    </Dialog>
+                                </CardContent>
+                                ) : verifyPanel === "projects" ? (
                                 <CardContent className="overflow-x-auto px-3 pb-3 pt-0">
                                     <table className="w-full" style={{ fontSize: "12px" }}>
                                         <thead>
@@ -1721,6 +1954,7 @@ export default function ProductPostingDashboard() {
                                                 <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Qty</th>
                                                 {showAssigneeCols && <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Assigned To</th>}
                                                 {showAssigneeCols && <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Due Date</th>}
+                                                {showAssigneeCols && <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>QA Links</th>}
                                                 <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Status</th>
                                                 <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Action</th>
                                             </tr>
@@ -1738,6 +1972,7 @@ export default function ProductPostingDashboard() {
                                                         <td className="px-3 py-3"><Skeleton className="h-4 w-8" /></td>
                                                         {showAssigneeCols && <td className="px-3 py-3"><Skeleton className="h-4 w-20" /></td>}
                                                         {showAssigneeCols && <td className="px-3 py-3"><Skeleton className="h-4 w-16" /></td>}
+                                                        {showAssigneeCols && <td className="px-3 py-3"><Skeleton className="h-4 w-24" /></td>}
                                                         <td className="px-3 py-3"><Skeleton className="h-5 w-20" /></td>
                                                         <td className="px-3 py-3"><Skeleton className="h-6 w-6 rounded-full" /></td>
                                                     </tr>
@@ -1745,7 +1980,7 @@ export default function ProductPostingDashboard() {
                                             ) : currentTableRows.length === 0 ? (
                                                 <tr>
                                                     <td
-                                                        colSpan={showAssigneeCols ? 11 : 9}
+                                                        colSpan={showAssigneeCols ? 12 : 9}
                                                         className="px-3 py-4 text-center text-muted-foreground"
                                                         style={{ fontSize: "12px" }}
                                                     >
@@ -1774,6 +2009,18 @@ export default function ProductPostingDashboard() {
                                                         <td className="px-3 py-2 font-semibold" style={{ fontSize: "12px" }}>{row.productQty != null ? row.productQty : "—"}</td>
                                                         {showAssigneeCols && <td className="px-3 py-2" style={{ fontSize: "12px" }}>{row.assigneeName || "—"}</td>}
                                                         {showAssigneeCols && <td className={cn("px-3 py-2 whitespace-nowrap", row.status === "Overdue" ? "text-red-600 font-semibold" : row.status === "Due Soon" ? "text-amber-600 font-semibold" : "text-muted-foreground")} style={{ fontSize: "12px" }}>{row.dueAt ? new Date(row.dueAt).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) : "—"}</td>}
+                                                        {showAssigneeCols && (
+                                                            <td className="px-3 py-2 whitespace-nowrap" style={{ fontSize: "11px" }}>
+                                                                {row.linkStats ? (
+                                                                    <div className="flex flex-col gap-0.5">
+                                                                        <span className="text-slate-600 dark:text-zinc-400">Total: <b>{row.linkStats.total}</b></span>
+                                                                        <span className="text-blue-600">Sent to QA: <b>{row.linkStats.sent}</b></span>
+                                                                        <span className="text-emerald-600">Approved: <b>{row.linkStats.approved}</b></span>
+                                                                        <span className="text-red-600">Rejected: <b>{row.linkStats.rejected}</b></span>
+                                                                    </div>
+                                                                ) : "—"}
+                                                            </td>
+                                                        )}
                                                         <td className="px-3 py-2">
                                                             <Badge 
                                                                 className={cn(
