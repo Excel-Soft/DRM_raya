@@ -30,7 +30,7 @@ export const LEGACY_PARTIAL_GM_NOT_FULLY_PAID = `v.id::text NOT IN (
   JOIN migration_meta.migration_legacy_ids m_ab
     ON m_ab.modern_table = 'gm_entries' AND m_ab.modern_id = ap_ab.gm_entry_id::text
    AND m_ab.legacy_table = 'webxl_verify_gm'
-  JOIN legacy_archive.webxl_verify_gm v_ab ON v_ab.id::text = m_ab.legacy_id
+  JOIN drm.webxl_verify_gm_effective v_ab ON v_ab.id::text = m_ab.legacy_id
  WHERE ap_ab.gm_entry_id IS NOT NULL AND coalesce(ap_ab.is_deleted, false) = false
  GROUP BY m_ab.legacy_id, v_ab.price
  HAVING sum(ap_ab.amount_usd) >= ${NUM("v_ab.price")} - 0.01)`;
@@ -406,7 +406,7 @@ const MODERN_FULL_GM_WHERE = `
                    WHERE ap.gm_entry_id = g.id AND coalesce(ap.is_deleted, false) = false)
   AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids lm
                    WHERE lm.modern_table = 'gm_entries' AND lm.modern_id = g.id::text)
-  AND NOT EXISTS (SELECT 1 FROM legacy_archive.webxl_verify_gm lv
+  AND NOT EXISTS (SELECT 1 FROM drm.webxl_verify_gm_effective lv
                    WHERE nullif(btrim(g.order_id), '') IS NOT NULL
                      AND upper(btrim(g.order_id)) NOT IN ('NA', 'N/A', '-')
                      AND btrim(lv.order_id) = btrim(g.order_id))`;
@@ -478,7 +478,7 @@ export async function fetchLegacyDollarFullPayments(
   const usdExpr = legacyFullUsdSql();
   const pkrExpr = legacyFullPkrSql();
   const baseFrom = `
-    FROM legacy_archive.webxl_verify_gm v
+    FROM drm.webxl_verify_gm_effective v
     LEFT JOIN legacy_archive.webxl_company c ON v.com_id::text = c.id::text
     LEFT JOIN legacy_archive.webxl_user u ON v.user_id::text = u.user_id::text
     WHERE ${where.join(" AND ")}`;
@@ -604,7 +604,7 @@ export async function fetchLegacyDollarFullPayments(
 export async function countLegacyDollarFullPayments(pool: Pool): Promise<number> {
   const { rows } = await pool.query(`
     SELECT count(*)::int AS c
-    FROM legacy_archive.webxl_verify_gm v
+    FROM drm.webxl_verify_gm_effective v
     WHERE coalesce(v.webxl_pay_status, '') = 'Pending'
       AND coalesce(v.acc_disc_status, '') = 'Approved'
       AND coalesce(v.ceo_disc_status, '') = 'Approved'
@@ -641,7 +641,7 @@ export async function fetchLegacyDollarLoanPayments(pool: Pool): Promise<Record<
        nullif(btrim(v.droupout::text), '') AS "dropout",
        v.status,
        'legacy' AS source
-     FROM legacy_archive.webxl_verify_gm v
+     FROM drm.webxl_verify_gm_effective v
      LEFT JOIN legacy_archive.webxl_company c ON v.com_id::text = c.id::text
      LEFT JOIN legacy_archive.webxl_user u ON v.user_id::text = u.user_id::text
      WHERE coalesce(v.webxl_pay_status, '') = 'Pending'
@@ -714,7 +714,7 @@ export async function fetchLegacyPendingApprovals(
             v.acc_disc_status AS "accountantStatus",
             v.ceo_disc_status AS "hodStatus",
             'legacy' AS source
-       FROM legacy_archive.webxl_verify_gm v
+       FROM drm.webxl_verify_gm_effective v
        LEFT JOIN legacy_archive.webxl_company c ON v.com_id::text = c.id::text
        LEFT JOIN legacy_archive.webxl_user u ON v.user_id::text = u.user_id::text
       WHERE ${where.join(" AND ")}
@@ -766,7 +766,7 @@ export async function computeLegacyPartialPaymentReceivedTotals(
         `SELECT coalesce(sum(${NUM("b.extra_discount")}), 0)::float8 AS usd,
                 coalesce(sum(${NUM("b.extra_pkr_discount")}), 0)::float8 AS pkr
            FROM legacy_archive.webxl_verify_gm_delay_amount a
-           INNER JOIN legacy_archive.webxl_verify_gm b ON a.gmid::text = b.id::text
+           INNER JOIN drm.webxl_verify_gm_effective b ON a.gmid::text = b.id::text
           WHERE coalesce(a.acc_status, '') = 'Paid'
             AND coalesce(a.alibaba, '') = 'Pending'
             AND coalesce(a.cash_status, '') = $1
@@ -781,7 +781,7 @@ export async function computeLegacyPartialPaymentReceivedTotals(
       `SELECT coalesce(sum(${NUM("a.current_dollar_pay")}), 0)::float8 AS usd,
               coalesce(sum(${NUM("a.current_pkr")}), 0)::float8 AS pkr
          FROM legacy_archive.webxl_verify_gm_delay_amount a
-         INNER JOIN legacy_archive.webxl_verify_gm g ON a.gmid::text = g.id::text
+         INNER JOIN drm.webxl_verify_gm_effective g ON a.gmid::text = g.id::text
         WHERE coalesce(a.acc_status, '') = 'Paid'
           AND coalesce(a.alibaba, '') = 'Pending'
           AND coalesce(a.cash_status, '') = $1
@@ -851,7 +851,7 @@ const MODERN_PARTIAL_GM_WHERE = `
                    WHERE ap.gm_entry_id = g.id AND coalesce(ap.is_deleted, false) = false)
   AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids lm
                    WHERE lm.modern_table = 'gm_entries' AND lm.modern_id = g.id::text)
-  AND NOT EXISTS (SELECT 1 FROM legacy_archive.webxl_verify_gm lv
+  AND NOT EXISTS (SELECT 1 FROM drm.webxl_verify_gm_effective lv
                    WHERE nullif(btrim(g.order_id), '') IS NOT NULL
                      AND upper(btrim(g.order_id)) NOT IN ('NA', 'N/A', '-')
                      AND btrim(lv.order_id) = btrim(g.order_id))`;
@@ -977,7 +977,7 @@ export async function fetchLegacyDollarPartialPayments(
         inst.inst_total::int AS inst_total,
         inst.inst_paid::int AS inst_paid,
         ${mode === "cleared" ? "true" : "false"} AS fully_paid
-      FROM legacy_archive.webxl_verify_gm v
+      FROM drm.webxl_verify_gm_effective v
       LEFT JOIN legacy_archive.webxl_company c ON v.com_id::text = c.id::text
       LEFT JOIN legacy_archive.webxl_user u ON v.user_id::text = u.user_id::text
       LEFT JOIN LATERAL (${LEGACY_PARTIAL_INST}) inst ON true
@@ -1105,7 +1105,7 @@ export async function fetchLegacyDollarPartialPayments(
 export async function countLegacyDollarPartialCleared(pool: Pool): Promise<number> {
   const { rows } = await pool.query(
     `SELECT count(*)::int AS c
-     FROM legacy_archive.webxl_verify_gm v
+     FROM drm.webxl_verify_gm_effective v
      LEFT JOIN LATERAL (${LEGACY_PARTIAL_INST}) inst ON true
      WHERE coalesce(v.webxl_pay_status, '') = 'Pending'
        AND coalesce(v.acc_disc_status, '') = 'Approved'
@@ -1120,7 +1120,7 @@ export async function countLegacyDollarPartialCleared(pool: Pool): Promise<numbe
 export async function countLegacyDollarPartialPending(pool: Pool): Promise<number> {
   const { rows } = await pool.query(
     `SELECT count(*)::int AS c
-     FROM legacy_archive.webxl_verify_gm v
+     FROM drm.webxl_verify_gm_effective v
      LEFT JOIN LATERAL (${LEGACY_PARTIAL_INST}) inst ON true
      WHERE coalesce(v.alibaba, '') = 'Pending'
        AND coalesce(v.webxl_behalf, '') = 'Installment'
@@ -1345,7 +1345,7 @@ export async function computeLegacyWalletStats(pool: Pool, period: WalletPeriod)
       // the Full tab; a new-app Customer Paid GM only owes its extra discount).
       `SELECT (
          (SELECT coalesce(sum(${NUM("price")}), 0)
-            FROM legacy_archive.webxl_verify_gm v
+            FROM drm.webxl_verify_gm_effective v
            WHERE coalesce(webxl_pay_status, '') = 'Pending'
              AND coalesce(acc_disc_status, '') = 'Approved'
              AND coalesce(ceo_disc_status, '') = 'Approved'
@@ -1370,7 +1370,7 @@ export async function computeLegacyWalletStats(pool: Pool, period: WalletPeriod)
     pool.query(
       `SELECT coalesce(sum(${NUM("d.delay_dollars")}), 0)::float AS usd
          FROM legacy_archive.webxl_verify_gm_delay_amount d
-         LEFT JOIN legacy_archive.webxl_verify_gm g ON d.gmid::text = g.id::text
+         LEFT JOIN drm.webxl_verify_gm_effective g ON d.gmid::text = g.id::text
         WHERE coalesce(d.delay_dollar_status, '') = 'Delay'
           AND coalesce(d.acc_status, '') = 'Pending'
           AND coalesce(g.acc_disc_status, '') = 'Approved'
@@ -1379,7 +1379,7 @@ export async function computeLegacyWalletStats(pool: Pool, period: WalletPeriod)
     pool.query(
       `SELECT coalesce(sum(${NUM("d.delay_pkr")}), 0)::float AS pkr
          FROM legacy_archive.webxl_verify_gm_delay_amount d
-         LEFT JOIN legacy_archive.webxl_verify_gm g ON d.gmid::text = g.id::text
+         LEFT JOIN drm.webxl_verify_gm_effective g ON d.gmid::text = g.id::text
         WHERE coalesce(d.delay_dollar_status, '') = 'Delay'
           AND coalesce(d.acc_status, '') = 'Pending'
           AND coalesce(g.acc_disc_status, '') = 'Approved'
@@ -1441,7 +1441,7 @@ export async function computeLegacyWalletStats(pool: Pool, period: WalletPeriod)
   // Cash in hand (PKR): func.php dollarsystem.php formula — simplified single-query parts
   const cashParts = await pool.query(
     `SELECT
-      (SELECT coalesce(sum(${NUM("amount")}), 0) FROM legacy_archive.webxl_verify_gm
+      (SELECT coalesce(sum(${NUM("amount")}), 0) FROM drm.webxl_verify_gm_effective
         WHERE coalesce(acc_pay_status, '') IN ('Cash Received', 'Online Paid')
           AND coalesce(acc_disc_status, '') = 'Approved'
           AND left(coalesce(create_date, ''), 10) >= $1 AND left(coalesce(create_date, ''), 10) <= $2
@@ -1513,7 +1513,7 @@ export async function computeLegacyDollarAbLiabilities(poolIn: Pool): Promise<Le
       `SELECT count(*)::int AS c,
               coalesce(sum(${usdExpr}), 0)::float AS usd,
               coalesce(sum(${pkrExpr}), 0)::float AS pkr
-         FROM legacy_archive.webxl_verify_gm v
+         FROM drm.webxl_verify_gm_effective v
         WHERE ${FULL_LIABILITY_BASE}
           AND coalesce(v.acc_pay_status, '') = $1`,
       [accPayStatus],
@@ -1527,7 +1527,7 @@ export async function computeLegacyDollarAbLiabilities(poolIn: Pool): Promise<Le
         `SELECT count(*)::int AS c,
                 coalesce(sum(${NUM("v.extra_discount")}), 0)::float AS usd,
                 coalesce(sum(${NUM("v.extra_pkr_discount")}), 0)::float AS pkr
-           FROM legacy_archive.webxl_verify_gm v
+           FROM drm.webxl_verify_gm_effective v
           WHERE ${PARTIAL_GM_LIABILITY_BASE}
             AND coalesce(v.acc_pay_status, '') IN ('Online Paid', 'Cash Received', 'Customer Paid')
             AND ${NUM("v.extra_discount")} > 0`,
@@ -1541,7 +1541,7 @@ export async function computeLegacyDollarAbLiabilities(poolIn: Pool): Promise<Le
       `SELECT count(*)::int AS c,
               coalesce(sum(${usdExpr}), 0)::float AS usd,
               coalesce(sum(${pkrExpr}), 0)::float AS pkr
-         FROM legacy_archive.webxl_verify_gm v
+         FROM drm.webxl_verify_gm_effective v
         WHERE ${PARTIAL_GM_LIABILITY_BASE}
           AND coalesce(v.acc_pay_status, '') = $1`,
       [accPayStatus],
@@ -1567,7 +1567,7 @@ export async function computeLegacyDollarAbLiabilities(poolIn: Pool): Promise<Le
       `SELECT count(*)::int AS c,
               coalesce(sum(${NUM("extra_discount")}), 0)::float AS usd,
               coalesce(sum(${NUM("extra_pkr_discount")}), 0)::float AS pkr
-         FROM legacy_archive.webxl_verify_gm
+         FROM drm.webxl_verify_gm_effective
         WHERE coalesce(acc_pay_status, '') IN ('Online Paid', 'Cash Received', 'Customer Paid')
           AND ${NUM("extra_discount")} > 0
           AND coalesce(acc_disc_status, '') = 'Approved'
@@ -1583,7 +1583,7 @@ export async function computeLegacyDollarAbLiabilities(poolIn: Pool): Promise<Le
               coalesce(sum(${NUM("d2.delay_dollars")}), 0)::float AS usd,
               coalesce(sum(${NUM("d2.delay_pkr")}), 0)::float AS pkr
          FROM legacy_archive.webxl_verify_gm_delay_amount d2
-         INNER JOIN legacy_archive.webxl_verify_gm g ON d2.gmid::text = g.id::text
+         INNER JOIN drm.webxl_verify_gm_effective g ON d2.gmid::text = g.id::text
         WHERE coalesce(d2.delay_dollar_status, '') = 'Installment'
           AND coalesce(d2.acc_status, '') IN ('Paid', 'Recoverd')
           AND g.id::text IN (
@@ -1602,7 +1602,7 @@ export async function computeLegacyDollarAbLiabilities(poolIn: Pool): Promise<Le
               coalesce(sum(${NUM("d2.delay_dollars")}), 0)::float AS usd,
               coalesce(sum(${NUM("d2.delay_pkr")}), 0)::float AS pkr
          FROM legacy_archive.webxl_verify_gm_delay_amount d2
-         INNER JOIN legacy_archive.webxl_verify_gm g ON d2.gmid::text = g.id::text
+         INNER JOIN drm.webxl_verify_gm_effective g ON d2.gmid::text = g.id::text
         WHERE coalesce(d2.delay_dollar_status, '') = 'Installment'
           AND coalesce(d2.acc_status, '') IN ('Paid', 'Recoverd')
           AND g.id::text IN (
@@ -1621,7 +1621,7 @@ export async function computeLegacyDollarAbLiabilities(poolIn: Pool): Promise<Le
               coalesce(sum(${NUM("d2.delay_dollars")}), 0)::float AS usd,
               coalesce(sum(${NUM("d2.delay_pkr")}), 0)::float AS pkr
          FROM legacy_archive.webxl_verify_gm_delay_amount d2
-         INNER JOIN legacy_archive.webxl_verify_gm g ON d2.gmid::text = g.id::text
+         INNER JOIN drm.webxl_verify_gm_effective g ON d2.gmid::text = g.id::text
         WHERE coalesce(d2.delay_dollar_status, '') = 'Installment'
           AND coalesce(d2.acc_status, '') IN ('Paid', 'Recoverd')
           AND g.id::text IN (
@@ -1712,7 +1712,7 @@ export async function fetchLegacyAbDollarSystem(pool: Pool, start: string, end: 
     pool.query(
       `SELECT 'client' AS section, left(v.create_date, 10) AS date, ${cname("v.com_id")} AS company,
               ${N("v.customer_dollars")} AS dollar, ${N("v.dollar_rate")} AS rate, ${N("v.amount")} AS received
-         FROM legacy_archive.webxl_verify_gm v
+         FROM drm.webxl_verify_gm_effective v
         WHERE btrim(v.acc_disc_status) = 'Approved'
           AND left(v.create_date, 10) BETWEEN $1 AND $2
           AND v.acc_pay_status IS NOT NULL AND btrim(v.acc_pay_status) <> 'Customer Paid'
@@ -1749,7 +1749,7 @@ export async function fetchLegacyAbDollarSystem(pool: Pool, start: string, end: 
       `SELECT left(v.pay_date, 10) AS paid_date, ${cname("v.com_id")} AS company_name, v.member_id AS ab_id,
               ${N("v.price")} AS amount_usd, ${N("dp.dollar_rate")} AS rate,
               ${N("v.price")} * ${N("dp.dollar_rate")} AS amount_pkr, 'paid' AS status, 'legacy' AS source
-         FROM legacy_archive.webxl_verify_gm v
+         FROM drm.webxl_verify_gm_effective v
          LEFT JOIN LATERAL (
            SELECT p.dollar_rate FROM legacy_archive.webxl_dollar_pay p
             WHERE btrim(p.com_id) = btrim(v.com_id) AND btrim(p.gmid) = v._legacy_pk

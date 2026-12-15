@@ -71,11 +71,16 @@ export const paymentPendingAccountsJob = catalogJob("payment_pending_accounts", 
     const legacy = (await c.query(
       `SELECT v.create_request AS req, c.cname AS company, v.package, u.name AS person,
               ${LNUM("v.price")}::float8 AS dollars, ${LNUM("v.amount")}::float8 AS pkr
-         FROM legacy_archive.webxl_verify_gm v
+         FROM drm.webxl_verify_gm_effective v
          ${LEGACY_COMPANY("c", "v.com_id")}
          ${LEGACY_USER("u", "v.user_id")}
         WHERE v.acc_disc_status = 'Pending' AND coalesce(btrim(v.webxl_behalf), '') = ''
           AND v.create_request ~ '^[0-9]{4}-' AND v.create_request < $1
+          -- the old DRM was shut down after 8 Dec 2026 and accounts can't approve old GMs here; old GMs
+          -- whose copy in this app is no longer Pending (Completed / Rejected) are left out (user, 2026-12-15)
+          AND EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids m JOIN drm.gm_entries g ON g.id = m.modern_id::uuid
+                       WHERE m.entity_type = 'gm_entry' AND m.legacy_table = 'webxl_verify_gm' AND m.legacy_id = v._legacy_pk
+                         AND g.status::text = 'Pending' AND coalesce(g.is_deleted, false) = false)
         ORDER BY v._legacy_pk::bigint`, [pktWall(cutoff)])).rows;
     const modern = (await c.query(
       `SELECT to_char(g.created_at, 'YYYY-MM-DD') AS req, g.company_name AS company, g.package_type AS package,
@@ -186,13 +191,25 @@ const priceText = (v: unknown) => {
 
 export const alibabaTempPaymentJob = catalogJob("alibaba_temp_payment", async () => {
   const rows = await readOnly(async (c) => {
-    const legacySql = (table: string) => `
+    // webxl_dollar_pay rows marked in this app (Paid Alibaba "Payment Verify") keep the new status in
+    // drm.legacy_dollar_pay_status_overrides; it wins unless the old row was updated on a later day
+    // (same rule as account-routes LEGACY_DP_STATUS). The temp table has no overrides.
+    const legacySql = (table: string) => {
+      const withOverride = table === "webxl_dollar_pay";
+      const status = withOverride
+        ? `(CASE WHEN po.dollar_pay_id IS NOT NULL
+               AND to_char(po.updated_at AT TIME ZONE 'Asia/Karachi', 'YYYY-MM-DD') >= left(btrim(coalesce(p.update_at, '')), 10)
+             THEN po.pay_status ELSE lower(btrim(p.pay_status)) END)`
+        : "lower(btrim(p.pay_status))";
+      return `
       SELECT p.create_at, v.member_id, c.cname AS company, v.package, v.renwal, p.type, v.order_id, v.price, p.buyer_detail
         FROM legacy_archive.${table} p
-        LEFT JOIN legacy_archive.webxl_verify_gm v
+        ${withOverride ? "LEFT JOIN drm.legacy_dollar_pay_status_overrides po ON po.dollar_pay_id = p._legacy_pk" : ""}
+        LEFT JOIN drm.webxl_verify_gm_effective v
           ON v._source_table = 'webxl_verify_gm' AND v._legacy_pk = btrim(p.gmid) AND btrim(v.com_id) = btrim(p.com_id)
         ${LEGACY_COMPANY("c", "p.com_id")}
-       WHERE lower(btrim(p.pay_status)) = 'processing'`;
+       WHERE ${status} = 'processing'`;
+    };
     const legacy = (await c.query(
       `SELECT * FROM (${legacySql("webxl_dollar_pay_temp")} UNION ALL ${legacySql("webxl_dollar_pay")}) x ORDER BY create_at DESC`)).rows;
     const modern = (await c.query(

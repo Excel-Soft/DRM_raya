@@ -24,6 +24,7 @@ interface TaskStatusHistoryRecord {
     timeSpentMinutes?: number;
     sentToQaAt?: string | null;
     qaReviewedAt?: string | null;
+    verificationReviewedAt?: string | null;
     currentStatus?: string | null;
     qaComment?: string | null;
     vmComment?: string | null;
@@ -255,7 +256,9 @@ export default function PmsTaskHistory() {
     const currentRole = ((userData as any)?.activeRoleId || (userData as any)?.role || userRoleName).toLowerCase();
     // Product Posting: an executive's submission is auto-approved into Completed Projects, so its
     // manager has no "Pending My Review" queue — the review is the Send to QA modal below.
-    const isProductPostingManager = currentRole.startsWith("product_posting") || currentRole.startsWith("posting_");
+    const isProductPostingManager =
+        (currentRole.startsWith("product_posting") || currentRole.startsWith("posting_")) &&
+        !currentRole.includes("executive");
     const [ppCompleteTarget, setPpCompleteTarget] = useState<PpCompleteTaskTarget>(null);
     // QA / Verification are "manager" roles but they must not see the
     // department manager's READY_FOR_QA "Pending My Review" queue — that
@@ -506,6 +509,7 @@ export default function PmsTaskHistory() {
                 links: parsedLinks,
                 sentToQaAt: record.sentToQaAt || null,
                 qaReviewedAt: record.qaReviewedAt || null,
+                verificationReviewedAt: (record as any).verificationReviewedAt || null,
                 currentStatus: record.currentStatus || null,
                 departmentType: record.departmentType || null,
                 linkApprovedQty: Number(record.linkApprovedQty) || 0,
@@ -930,7 +934,20 @@ export default function PmsTaskHistory() {
                                         <span className="text-[12.5px] font-medium text-[#495057] tracking-wide dark:text-zinc-400">{row.spent}</span>
                                     </td>
                                     <td className="px-4 py-3 text-center min-w-[200px]">
-                                        {row.isLegacyReadOnly ? (
+                                        {!isManager && !isQaOrVerificationRole ? (
+                                            // Executive: read-only — just where their completed project is now.
+                                            <span
+                                                className={`text-[11px] font-semibold ${
+                                                    row.verificationReviewedAt
+                                                        ? "text-emerald-600"
+                                                        : row.sentToQaAt
+                                                          ? "text-blue-600"
+                                                          : "text-slate-500 dark:text-zinc-400"
+                                                }`}
+                                            >
+                                                {row.verificationReviewedAt ? "Closed" : row.sentToQaAt ? "With QA" : "With Manager"}
+                                            </span>
+                                        ) : row.isLegacyReadOnly ? (
                                             <span className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400" title="Legacy migrated task — view only">
                                                 Legacy
                                             </span>
@@ -1005,6 +1022,7 @@ export default function PmsTaskHistory() {
                                             const linkApproved = Number(row.linkApprovedQty) || 0;
                                             const linkSent = Number(row.linkSentQty) || 0;
                                             const linkUnsent = Math.max(0, linkTotal - linkSent);
+                                            // Send to QA unlocks only once every submitted link has been sent to QA.
                                             const linksReady = !isProductPosting || (linkTotal > 0 && linkUnsent === 0);
                                             return (
                                                 <div className="inline-flex flex-col items-center gap-1">

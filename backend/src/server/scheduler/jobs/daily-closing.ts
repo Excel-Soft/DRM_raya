@@ -30,10 +30,10 @@ export const dailyClosingJob = catalogJob("daily_closing", async ({ now }) => {
     // Old daily-closing functions that the AB Report does not split out (archived old-DRM rows)
     const old = (await c.query(
       `SELECT
-         (SELECT coalesce(sum(${LNUM("amount")}), 0) FROM legacy_archive.webxl_verify_gm
+         (SELECT coalesce(sum(${LNUM("amount")}), 0) FROM drm.webxl_verify_gm_effective
            WHERE acc_pay_status = 'Cash Received' AND acc_disc_status = 'Approved' AND left(create_date, 10) BETWEEN $1 AND $2
              AND (webxl_behalf NOT IN ('Installment', 'Delay') OR webxl_behalf IS NULL))::float8 AS full_cash,
-         (SELECT coalesce(sum(${LNUM("amount")}), 0) FROM legacy_archive.webxl_verify_gm
+         (SELECT coalesce(sum(${LNUM("amount")}), 0) FROM drm.webxl_verify_gm_effective
            WHERE acc_pay_status = 'Online Paid' AND acc_disc_status = 'Approved' AND left(create_date, 10) BETWEEN $1 AND $2
              AND (webxl_behalf NOT IN ('Installment', 'Delay') OR webxl_behalf IS NULL))::float8 AS full_online,
          (SELECT coalesce(sum(${LNUM("current_pkr")}), 0) FROM legacy_archive.webxl_verify_gm_delay_amount

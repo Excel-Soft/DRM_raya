@@ -1,8 +1,9 @@
 // Replaces old DRM emails/dailytaskemail_posting_dep.php (17:00, "Daily Task Report PP"): every
 // task on Product Posting (old dep_id 9) projects that was worked on today.
-// Data: old-DRM webxl_task_assign rows with last_update today (old rule, while the old DRM is in
-// use) + new-app drm.tasks on P&P projects that were created, updated or timed today
-// (drm.task_time_logs). Free time follows the Daily Report screen
+// Data: old-DRM webxl_task_assign rows with last_update today (old rule; none after the old DRM was
+// shut down on 8 Dec 2026) + new-app drm.tasks on P&P projects worked on today (time logged, status
+// changed, timer started, or created today; an old task moved into this app is not "worked on" by
+// the move itself). Free time follows the Daily Report screen
 // (routes/dd-team-daily-report-routes.ts, dep=9): min(now - max(login, 09:00), 450) - time spent
 // on the tasks assigned today, per employee.
 import { sqlDepartmentFamilyIn } from "@shared/project-department-variants";
@@ -54,8 +55,14 @@ export const ppDailyTasksJob = catalogJob("pp_daily_tasks", async ({ now }) => {
          LEFT JOIN drm.customers cu ON cu.id = COALESCE(p.customer_id, inv.customer_id)
         WHERE coalesce(t.is_deleted, false) = false AND t.assigned_to_user_id IS NOT NULL
           AND ${sqlDepartmentFamilyIn("p.department_type", "product_posting")}
-          AND ((t.updated_at >= $1 AND t.updated_at < $2) OR (t.created_at >= $1 AND t.created_at < $2)
-               OR EXISTS (SELECT 1 FROM drm.task_time_logs x WHERE x.task_id = t.id AND x.start_at >= $1 AND x.start_at < $2))
+          -- worked on today: time logged, a status change (not the first ToDo row an old task gets when it
+          -- is moved into this app), the timer started, or a new task created today
+          AND (EXISTS (SELECT 1 FROM drm.task_time_logs x WHERE x.task_id = t.id AND x.start_at >= $1 AND x.start_at < $2)
+               OR EXISTS (SELECT 1 FROM drm.task_status_history h WHERE h.task_id = t.id AND h.from_status IS NOT NULL
+                            AND h.changed_at >= $1 AND h.changed_at < $2)
+               OR (t.timer_started_at >= $1 AND t.timer_started_at < $2)
+               OR (t.created_at >= $1 AND t.created_at < $2
+                   AND NOT EXISTS (SELECT 1 FROM drm.legacy_task_reviews r WHERE r.task_id = t.id)))
         ORDER BY t.updated_at DESC`,
       [from, to],
     )).rows;

@@ -1211,6 +1211,7 @@ export function registerQuotationRoutes(app: Express) {
         params.push(legacyIdMatch[1], `%${search}%`);
         conditions.push(`(q.id::text IN (select ml.modern_id from migration_meta.migration_legacy_ids ml
                                           where ml.modern_table = 'quotations' and ml.legacy_id = $${params.length - 1})
+                          or q.quotation_no::text = $${params.length - 1}
                           or q.company ILIKE $${params.length})`);
       } else if (appNoMatch) {
         params.push(Number(appNoMatch[1]));
@@ -1245,8 +1246,10 @@ export function registerQuotationRoutes(app: Express) {
          )
          select q.id, q.created_at, q.company, q.grand_total, q.hod_status, q.hod_comment,
                 q.confirmed_at, q.converted_invoice_id, q.converted_gm_id, q.converted_at,
+                -- Same number the quotation PDF prints (quotation_no), so report and PDF match.
                 coalesce(
                   'LEG-' || lpad(min(lq.legacy_id), 6, '0'),
+                  q.quotation_no::text,
                   'QUO-' || lpad(min(appq.n)::text, 5, '0')
                 ) as display_id,
                 coalesce(string_agg(distinct qi.detail, ', ') filter (where qi.detail is not null and qi.detail != ''), '') as service_details

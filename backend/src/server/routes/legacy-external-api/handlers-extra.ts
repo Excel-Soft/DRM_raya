@@ -161,7 +161,7 @@ export async function dispatchLegacyExtra(ep: string, req: Request, res: Respons
       const rows = await q(
         `SELECT id, com_id, member_id, order_id, package, price AS "orderDollar", amount, customer_dollars, dollar_rate, discount,
                 extra_discount, extra_pkr_discount, user_id, status, create_request, alibaba, renwal, droupout, extension, pay_date
-           FROM legacy_archive.webxl_verify_gm ORDER BY ${NUM("id")} DESC NULLS LAST`);
+           FROM drm.webxl_verify_gm_effective ORDER BY ${NUM("id")} DESC NULLS LAST`);
       res.json(legacyListResponse(rows));
       return true;
     }
@@ -192,7 +192,7 @@ export async function dispatchLegacyExtra(ep: string, req: Request, res: Respons
         ? await q(
           `WITH c AS (SELECT DISTINCT btrim(com_id) AS com_id, email FROM legacy_archive.webxl_com_detail WHERE email = $1)
            SELECT v.id, v.com_id, v.user_id, v.create_date, c.email
-             FROM legacy_archive.webxl_verify_gm v JOIN c ON c.com_id = btrim(v.com_id)
+             FROM drm.webxl_verify_gm_effective v JOIN c ON c.com_id = btrim(v.com_id)
             WHERE lower(btrim(coalesce(v.acc_disc_status, ''))) = 'approved'
               AND lower(btrim(coalesce(v.ceo_disc_status, ''))) = 'approved'
             ORDER BY ${NUM("v.id")} DESC NULLS LAST LIMIT 1`, [email])
@@ -206,7 +206,7 @@ export async function dispatchLegacyExtra(ep: string, req: Request, res: Respons
       const batchSize = Math.min(500, Math.max(1, intParam(req.query.batch_size) ?? 100));
       const batch = Math.max(1, intParam(req.query.batch_number) ?? 1);
       const offset = (batch - 1) * batchSize;
-      const base = `FROM legacy_archive.webxl_verify_gm v
+      const base = `FROM drm.webxl_verify_gm_effective v
                     LEFT JOIN legacy_archive.webxl_com_detail d ON btrim(d.com_id) = btrim(v.com_id)
                     LEFT JOIN legacy_archive.webxl_company c ON btrim(c.id) = btrim(v.com_id)
                    WHERE lower(btrim(coalesce(v.acc_disc_status, ''))) = 'approved'

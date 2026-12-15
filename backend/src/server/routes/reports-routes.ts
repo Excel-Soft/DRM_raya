@@ -1393,7 +1393,7 @@ async function getGmReport(userIds: string[] | null, fromDate: Date, toDate: Dat
               hod_approved_at, gm_bv_submitted_at, gm_bv_date,
               (SELECT CASE WHEN v.pay_date ~ '^[1-9]\\d{3}-\\d{2}-\\d{2}' THEN left(v.pay_date, 10)::timestamp END
                  FROM migration_meta.migration_legacy_ids m
-                 JOIN legacy_archive.webxl_verify_gm v
+                 JOIN drm.webxl_verify_gm_effective v
                    ON v._source_table = 'webxl_verify_gm' AND v._legacy_pk = m.legacy_id
                 WHERE m.modern_table = 'gm_entries' AND m.legacy_table = 'webxl_verify_gm'
                   AND m.modern_id = gm_entries.id::text
@@ -1617,7 +1617,7 @@ async function getBvReportCompanyWide(
               (SELECT CASE WHEN v.pay_date ~ '^\\d{4}-\\d{2}-\\d{2}' AND v.pay_date NOT LIKE '0000%'
                            THEN left(v.pay_date, 10)::timestamp END
                  FROM migration_meta.migration_legacy_ids m
-                 JOIN legacy_archive.webxl_verify_gm v
+                 JOIN drm.webxl_verify_gm_effective v
                    ON v._source_table = 'webxl_verify_gm' AND v._legacy_pk = m.legacy_id
                 WHERE m.modern_table = 'gm_entries' AND m.legacy_table = 'webxl_verify_gm'
                   AND m.modern_id = gm_entries.id::text
@@ -1901,7 +1901,7 @@ export async function getBvPendingLegacyReport(
       `WITH base AS (
          SELECT v._legacy_pk, v.com_id, v.user_id, v.package, v.price, v.status, v.renwal,
                 v.create_date, v.pay_date
-           FROM legacy_archive.webxl_verify_gm v
+           FROM drm.webxl_verify_gm_effective v
           WHERE lower(rtrim(v.acc_disc_status)) = 'approved'
             AND lower(rtrim(v.ceo_disc_status)) = 'approved'
             AND v.create_date >= $1::text AND v.create_date < ($2::date + 1)::text
@@ -2201,10 +2201,10 @@ export async function getBvCompanyLegacyReport(
       }>(
         `SELECT
            (SELECT COUNT(*) FROM legacy_archive.webxl_gmaccount g
-              JOIN legacy_archive.webxl_verify_gm v ON v.com_id = g.com_id
+              JOIN drm.webxl_verify_gm_effective v ON v.com_id = g.com_id
              WHERE g.user_id = $3 AND trim(v.renwal) = '1'
                AND left(v.create_date, 10) >= $1 AND left(v.create_date, 10) <= $2) AS achieved,
-           (SELECT COUNT(*) FROM legacy_archive.webxl_verify_gm v
+           (SELECT COUNT(*) FROM drm.webxl_verify_gm_effective v
              WHERE trim(v.renwal) = '1'
                AND left(v.create_date, 10) >= $1 AND left(v.create_date, 10) <= $2) AS team_total,
            lt.target_num, lt.terget_name,
@@ -2273,7 +2273,7 @@ export async function getBvCompanyLegacyReport(
          SELECT tg.*, v._legacy_pk AS legacy_id, v.com_id, v.user_id, v.package, v.extra_discount,
                 v.status, v.renwal, v.droupout, v."finalComm" AS final_comm, v.create_date, v.pay_date
            FROM tg
-           JOIN legacy_archive.webxl_verify_gm v
+           JOIN drm.webxl_verify_gm_effective v
              ON v.user_id = tg.t_user AND lower(rtrim(v.package)) = lower(rtrim(tg.t_package))
           WHERE lower(rtrim(v.acc_disc_status)) = 'approved'
             AND lower(rtrim(v.ceo_disc_status)) = 'approved'
@@ -2298,7 +2298,7 @@ export async function getBvCompanyLegacyReport(
          SELECT COUNT(*) FILTER (WHERE left(v.create_date, 10) >= $1::text AND left(v.create_date, 10) <= $2::text) AS achieved,
                 COUNT(*) FILTER (WHERE left(v.create_date, 10) >= $4::text AND left(v.create_date, 10) <= $5::text) AS achieved_last
            FROM legacy_archive.webxl_gmaccount g
-           JOIN legacy_archive.webxl_verify_gm v ON v.com_id = g.com_id
+           JOIN drm.webxl_verify_gm_effective v ON v.com_id = g.com_id
           WHERE $7::text IS NOT NULL AND g.user_id = $7::text AND trim(v.renwal) = '1'
        )
        SELECT b.st_id, b.t_user, b.target_num, b.terget_name, b.conversion, b.t_price, b.reward, b.kwa, b.vas,
@@ -2498,7 +2498,7 @@ export async function getBvCompanyLegacyReport(
 //
 // Port of func.php's `user_id_gm_view`. Migrated gm_entries lack most of the
 // old columns (KWA/PSA, BV dates, accountant/HOD status), so old-DRM GMs are
-// read from legacy_archive.webxl_verify_gm. Filters, as in PHP:
+// read from drm.webxl_verify_gm_effective. Filters, as in PHP:
 //   user     -> verify_gm.user_id = selected user's old id; City and Package
 //               only apply when "All" users is selected (PHP ignored them
 //               otherwise); City = webxl_user.branch of the GM's user.
@@ -2544,7 +2544,7 @@ candidates AS (
   SELECT v._legacy_pk, v.com_id, v.user_id, v.member_id, v.package, v.amount, v.discount,
          v.extra_discount, v.status, v.renwal, v.pay_date, v.create_request, v.create_date,
          v.updated_at, v.acc_disc_status, v.ceo_disc_status, v.webxl_behalf
-    FROM legacy_archive.webxl_verify_gm v
+    FROM drm.webxl_verify_gm_effective v
     LEFT JOIN legacy_archive.webxl_user wu
       ON wu._source_table = 'webxl_user' AND wu._legacy_pk = v.user_id
    WHERE ($1::text[] IS NULL OR v.user_id = ANY($1::text[]))
@@ -2894,7 +2894,7 @@ export async function getGmSystemLegacyReport(
          SELECT v._legacy_pk, v.com_id, v.user_id, v.member_id, v.package, v.amount, v.discount,
                 v.extra_discount, v.status, v.renwal, v.pay_date, v.create_request, v.create_date,
                 v.updated_at, v.acc_disc_status, v.ceo_disc_status, v.webxl_behalf
-           FROM legacy_archive.webxl_verify_gm v
+           FROM drm.webxl_verify_gm_effective v
            LEFT JOIN legacy_archive.webxl_user wu
              ON wu._source_table = 'webxl_user' AND wu._legacy_pk = v.user_id
           WHERE ($1::text[] IS NULL OR v.user_id = ANY($1::text[]))
@@ -3101,7 +3101,7 @@ export async function getGmSystemFilterOptions(): Promise<{ packages: string[]; 
     `SELECT DISTINCT 'package' AS kind, rtrim(name) AS value FROM drm.ab_packages
       WHERE is_deleted = false AND COALESCE(rtrim(name), '') <> ''
      UNION
-     SELECT DISTINCT 'package', rtrim(package) FROM legacy_archive.webxl_verify_gm
+     SELECT DISTINCT 'package', rtrim(package) FROM drm.webxl_verify_gm_effective
       WHERE COALESCE(rtrim(package), '') NOT IN ('', '0')
      UNION
      SELECT DISTINCT 'city', rtrim(branch) FROM legacy_archive.webxl_user WHERE COALESCE(rtrim(branch), '') <> ''
@@ -3952,7 +3952,7 @@ router.get("/reports/bv-pending-rc", requireReportPermission("bv_report", "view"
               ga.user_bv_date AS "userBvDate", ga."bvDate" AS "bvDate",
               ga."startData" AS "startDate", ga."endData" AS "endDate",
               c.cname AS "companyName", MAX(vg.webxl_pay_date) AS "abPayDate"
-         FROM legacy_archive.webxl_verify_gm vg
+         FROM drm.webxl_verify_gm_effective vg
          JOIN ga ON ga.com_id = vg.com_id
          LEFT JOIN legacy_archive.webxl_company c ON c._source_table = 'webxl_company' AND c._legacy_pk = vg.com_id
          LEFT JOIN legacy_archive.webxl_user u ON u._source_table = 'webxl_user' AND u._legacy_pk = vg.user_id

@@ -346,7 +346,7 @@ export async function dispatchLegacyExternalApi(req: Request, res: Response): Pr
           `SELECT id, com_id, member_id, order_id, package, price AS "orderDollar", amount, customer_dollars,
                   dollar_rate, discount, extra_discount, extra_pkr_discount, user_id, status, create_request,
                   alibaba, renwal, droupout, extension, pay_date
-             FROM legacy_archive.webxl_verify_gm WHERE com_id = $1::text ORDER BY id::bigint DESC NULLS LAST`,
+             FROM drm.webxl_verify_gm_effective WHERE com_id = $1::text ORDER BY id::bigint DESC NULLS LAST`,
           [com_id],
         );
         if (!rows.length) {
@@ -434,7 +434,7 @@ export async function dispatchLegacyExternalApi(req: Request, res: Response): Pr
                   inv.create_date AS invoice_date, cd.id AS company_detail_id, cd.title,
                   cd.name AS detail_name, cd.cinc, cd.email, cd.phone, cd.designation, u.name AS assigned_user
              FROM legacy_archive.webxl_company c
-             INNER JOIN legacy_archive.webxl_verify_gm vgm ON vgm.com_id = c.id
+             INNER JOIN drm.webxl_verify_gm_effective vgm ON vgm.com_id = c.id
              INNER JOIN legacy_archive.webxl_invoice inv ON inv.com_id = c.id
              LEFT JOIN legacy_archive.webxl_com_detail cd ON cd.com_id = c.id
              LEFT JOIN legacy_archive.webxl_user u ON u.user_id = c."assignId"

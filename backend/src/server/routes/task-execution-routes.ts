@@ -1,4 +1,5 @@
 import { Router, type Request, type Response } from "express";
+import { logTaskFileQaHistory } from "../utils/task-file-qa-history";
 import multer from "multer";
 import path from "path";
 import fs from "fs";
@@ -13,6 +14,33 @@ import { departmentTypeMatchesFamily } from "@shared/project-department-variants
 import {
   fetchLegacyPpExecutiveMyExecutions,
 } from "./services/pp-executive-legacy.service";
+import { activateLegacyAssign } from "../utils/legacy-task-activate";
+
+/** Unfinished old-DRM tasks assigned within this many days are moved into the new flow. */
+const LEGACY_AUTO_MOVE_DAYS = 90;
+
+// ALTER TABLE ... ADD COLUMN IF NOT EXISTS takes an exclusive lock on drm.task_files even when
+// the column already exists. Run per request it queued behind long link reports and froze
+// every task_files read (2026-12-15). Now it runs once per server process.
+let taskFileQaColumnsReady: Promise<void> | null = null;
+function ensureTaskFileQaColumns(): Promise<void> {
+  if (!taskFileQaColumnsReady) {
+    taskFileQaColumnsReady = (async () => {
+      const { rows } = await pool.query(
+        `select count(*)::int as n from information_schema.columns
+          where table_schema = 'drm' and table_name = 'task_files'
+            and column_name in ('send_to_qa','qa_status','qa_comment','qa_reject_image_url','qa_reviewed_at','qa_reviewed_by')`);
+      if (Number(rows[0]?.n) === 6) return;
+      await pool.query(`alter table drm.task_files add column if not exists send_to_qa boolean not null default false`);
+      await pool.query(`alter table drm.task_files add column if not exists qa_status text null`);
+      await pool.query(`alter table drm.task_files add column if not exists qa_comment text null`);
+      await pool.query(`alter table drm.task_files add column if not exists qa_reject_image_url text null`);
+      await pool.query(`alter table drm.task_files add column if not exists qa_reviewed_at timestamptz null`);
+      await pool.query(`alter table drm.task_files add column if not exists qa_reviewed_by uuid null`);
+    })().catch((e) => { taskFileQaColumnsReady = null; throw e; });
+  }
+  return taskFileQaColumnsReady;
+}
 
 async function existingTaskLinkDescriptions(taskId: string, excludeFileId?: string): Promise<string[]> {
   const { rows } = await pool.query(
@@ -97,6 +125,51 @@ router.get("/my-executions", async (req: Request, res: Response) => {
     const uid = userId(req);
     if (!uid) return res.status(401).json({ error: "Not authenticated" });
 
+    const roles = actorRoles(req);
+    const isPpExecutive = roles.some(
+      (r) => r === "product_posting_executive" || r.startsWith("posting_executive"),
+    );
+
+    // Old-DRM tasks in the new flow: an unfinished old task assigned in the last 3 months is
+    // moved once into a normal new task (links + time carried over), so the executive works and
+    // submits it exactly like a new one. Older unfinished ones are not moved; they are listed as
+    // "Old unfinished" (legacyStale) instead of Waiting. Best-effort: never blocks the list.
+    let legacyRowsAll: any[] = [];
+    if (isPpExecutive) {
+      legacyRowsAll = await fetchLegacyPpExecutiveMyExecutions(uid);
+      const cutoff = Date.now() - LEGACY_AUTO_MOVE_DAYS * 864e5;
+      const recentOpen = legacyRowsAll.filter(
+        (r: any) => r.status !== "READY_FOR_QA" && r.createdAt && new Date(r.createdAt).getTime() >= cutoff,
+      );
+      if (recentOpen.length) {
+        const pks = recentOpen.map((r: any) => String(r.id).replace(/^legacy-assign-/, ""));
+        const done = await pool.query(
+          `select legacy_assign_id from drm.legacy_task_reviews where legacy_assign_id = any($1::text[])`, [pks]);
+        const doneSet = new Set(done.rows.map((r: any) => String(r.legacy_assign_id)));
+        // Old DRM re-assigns some projects every day; one moved task per project is enough.
+        const movedProj = await pool.query(
+          `select distinct t.project_id::text as id from drm.tasks t
+            where t.assigned_to_user_id = $1 and coalesce(t.is_deleted, false) = false
+              and t.notes like '%legacyAssignId%'`, [uid]);
+        const movedProjects = new Set(movedProj.rows.map((r: any) => String(r.id)));
+        const projOf = new Map(recentOpen.map((r: any) => [String(r.id).replace(/^legacy-assign-/, ""), String(r.projectId)]));
+        for (const pk of pks.filter((x) => !doneSet.has(x) && !movedProjects.has(projOf.get(x) || ""))) {
+          const client = await pool.connect();
+          try {
+            await client.query("BEGIN");
+            await client.query("SET LOCAL statement_timeout = '20s'");
+            const r = await activateLegacyAssign(client, pk, uid, `Old DRM task #${pk} moved into the new flow automatically`);
+            await client.query("taskId" in r ? "COMMIT" : "ROLLBACK");
+          } catch (e) {
+            await client.query("ROLLBACK").catch(() => {});
+            console.error(`[my-executions] auto-move of old task ${pk} failed (non-fatal):`, e);
+          } finally {
+            client.release();
+          }
+        }
+      }
+    }
+
     const { rows } = await pool.query(
       `select
          t.id,
@@ -107,6 +180,7 @@ router.get("/my-executions", async (req: Request, res: Response) => {
          t.timer_started_at as "timerStartedAt",
          t.created_at as "createdAt",
          t.due_date as "dueDate",
+         t.notes as "_notes",
          coalesce(c.company_name, p.name, 'N/A') as "companyName",
          p.name as "workSpace",
          -- Total time worked: logged sessions (old-DRM time carried over included) + the running one.
@@ -132,23 +206,38 @@ router.get("/my-executions", async (req: Request, res: Response) => {
       [uid],
     );
 
-    const modern = rows.map((r) => ({
+    // Old-DRM assignments that were already started in the new system (the new task keeps
+    // notes.legacyAssignId) must not show again as a separate old row — that was the
+    // "duplicate project" in the executive's Assigned Project list.
+    const startedLegacyIds = new Set<string>();
+    const startedLegacyProjects = new Set<string>();
+    for (const r of rows) {
+      try {
+        const n = typeof r._notes === "string" ? JSON.parse(r._notes) : r._notes;
+        if (n && n.legacyAssignId) {
+          startedLegacyIds.add(`legacy-assign-${String(n.legacyAssignId).trim()}`);
+          if (r.projectId) startedLegacyProjects.add(String(r.projectId));
+        }
+      } catch { /* notes not JSON */ }
+    }
+
+    const modern = rows.map(({ _notes, ...r }) => ({
       ...r,
       phaseLabel: r.status,
       timerStatus: r.timerStartedAt ? "RUNNING" : "STOPPED",
       evidenceLinks: [],
     }));
 
-    const roles = actorRoles(req);
-    const isPpExecutive = roles.some(
-      (r) => r === "product_posting_executive" || r.startsWith("posting_executive"),
-    );
-
     let legacy: typeof modern = [];
     if (isPpExecutive) {
-      const legacyRows = await fetchLegacyPpExecutiveMyExecutions(uid);
-      legacy = legacyRows.map((r) => ({
+      const staleCutoff = Date.now() - LEGACY_AUTO_MOVE_DAYS * 864e5;
+      const legacyRows = legacyRowsAll.filter(
+        (r: any) => !startedLegacyIds.has(String(r.id)) && !startedLegacyProjects.has(String(r.projectId)),
+      );
+      legacy = legacyRows.map((r: any) => ({
         ...r,
+        // Unfinished and older than the auto-move window -> "Old unfinished", not Waiting.
+        legacyStale: r.status !== "READY_FOR_QA" && (!r.createdAt || new Date(r.createdAt).getTime() < staleCutoff),
         phaseLabel: r.status,
         timerStatus: "STOPPED",
         evidenceLinks: [] as string[],
@@ -359,8 +448,7 @@ router.get("/:id/files", async (req: Request, res: Response) => {
     }
 
     // Product Posting link-QA columns may not exist on older DBs.
-    await pool.query(`alter table drm.task_files add column if not exists qa_status text null`);
-    await pool.query(`alter table drm.task_files add column if not exists qa_comment text null`);
+    await ensureTaskFileQaColumns();
 
     const { rows } = await pool.query(
       `select f.id, f.file_url as "fileUrl", f.file_name as "fileName", f.description, f.created_at as "createdAt",
@@ -418,20 +506,13 @@ router.patch("/:id/files/:fileId", async (req: Request, res: Response) => {
       return res.status(400).json({ error: "Only link submissions can be edited here." });
     }
 
-    await pool.query(`alter table drm.task_files add column if not exists send_to_qa boolean not null default false`);
-    await pool.query(`alter table drm.task_files add column if not exists qa_status text null`);
-    await pool.query(`alter table drm.task_files add column if not exists qa_comment text null`);
-    await pool.query(`alter table drm.task_files add column if not exists qa_reject_image_url text null`);
-    await pool.query(`alter table drm.task_files add column if not exists qa_reviewed_at timestamptz null`);
-    await pool.query(`alter table drm.task_files add column if not exists qa_reviewed_by uuid null`);
+    await ensureTaskFileQaColumns();
 
     const updated = await pool.query(
       `update drm.task_files
           set description = $1,
               send_to_qa = false,
               qa_status = null,
-              qa_comment = null,
-              qa_reject_image_url = null,
               qa_reviewed_at = null,
               qa_reviewed_by = null
         where id = $2 and task_id = $3
@@ -439,6 +520,7 @@ router.patch("/:id/files/:fileId", async (req: Request, res: Response) => {
                   qa_status as "qaStatus", qa_comment as "qaComment"`,
       [description, req.params.fileId, req.params.id],
     );
+    void logTaskFileQaHistory([String(req.params.fileId)], "edited", (req as any).user?.userId);
     res.json({ success: true, data: updated.rows[0] });
   } catch (error) {
     console.error("Error updating task link:", error);
@@ -498,6 +580,7 @@ router.post("/:id/files", (req, res, next) => {
       }
       const dupMsg = taskLinkDuplicateMessage(description, await existingTaskLinkDescriptions(req.params.id));
       if (dupMsg) {
+        console.warn(`[task-links] duplicate rejected task=${req.params.id} user=${uid} link=${description.slice(0, 200)}`);
         return res.status(409).json({ error: dupMsg, code: "DUPLICATE_LINK" });
       }
     }

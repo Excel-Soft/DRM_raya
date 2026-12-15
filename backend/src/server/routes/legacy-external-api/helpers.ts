@@ -6,7 +6,7 @@ export async function getAssignedCompanyCount(legacyUserId: number): Promise<num
     `SELECT COUNT(*)::int AS total FROM (
        SELECT c.id
          FROM legacy_archive.webxl_company c
-         INNER JOIN legacy_archive.webxl_verify_gm vgm ON vgm.com_id = c.id
+         INNER JOIN drm.webxl_verify_gm_effective vgm ON vgm.com_id = c.id
          INNER JOIN legacy_archive.webxl_invoice inv ON inv.com_id = c.id
          LEFT JOIN legacy_archive.webxl_com_detail cd ON cd.com_id = c.id
         WHERE lower(btrim(coalesce(vgm.acc_disc_status, ''))) = 'approved'
@@ -32,7 +32,7 @@ export async function getAssignedCompanyCounts(legacyUserIds: number[]): Promise
   // two steps: legacy_archive has no planner statistics, so one big join can pick a nested loop
   // that runs for minutes. 1) companies meeting all three conditions (hash set operations)
   const { rows: ok } = await legacyQuery<{ com_id: string }>(
-    `SELECT com_id FROM legacy_archive.webxl_verify_gm
+    `SELECT com_id FROM drm.webxl_verify_gm_effective
       WHERE lower(btrim(coalesce(acc_disc_status, ''))) = 'approved'
         AND lower(btrim(coalesce(ceo_disc_status, ''))) = 'approved' AND com_id IS NOT NULL
      INTERSECT

@@ -2,13 +2,15 @@
 // (17:35, P&P): today's 12 department dashboard sections.
 // Data: the same rules as the app's department "Overall Report" (routes/pms-overall-report-routes.ts,
 // GET /api/pms/overall-report?dep=&startDate=today&endDate=today), a port of the old
-// all_pms_dash_*_date functions over the old-DRM archive (kept current by the Old Data Import).
+// all_pms_dash_*_date functions over the old-DRM archive (final as of 8 Dec 2026), plus the same
+// sections from this app (loadNewAppSections).
 // Department = projects / complaints whose service (webxl_quotation_services) has dep_id 10 / 9.
 // Attendance: the department managers' first old-DRM login of the day (webxl_log_history, as the
 // screen) plus their first login to this app today (drm.login_audit), whichever is earlier.
 import type { PoolClient } from "pg";
 import { catalogJob } from "./old-email-catalog";
 import { fmtDayMon, fmtDmy, legacyCompanySql, pickDepartment, pktDay, readOnly } from "./pms-email-shared";
+import { loadNewAppSections } from "../../utils/department-new-app-sections";
 
 // Old all_pms_dash_log_history_date(): the department's managers (old user ids).
 const ATTENDANCE_USERS: Record<string, string[]> = { "10": ["61", "112"], "9": ["52333", "68"] };
@@ -107,6 +109,11 @@ async function loadSections(c: PoolClient, depId: string, today: string, from: D
             AND btrim(cp.pro_id) NOT IN (
               SELECT btrim(a.pro_id) FROM legacy_archive.webxl_task_assign a
                WHERE btrim(coalesce(a.fy_status, '')) = '1' AND a.pro_id IS NOT NULL)
+            -- verified in this app after the old DRM was shut down
+            AND NOT EXISTS (
+              SELECT 1 FROM migration_meta.migration_legacy_ids m JOIN drm.tasks t ON t.project_id = m.modern_id::uuid
+               WHERE m.entity_type = 'create_project_row' AND m.legacy_table = 'webxl_create_project'
+                 AND m.legacy_id = btrim(cp.pro_id) AND t.verification_reviewed_at IS NOT NULL)
           ORDER BY btrim(cp.pro_id)
        ) cp
       WHERE due >= $1::date AND due <= $2::date
@@ -137,7 +144,24 @@ const projectRows = (list: Row[], withTime = false) =>
 export const departmentDailyDashboardJob = catalogJob("department_daily_dashboard", async ({ options, now }) => {
   const dep = pickDepartment(options.department);
   const { day: today, from, to } = pktDay(now);
-  const s = await readOnly((c) => loadSections(c, dep.depId, today, from, to));
+  const s = await readOnly(async (c) => {
+    const old = await loadSections(c, dep.depId, today, from, to);
+    const now = await loadNewAppSections(c, dep.depId, today, today);
+    // Total Running: one row per company across both (old GROUP BY com_id).
+    const seen = new Set(old.running.map((r) => String(r.company || "").toLowerCase()));
+    const running = [...old.running, ...now.running.filter((r) => {
+      const k = String(r.company || "").toLowerCase();
+      return seen.has(k) ? false : (seen.add(k), true);
+    })];
+    return {
+      attendance: old.attendance, running,
+      delay: [...now.delay, ...old.delay], received: [...now.received, ...old.received],
+      unApproved: [...now.unApproved, ...old.unApproved], approved: [...now.approved, ...old.approved],
+      qaReceived: [...now.qaReceived, ...old.qaReceived], qaApproved: [...now.qaApproved, ...old.qaApproved],
+      qaReject: [...now.qaReject, ...old.qaReject], completed: [...now.completed, ...old.completed],
+      compliant: [...now.compliant, ...old.compliant], resolved: [...now.resolved, ...old.resolved],
+    };
+  });
 
   // Total Running: grouped by project (old email: sorted by project, "PROJECT (n)" headings).
   const running = [...s.running].sort((a, b) => String(a.project || "").localeCompare(String(b.project || "")));

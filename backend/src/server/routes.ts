@@ -60,6 +60,7 @@ import { registerHodRoutes } from "./routes/hod-routes";
 import { registerQuickEntriesRoutes } from "./routes/quick-entries-routes";
 import { registerDashboardRoutes } from "./dashboard-routes";
 import { registerGmPoolRoutes } from "./routes/gm-pool-routes";
+import assistantNudgesRoutes from "./routes/assistant-nudges-routes";
 import { registerProjectActivityRoutes } from "./routes/project-activity-routes";
 import { registerQuotationRoutes } from "./routes/quotation-routes";
 import { registerSaleServiceReportRoutes } from "./routes/sale-service-report-routes";
@@ -365,6 +366,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // each endpoint is additionally guarded by requireActionPermission (view =
   // authenticated; create/delete = admin/super_hod, audited).
   app.use("/api", attributesRoutes);
+  app.use("/api", assistantNudgesRoutes);
 
   // AI Assistant routes (protected) — legacy chat; superseded in the UI by
   // Copilot below. Left running as-is for any direct caller (see

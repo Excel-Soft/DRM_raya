@@ -187,7 +187,7 @@ export async function buildPerformanceForm(user: UserRecord, from: Date, to: Dat
       const { rows: a } = await pool.query(
         `SELECT count(*) AS n
            FROM legacy_archive.webxl_gmaccount g
-           JOIN legacy_archive.webxl_verify_gm v ON v._source_table = 'webxl_verify_gm' AND v.com_id = g.com_id
+           JOIN drm.webxl_verify_gm_effective v ON v._source_table = 'webxl_verify_gm' AND v.com_id = g.com_id
           WHERE g._source_table = 'webxl_gmaccount' AND v.renwal = '1' AND g.user_id = $1
             AND left(v.create_date, 10) BETWEEN $2 AND $3`,
         [legacyId, s, e],
@@ -207,7 +207,7 @@ export async function buildPerformanceForm(user: UserRecord, from: Date, to: Dat
       );
       target = Math.round((num(t[0]?.n) * 60) / 100);
       const { rows: a } = await pool.query(
-        `SELECT count(*) AS n FROM legacy_archive.webxl_verify_gm
+        `SELECT count(*) AS n FROM drm.webxl_verify_gm_effective
           WHERE _source_table = 'webxl_verify_gm' AND renwal = '0' AND user_id = $1
             AND create_date BETWEEN $2 AND $3`,
         [legacyId, s, e],

@@ -254,12 +254,30 @@ router.put("/documents/:id/verify", async (req: any, res: any) => {
         
         const status = action === 'APPROVE' ? 'APPROVED' : 'REJECTED';
         
-        const docRes = await pool.query(
-            `UPDATE drm.project_documents SET status = $1, updated_at = now() WHERE id = $2 RETURNING id, project_id, uploaded_by_user_id`,
+        let docRes = await pool.query(
+            `UPDATE drm.project_documents SET status = $1, updated_at = now() WHERE id::text = $2 RETURNING id, project_id, uploaded_by_user_id`,
             [status, id]
         );
-        
-        if (docRes.rowCount === 0) return res.status(404).json({ error: "Document not found" });
+
+        // Old-DRM projects (and any project verified without an uploaded file) reach this
+        // endpoint with the PROJECT id, because there is no document row. Before, that returned
+        // 404 "Document not found", so Approve/Reject silently did nothing for them. Now the
+        // decision is stored on the project's workflow row instead (created when missing).
+        if (docRes.rowCount === 0) {
+            const pr = await pool.query(
+                `SELECT p.id, p.created_by AS uploaded_by_user_id FROM drm.projects p
+                  WHERE p.id::text = $1 AND coalesce(p.is_deleted, false) = false`,
+                [id]
+            );
+            if (pr.rowCount === 0) return res.status(404).json({ error: "Document not found" });
+            await pool.query(
+                `INSERT INTO drm.product_posting_workflows (project_id, current_phase, created_at, updated_at)
+                 VALUES ($1, 'PENDING_PROJECT', now(), now())
+                 ON CONFLICT (project_id) DO NOTHING`,
+                [pr.rows[0].id]
+            );
+            docRes = { ...pr, rows: [{ id: null, project_id: pr.rows[0].id, uploaded_by_user_id: pr.rows[0].uploaded_by_user_id }] } as any;
+        }
         
         const projectId = docRes.rows[0].project_id;
         
@@ -276,14 +294,14 @@ router.put("/documents/:id/verify", async (req: any, res: any) => {
                 );
                 
                 await pool.query(
-                    `UPDATE drm.product_posting_workflows SET current_phase = 'RETURNED_FOR_CHANGE' WHERE id = $1`,
+                    `UPDATE drm.product_posting_workflows SET current_phase = 'RETURNED_FOR_CHANGE', return_count = return_count + 1, updated_at = now() WHERE id = $1`,
                     [wfRes.rows[0].id]
                 );
             }
         } else {
             // If approved, move phase to VERIFICATION_COMPLETE
             await pool.query(
-                `UPDATE drm.product_posting_workflows SET current_phase = 'VERIFICATION_COMPLETE' WHERE project_id = $1`,
+                `UPDATE drm.product_posting_workflows SET current_phase = 'VERIFICATION_COMPLETE', updated_at = now() WHERE project_id = $1`,
                 [projectId]
             );
         }

@@ -150,7 +150,11 @@ app.use(loggerMiddleware);
   // importantly only setup vite in development and after
   // setting up all the other routes so the catch-all route
   // doesn't interfere with the other routes
-  if (app.get("env") === "development") {
+  // SECURITY: the Vite dev middleware lets anyone who can reach this port run
+  // code on the server (it was exploited via an import.meta.glob payload).
+  // The real site is served by nginx from frontend/dist, so it stays off unless
+  // ENABLE_VITE_DEV=true is set explicitly for local development.
+  if (app.get("env") === "development" && process.env.ENABLE_VITE_DEV === "true") {
     try {
       await setupVite(app, server);
     } catch (e) {

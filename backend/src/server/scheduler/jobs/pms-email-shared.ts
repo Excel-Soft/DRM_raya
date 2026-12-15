@@ -153,6 +153,8 @@ export async function fetchTodayDepartmentTasks(c: PoolClient, depId: string, no
          LEFT JOIN drm.customers cu ON cu.id = COALESCE(p.customer_id, inv.customer_id)
         WHERE coalesce(t.is_deleted, false) = false AND t.assigned_to_user_id IS NOT NULL
           AND t.created_at >= $3
+          -- an old task moved into this app (legacy_task_reviews) was assigned in the old DRM, not today
+          AND NOT EXISTS (SELECT 1 FROM drm.legacy_task_reviews r WHERE r.task_id = t.id)
           AND ${sqlDepartmentFamilyIn("p.department_type", family)}
      ),
      all_tasks AS (SELECT *, 'legacy' AS src FROM legacy UNION ALL SELECT *, 'new' AS src FROM modern)

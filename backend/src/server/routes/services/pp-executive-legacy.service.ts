@@ -214,11 +214,19 @@ function executiveDailyPeriodSql(period: string): string {
 export async function fetchPpExecutiveLegacyDailyReport(
   modernUserId: string,
   period: string,
+  winFrom?: Date,
+  winTo?: Date,
 ): Promise<PpExecutiveDailyReportRow[]> {
   const legacyUserId = await resolveLegacyUserId(modernUserId);
   if (!legacyUserId) return [];
 
-  const periodSql = executiveDailyPeriodSql(period);
+  // Exact report window (PK time) when given; old tasks moved into the new flow are skipped
+  // (they are listed as drm.tasks rows). Fallback: the old rolling windows.
+  const actAt = `coalesce(NULLIF(trim(a.last_update), '')::timestamptz, NULLIF(trim(a.assign_date), '')::timestamptz, now())`;
+  const periodSql = (winFrom && winTo
+    ? `AND ${actAt} >= '${winFrom.toISOString()}'::timestamptz AND ${actAt} < '${winTo.toISOString()}'::timestamptz`
+    : executiveDailyPeriodSql(period))
+    + ` AND NOT EXISTS (SELECT 1 FROM drm.legacy_task_reviews rv WHERE rv.legacy_assign_id = a._legacy_pk AND rv.task_id IS NOT NULL)`;
   const { rows } = await pool.query<PpExecutiveDailyReportRow>(
     `
     SELECT

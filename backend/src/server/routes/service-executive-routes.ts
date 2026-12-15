@@ -42,7 +42,7 @@ const SERVICE_EXEC_GM_WITH_LEGACY_SQL = `
     FROM drm.gm_entries g
     LEFT JOIN migration_meta.migration_legacy_ids m
            ON m.modern_table = 'gm_entries' AND m.legacy_table = 'webxl_verify_gm' AND m.modern_id = g.id::text
-    LEFT JOIN legacy_archive.webxl_verify_gm v
+    LEFT JOIN drm.webxl_verify_gm_effective v
            ON v._source_table = 'webxl_verify_gm' AND v._legacy_pk = m.legacy_id
     CROSS JOIN LATERAL (
       SELECT y.raw_price, y.rate,

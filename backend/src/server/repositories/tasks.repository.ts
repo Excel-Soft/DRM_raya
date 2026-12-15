@@ -73,6 +73,20 @@ async function ensureTasksSchema() {
 async function ensureUsersSchemaForTasks() {
   if (usersSchemaEnsuredForTasks) return;
   usersSchemaEnsuredForTasks = true;
+  // ALTER TABLE takes an ACCESS EXCLUSIVE lock even when every column already exists,
+  // and it queues behind any long reader of drm.users — blocking every login.
+  // Skip it entirely when the schema is already in place.
+  try {
+    const chk = await pool.query(
+      `select count(*)::int as n from information_schema.columns
+        where table_schema = 'drm' and table_name = 'users'
+          and column_name in ('username','name','password','role_id','branch','country','created_at',
+                              'roles','full_name','password_hash','updated_at','department','designation','phone')`,
+    );
+    if (Number(chk.rows[0]?.n) === 14) return;
+  } catch {
+    /* fall through to the old path */
+  }
 
   const alterSql = `
     alter table users

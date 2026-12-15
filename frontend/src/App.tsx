@@ -11,7 +11,7 @@ import { ThemeProvider, useTheme } from "@/components/theme-provider";
 import { UserSettingsSync } from "@/components/user-settings-sync";
 import { AssistantProvider } from "@/contexts/assistant-context";
 import { ScreenContextProvider } from "@/contexts/screen-context";
-import { AIAssistantButton } from "@/components/ai-assistant-button";
+import { AIAssistantButton, DRMBOT_FAREWELL_EVENT, DRMBOT_FAREWELL_MS } from "@/components/ai-assistant-button";
 import { UnpaidInvoiceReminder } from "@/components/unpaid-invoice-reminder";
 import { TicketAssignmentPopup } from "@/components/ticket-assignment-popup";
 import { TicketReviewPopup } from "@/components/ticket-review-popup";
@@ -697,6 +697,17 @@ function AppContent() {
   }, [location, isAuthRoute, setLocation, authStatus]);
 
   const handleLogout = () => {
+    // The assistant robot says goodbye first (it acks the event), then the logout runs.
+    const farewell = new CustomEvent<{ ack: boolean }>(DRMBOT_FAREWELL_EVENT, { detail: { ack: false } });
+    window.dispatchEvent(farewell);
+    if (farewell.detail.ack) {
+      setTimeout(doLogout, DRMBOT_FAREWELL_MS);
+      return;
+    }
+    doLogout();
+  };
+
+  const doLogout = () => {
     // Tell the server first (login audit "logout" row); never blocks the logout itself.
     try {
       const t = sessionStorage.getItem("token");
@@ -769,7 +780,11 @@ function AppContent() {
             <SidebarProvider style={style as React.CSSProperties}>
               {renderBody()}
             </SidebarProvider>
-            <AIAssistantButton />
+            {authStatus === "authed" && !isAuthRoute && (
+              // Only for a signed-in user; unmounting on logout drops its chat,
+              // reminders and speech. Keyed by user so a new login starts fresh.
+              <AIAssistantButton key={sessionStorage.getItem("userId") || userName} userName={userName} userRole={userRole} />
+            )}
             {authStatus === "authed" && <TicketAssignmentPopup />}
             {authStatus === "authed" && <TicketReviewPopup />}
             {authStatus === "authed" && <PenaltyAcknowledgementPopup />}

@@ -2834,6 +2834,9 @@ export const attributes = drmSchema.table("attributes", {
   // everywhere else, including top-level Buyer Detail rows that have none.
   email: text("email"),
   phone: text("phone"),
+  // Soft delete (Attributes page): rows with deleted_at are left out of every list.
+  deletedAt: timestamp("deleted_at", { withTimezone: true }),
+  deletedBy: uuid("deleted_by"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 }, (t) => ({

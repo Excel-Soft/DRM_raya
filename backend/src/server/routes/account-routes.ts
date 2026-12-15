@@ -8931,7 +8931,7 @@ export function registerAccountRoutes(app: Express) {
                  ${N("dp.pkr_amount")} AS pkr, NULLIF(dp.detail, '') AS detail,
                  'legacy' AS source
             FROM legacy_archive.webxl_dollar_pay dp
-            LEFT JOIN legacy_archive.webxl_verify_gm v
+            LEFT JOIN drm.webxl_verify_gm_effective v
               ON v._source_table = 'webxl_verify_gm' AND v._legacy_pk = btrim(dp.gmid) AND btrim(v.com_id) = btrim(dp.com_id)
             LEFT JOIN legacy_archive.webxl_company c ON c._source_table = 'webxl_company' AND c._legacy_pk = btrim(dp.com_id)
             LEFT JOIN legacy_archive.webxl_user u ON u._source_table = 'webxl_user' AND u._legacy_pk = btrim(dp.user_id)
@@ -8970,7 +8970,7 @@ export function registerAccountRoutes(app: Express) {
         ), lp AS (
           SELECT ${LEGACY_DP_STATUS} AS st, ${QN("dp.dollars")} AS usd, ${QN("v.extra_discount")} AS exd
             FROM legacy_archive.webxl_dollar_pay dp CROSS JOIN q
-            LEFT JOIN legacy_archive.webxl_verify_gm v
+            LEFT JOIN drm.webxl_verify_gm_effective v
               ON v._source_table = 'webxl_verify_gm' AND v._legacy_pk = btrim(dp.gmid) AND btrim(v.com_id) = btrim(dp.com_id)
             LEFT JOIN drm.legacy_dollar_pay_status_overrides po ON po.dollar_pay_id = dp._legacy_pk
            WHERE left(btrim(dp.pay_date), 10) BETWEEN q.qs AND q.qe
