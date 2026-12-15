@@ -138,6 +138,8 @@ export default function AuthPage() {
         // A fresh login is never an impersonation (stale flag made the role switcher
         // list every role and "Stop Impersonation" for normal users).
         sessionStorage.removeItem("isImpersonating");
+        // The assistant robot greets once per login (not on page reloads).
+        sessionStorage.setItem("drmbot-welcome", "1");
         if (user?.id) sessionStorage.setItem("userId", user.id);
         if (user?.fullName) sessionStorage.setItem("userName", user.fullName);
         if (user?.role) sessionStorage.setItem("userRole", user.role);

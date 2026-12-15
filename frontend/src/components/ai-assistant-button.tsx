@@ -27,6 +27,14 @@ const FIRST_GREET_MS = 12_000;
 const BUBBLE_MS = 7_000;
 const NUDGE_BUBBLE_MS = 10_000;
 const NUDGE_REFRESH_MS = 120_000;
+const WELCOME_KEY = "drmbot-welcome"; // set by the login page, once per login
+const WELCOME_BUBBLE_MS = 5_000;
+const WELCOME_STEP_MS = 8_000; // each pending item after the welcome
+const WELCOME_WAIT_MS = 15_000; // longest wait for the reminders to load
+
+/** App logout dispatches this; the robot acks it and says goodbye, logout waits DRMBOT_FAREWELL_MS. */
+export const DRMBOT_FAREWELL_EVENT = "drmbot:farewell";
+export const DRMBOT_FAREWELL_MS = 2_200;
 
 /** Personal "needs your attention" items from GET /api/assistant/nudges. */
 type Nudge = { key: string; text: string; url: string; count: number; priority: number };
@@ -169,7 +177,7 @@ export function AIAssistantButton({ userName, userRole, authed = true }: { userN
   const firstName = (userName || "").trim().split(/\s+/)[0] || "";
 
   // What this user should be reminded about (tasks, meetings, approvals...).
-  const { data: nudges = [] } = useQuery({
+  const { data: nudges = [], isFetched: nudgesLoaded } = useQuery({
     queryKey: ["assistant-nudges", userRole || ""],
     queryFn: fetchNudges,
     refetchInterval: NUDGE_REFRESH_MS,
@@ -182,6 +190,14 @@ export function AIAssistantButton({ userName, userRole, authed = true }: { userN
   nudgesRef.current = nudges;
   const nudgeIdx = useRef(0);
   const prevCounts = useRef<Record<string, number> | null>(null);
+  const nudgesLoadedRef = useRef(nudgesLoaded);
+  nudgesLoadedRef.current = nudgesLoaded;
+  // True while the after-login welcome runs, so the regular greeting waits.
+  const welcoming = useRef(false);
+  const isOpenRef = useRef(isOpen);
+  isOpenRef.current = isOpen;
+  const hoveredRef = useRef(hovered);
+  hoveredRef.current = hovered;
 
   useEffect(() => {
     const onResize = () => setPos((p) => clampPos(p));
@@ -214,17 +230,74 @@ export function AIAssistantButton({ userName, userRole, authed = true }: { userN
     clearTimeout(hideTimer.current);
     hideTimer.current = setTimeout(() => { setWaving(false); setBubble(null); }, ms);
   }, [speak]);
-  // Logout / unmount: stop any pending bubble and speech right away.
+  // Logout / unmount: stop any pending bubble right away; the goodbye may still be speaking.
+  const sayingGoodbye = useRef(false);
   useEffect(() => () => {
     clearTimeout(hideTimer.current);
+    if (sayingGoodbye.current) return;
     try { window.speechSynthesis?.cancel(); } catch { /* ignore */ }
+  }, []);
+
+  // Logout: say "Allah Hafiz" (the app waits DRMBOT_FAREWELL_MS before logging out).
+  useEffect(() => {
+    const onFarewell = (e: Event) => {
+      const detail = (e as CustomEvent<{ ack: boolean }>).detail;
+      if (detail) detail.ack = true;
+      welcoming.current = false;
+      sayingGoodbye.current = true;
+      setIsOpen(false);
+      say({ text: `Allah Hafiz${firstName ? ` ${firstName}` : ""}! Take care, see you soon.` }, DRMBOT_FAREWELL_MS + 1_000);
+    };
+    window.addEventListener(DRMBOT_FAREWELL_EVENT, onFarewell);
+    return () => window.removeEventListener(DRMBOT_FAREWELL_EVENT, onFarewell);
+  }, [firstName, say]);
+
+  // After a login: welcome the user, then go through the pending items one by one.
+  // Waits while the user hovers the bubble; stops when the assistant opens.
+  useEffect(() => {
+    let fresh = false;
+    try {
+      fresh = sessionStorage.getItem(WELCOME_KEY) === "1";
+      sessionStorage.removeItem(WELCOME_KEY);
+    } catch { /* storage unavailable */ }
+    if (!fresh) return;
+    welcoming.current = true;
+    let t: ReturnType<typeof setTimeout>;
+    let stopped = false;
+    const startedAt = Date.now();
+    const later = (fn: () => void, ms: number) => { t = setTimeout(fn, ms); };
+    const step = (i: number) => {
+      if (stopped || !welcoming.current) return;
+      if (isOpenRef.current) { welcoming.current = false; return; }
+      if (hoveredRef.current || document.hidden) { later(() => step(i), 1_000); return; }
+      const list = nudgesRef.current;
+      if (i === 0) {
+        if (!nudgesLoadedRef.current && Date.now() - startedAt < WELCOME_WAIT_MS) { later(() => step(0), 500); return; }
+        const total = list.length;
+        const tail = total === 0
+          ? " You have nothing pending right now. Have a great day!"
+          : ` You have ${total} pending ${total === 1 ? "item" : "items"}, let me remind you.`;
+        say({ text: `Assalam-o-Alaikum${firstName ? ` ${firstName}` : ""}! Welcome to DRM.${tail}` }, WELCOME_BUBBLE_MS + 2_000);
+        if (total === 0) { welcoming.current = false; return; }
+        later(() => step(1), WELCOME_BUBBLE_MS + 2_000);
+        return;
+      }
+      const n = list[i - 1];
+      if (!n) { welcoming.current = false; nudgeIdx.current = list.length; return; }
+      say({ text: n.text, url: n.url }, WELCOME_STEP_MS);
+      later(() => step(i + 1), WELCOME_STEP_MS + 600);
+    };
+    later(() => step(0), 1_200);
+    return () => { stopped = true; clearTimeout(t); welcoming.current = false; };
+    // runs once per mount (= once per login)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Wave once a minute: go through this user's reminders one by one, and after
   // the last one just offer help; with nothing pending it only offers help.
   useEffect(() => {
     const greet = () => {
-      if (busy.current || document.hidden) return;
+      if (busy.current || document.hidden || welcoming.current) return;
       const list = nudgesRef.current;
       const hi = `Hi${firstName ? ` ${firstName}` : ""}!`;
       const i = nudgeIdx.current;
@@ -249,7 +322,7 @@ export function AIAssistantButton({ userName, userRole, authed = true }: { userN
     prevCounts.current = counts;
     if (!prev) return; // first load: the regular greeting covers it
     const fresh = nudges.find((n) => n.count > (prev[n.key] ?? 0));
-    if (fresh && !busy.current && !document.hidden) {
+    if (fresh && !busy.current && !document.hidden && !welcoming.current) {
       say({ text: `${firstName ? `${firstName}, ` : ""}${fresh.text}`, url: fresh.url }, NUDGE_BUBBLE_MS);
     }
   }, [nudges, firstName, say]);
@@ -268,7 +341,7 @@ export function AIAssistantButton({ userName, userRole, authed = true }: { userN
     let stop: ReturnType<typeof setTimeout>;
     const schedule = () => {
       t = setTimeout(() => {
-        if (!busy.current && !document.hidden) {
+        if (!busy.current && !document.hidden && !welcoming.current && !sayingGoodbye.current) {
           const to = nextSpot(posRef.current);
           setFacingLeft(to.x < posRef.current.x);
           setBubble(null);
