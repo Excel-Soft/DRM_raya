@@ -20,7 +20,7 @@ import {
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequestJson } from "@/lib/queryClient";
-import { assertAllTaskLinksUnique, validateUniqueTaskLinks } from "@/lib/task-link-utils";
+import { assertAllTaskLinksUnique, normalizeTaskLinkKey } from "@/lib/task-link-utils";
 import { roleCanExecutePmsTasks, roleCanAssignPmsTasks } from "@/lib/pms-task-permissions";
 
 // Same "links inside task.notes" parsing already used inline in the Working
@@ -814,7 +814,7 @@ export default function PmsStatus() {
                                         <TableHead className="text-[12px] font-bold text-[#212529] px-6 py-4 text-center dark:text-zinc-100">Task</TableHead>
                                         <TableHead className="text-[12px] font-bold text-[#212529] px-6 py-4 text-center dark:text-zinc-100">Time</TableHead>
                                         <TableHead className="text-[12px] font-bold text-[#212529] px-6 py-4 text-center dark:text-zinc-100">Assign Time</TableHead>
-                                        <TableHead className="text-[12px] font-bold text-[#212529] px-6 py-4 text-center dark:text-zinc-100">Details</TableHead>
+                                        <TableHead className="text-[12px] font-bold text-[#212529] px-6 py-4 text-center dark:text-zinc-100">Upload Links / Files</TableHead>
                                         <TableHead className="text-[12px] font-bold text-[#212529] px-6 py-4 text-center dark:text-zinc-100">Status</TableHead>
                                         <TableHead className="text-[12px] font-bold text-[#212529] px-6 py-4 text-center last:rounded-r dark:text-zinc-100">Action</TableHead>
                                     </TableRow>
@@ -1287,19 +1287,55 @@ function AddLinksModal({ task, onClose }: { task: any; onClose: () => void }) {
             const existingForCheck = submittedLinks.map((f) =>
                 (editDrafts[f.id] ?? f.description ?? "").trim(),
             ).filter(Boolean);
-            const dupMsg = validateUniqueTaskLinks(validLinks, existingForCheck);
-            if (dupMsg) throw new Error(dupMsg);
-            for (const link of validLinks) {
-                const form = new FormData();
-                form.append("description", link);
-                await apiRequestJson("POST", `/api/tasks/${taskId}/files`, form);
+            // A link that is already saved on this task (e.g. from an earlier attempt that
+            // stopped half-way) is skipped quietly instead of blocking the whole batch —
+            // before, one saved link made every re-send fail as a "duplicate".
+            // Saved list is newest-first; Sr no of a saved link = its position oldest-first.
+            const existingPos = new Map<string, number>();
+            existingForCheck.forEach((l, i) => existingPos.set(normalizeTaskLinkKey(l), existingForCheck.length - i));
+            const toSend = validLinks.filter((l) => !existingPos.has(normalizeTaskLinkKey(l)));
+            const skippedInfo = validLinks
+                .map((l, i) => ({ box: i + 1, pos: existingPos.get(normalizeTaskLinkKey(l)) }))
+                .filter((x) => x.pos !== undefined)
+                .map((x) => `box ${x.box} = saved link #${x.pos}`);
+            const skipped = skippedInfo.length;
+            // No browser-side "duplicate" blocking any more: the server is the single judge
+            // (same rule, same task only) and its answer is shown per link below.
+            // Send one by one and keep going; whatever fails stays in the boxes to re-send.
+            const failed: string[] = [];
+            let firstError = "";
+            let saved = 0;
+            for (const link of toSend) {
+                try {
+                    const form = new FormData();
+                    form.append("description", link);
+                    await apiRequestJson("POST", `/api/tasks/${taskId}/files`, form);
+                    saved++;
+                } catch (e: any) {
+                    failed.push(link);
+                    if (!firstError) firstError = `${e?.message || "Request failed"} → ${link.slice(0, 80)}`;
+                }
             }
+            return { saved, failed, skipped, skippedInfo, firstError };
         },
-        onSuccess: () => {
+        onSuccess: ({ saved, failed, skipped, skippedInfo, firstError }) => {
             queryClient.invalidateQueries({ queryKey: [`/api/tasks/${taskId}/files`] });
             queryClient.invalidateQueries({ queryKey: ["project-tasks-direct"] });
-            setLinks([""]);
-            toast({ title: "Sent", description: "Your links were submitted." });
+            setLinks(failed.length ? failed : [""]);
+            const extra = skipped
+                ? ` ${skipped} link(s) were already saved on this task, so not added again (${skippedInfo.join(", ")}).`
+                : "";
+            if (failed.length) {
+                toast({
+                    title: `${saved} link(s) saved, ${failed.length} not saved`,
+                    description: `${firstError}. The unsaved links are still in the boxes — press Send Links again.${extra}`,
+                    variant: "destructive",
+                });
+            } else if (saved === 0 && skipped > 0) {
+                toast({ title: "Already saved", description: extra.trim(), variant: "destructive" });
+            } else {
+                toast({ title: "Sent", description: `${saved} link(s) submitted.${extra}` });
+            }
         },
         onError: (err: any) => {
             toast({ title: err?.message || "Failed to send links", variant: "destructive" });
@@ -1436,17 +1472,21 @@ function AddLinksModal({ task, onClose }: { task: any; onClose: () => void }) {
                             <label className="text-[13px] font-bold text-gray-600 dark:text-zinc-300">Add Link(s)</label>
                             <div className="space-y-2">
                                 {links.map((link, idx) => (
-                                    <Input
-                                        key={idx}
-                                        value={link}
-                                        placeholder="https://..."
-                                        onChange={(e) => {
-                                            const next = [...links];
-                                            next[idx] = e.target.value;
-                                            setLinks(next);
-                                        }}
-                                        className="h-10 text-[13px] border-gray-200 dark:border-zinc-800"
-                                    />
+                                    <div key={idx} className="flex items-center gap-2">
+                                        <span className="w-8 shrink-0 text-right text-[13px] font-bold text-gray-500 dark:text-zinc-400">
+                                            {idx + 1}.
+                                        </span>
+                                        <Input
+                                            value={link}
+                                            placeholder="https://..."
+                                            onChange={(e) => {
+                                                const next = [...links];
+                                                next[idx] = e.target.value;
+                                                setLinks(next);
+                                            }}
+                                            className="h-10 text-[13px] border-gray-200 dark:border-zinc-800"
+                                        />
+                                    </div>
                                 ))}
                             </div>
                             <div className="flex gap-2">
