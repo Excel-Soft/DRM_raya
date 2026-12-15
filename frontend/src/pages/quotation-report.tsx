@@ -198,7 +198,7 @@ export default function QuotationReport() {
           </div>
 
           <div className="mb-3 max-w-[260px]">
-            <Input placeholder="Search company or Quotation ID (6578, LEG-006578, QUO-00012)..." value={search} onChange={(e) => { setSearch(e.target.value); setPage(1); }} />
+            <Input placeholder="Search company or Quotation ID (10095, LEG-006578)..." value={search} onChange={(e) => { setSearch(e.target.value); setPage(1); }} />
           </div>
 
           <div className="overflow-x-auto">
