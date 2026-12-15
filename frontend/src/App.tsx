@@ -769,7 +769,11 @@ function AppContent() {
             <SidebarProvider style={style as React.CSSProperties}>
               {renderBody()}
             </SidebarProvider>
-            <AIAssistantButton />
+            {authStatus === "authed" && !isAuthRoute && (
+              // Only for a signed-in user; unmounting on logout drops its chat,
+              // reminders and speech. Keyed by user so a new login starts fresh.
+              <AIAssistantButton key={sessionStorage.getItem("userId") || userName} userName={userName} userRole={userRole} />
+            )}
             {authStatus === "authed" && <TicketAssignmentPopup />}
             {authStatus === "authed" && <TicketReviewPopup />}
             {authStatus === "authed" && <PenaltyAcknowledgementPopup />}
