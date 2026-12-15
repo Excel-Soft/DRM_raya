@@ -852,7 +852,7 @@ export function registerGmPoolRoutes(app: Express) {
           -- Pay Date: old-DRM entries carry it in webxl_verify_gm.pay_date (no gm_entries column)
           (select nullif(nullif(btrim(lv.pay_date), ''), '0000-00-00 00:00:00')
              from migration_meta.migration_legacy_ids lm
-             join legacy_archive.webxl_verify_gm lv
+             join drm.webxl_verify_gm_effective lv
                on lv._source_table = 'webxl_verify_gm' and lv._legacy_pk = lm.legacy_id -- indexed
             where lm.modern_table = 'gm_entries' and lm.modern_id = gm_entries.id::text
               and lm.entity_type = 'gm_entry' and lm.legacy_table = 'webxl_verify_gm'
@@ -862,7 +862,7 @@ export function registerGmPoolRoutes(app: Express) {
           -- acc_pay_status (shows "Yes"/"Pending"), so it is not used for display.
           (select nullif(btrim(lv.status), '')
              from migration_meta.migration_legacy_ids lm
-             join legacy_archive.webxl_verify_gm lv
+             join drm.webxl_verify_gm_effective lv
                on lv._source_table = 'webxl_verify_gm' and lv._legacy_pk = lm.legacy_id
             where lm.modern_table = 'gm_entries' and lm.modern_id = gm_entries.id::text
               and lm.entity_type = 'gm_entry' and lm.legacy_table = 'webxl_verify_gm'
@@ -2324,6 +2324,27 @@ export function registerGmPoolRoutes(app: Express) {
             error: "GM entry not found or not awaiting Super HOD review (approval or update request)",
           });
         }
+        // GM copied from the old DRM: lists read the read-only archive row, so the corrected
+        // values also go to drm.legacy_gm_value_overrides (drm.webxl_verify_gm_effective).
+        const legacyOverride: Record<string, unknown> = {
+          price: updates.orderDollar, customer_dollars: updates.customerDollar, dollar_rate: updates.dollarRate,
+          amount: updates.pkr, package: updates.package, member_id: updates.memberId, order_id: updates.orderId,
+          discount: updates.abDiscount, extra_discount: updates.extraDiscount,
+          extra_pkr_discount: updates.extraPkrDiscount, ceo_extra_discout: updates.extraDiscountHod,
+        };
+        const ovCols = Object.keys(legacyOverride).filter((k) => legacyOverride[k] !== undefined && legacyOverride[k] !== null);
+        if (ovCols.length) {
+          await client.query(
+            `INSERT INTO drm.legacy_gm_value_overrides (legacy_id, gm_entry_id, ${ovCols.join(", ")}, note, updated_by)
+             SELECT l.legacy_id, $1::text::uuid, ${ovCols.map((_, i) => `$${i + 3}::text`).join(", ")}, 'Super HOD update', CASE WHEN $2::text ~* '^[0-9a-f]{8}-[0-9a-f]{4}-' THEN $2::text::uuid END
+               FROM migration_meta.migration_legacy_ids l
+              WHERE l.modern_table = 'gm_entries' AND l.legacy_table = 'webxl_verify_gm' AND l.modern_id = $1::text
+             ON CONFLICT (legacy_id) DO UPDATE SET
+               ${ovCols.map((c) => `${c} = EXCLUDED.${c}`).join(", ")},
+               gm_entry_id = EXCLUDED.gm_entry_id, note = EXCLUDED.note, updated_by = EXCLUDED.updated_by, updated_at = now()`,
+            [String(id), req.user.userId, ...ovCols.map((k) => String(legacyOverride[k]))],
+          );
+        }
         for (const r of receipts) {
           const upd = await client.query(
             `UPDATE drm.gm_partial_receipts
@@ -2719,10 +2740,10 @@ export function registerGmPoolRoutes(app: Express) {
              WHERE coalesce(p.is_deleted, false) = false
                AND (p.gm_id = $1::text OR p.invoice_id IN (SELECT ppi.id FROM drm.product_posting_invoices ppi WHERE ppi.gm_id = $1::text)))::int AS projects,
            (SELECT string_agg(coalesce(q.company, 'Quotation'), ', ') FROM drm.quotations q
-             WHERE q.converted_gm_id = $1::text OR q.id = (SELECT quotation_id FROM drm.gm_entries WHERE id = $1)
+             WHERE q.converted_gm_id = $1::text OR q.id = (SELECT quotation_id FROM drm.gm_entries WHERE id = $1::text::uuid)
                 OR q.id::text IN (
                  SELECT mq.modern_id FROM migration_meta.migration_legacy_ids mg
-                   JOIN legacy_archive.webxl_verify_gm v ON v._source_table = 'webxl_verify_gm' AND v._legacy_pk = mg.legacy_id
+                   JOIN drm.webxl_verify_gm_effective v ON v._source_table = 'webxl_verify_gm' AND v._legacy_pk = mg.legacy_id
                    JOIN migration_meta.migration_legacy_ids mq ON mq.modern_table = 'quotations' AND mq.legacy_id = btrim(v.used_quo_id::text)
                   WHERE mg.modern_table = 'gm_entries' AND mg.modern_id = $1::text)) AS quotations`,
         [id]
@@ -2821,11 +2842,11 @@ export function registerGmPoolRoutes(app: Express) {
                 hod_status = NULL, hod_reviewed_by = NULL, hod_reviewed_at = NULL,
                 hod_comment = $2, confirmed_at = coalesce(confirmed_at, NOW()), updated_at = NOW()
           WHERE q.converted_gm_id = $1::text
-             OR ((q.id = (SELECT quotation_id FROM drm.gm_entries WHERE id = $1)
+             OR ((q.id = (SELECT quotation_id FROM drm.gm_entries WHERE id = $1::text::uuid)
                   -- old-DRM GM: its quotation is webxl_verify_gm.used_quo_id
                   OR q.id::text IN (
                        SELECT mq.modern_id FROM migration_meta.migration_legacy_ids mg
-                         JOIN legacy_archive.webxl_verify_gm v ON v._source_table = 'webxl_verify_gm' AND v._legacy_pk = mg.legacy_id
+                         JOIN drm.webxl_verify_gm_effective v ON v._source_table = 'webxl_verify_gm' AND v._legacy_pk = mg.legacy_id
                          JOIN migration_meta.migration_legacy_ids mq ON mq.modern_table = 'quotations' AND mq.legacy_id = btrim(v.used_quo_id::text)
                         WHERE mg.modern_table = 'gm_entries' AND mg.modern_id = $1::text))
                  AND q.converted_gm_id IS NULL AND q.converted_invoice_id IS NULL)

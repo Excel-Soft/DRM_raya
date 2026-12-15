@@ -120,6 +120,8 @@ const fallbackPackages: GmPackage[] = [
 function normalizeQuotationPackageLabel(label: string): string {
   return label
     .replace(/\s+with price label.*$/i, "")
+    .replace(/[-\u2010-\u2015_]+/g, " ")
+    .replace(/\s+/g, " ")
     .replace(/\s+package\s*$/i, "")
     .trim()
     .toLowerCase();
@@ -137,12 +139,12 @@ function matchGmPackageFromQuotationItem(
   const rawDetail = String(item.detail || "").trim();
   const normalized = normalizeQuotationPackageLabel(rawDetail);
   if (normalized) {
-    const exact = packages.find((p) => p.name.toLowerCase() === normalized);
+    const exact = packages.find((p) => normalizeQuotationPackageLabel(p.name) === normalized);
     if (exact) return exact;
     const byNameLen = [...packages].sort((a, b) => b.name.length - a.name.length);
     for (const pkg of byNameLen) {
-      const pn = pkg.name.toLowerCase();
-      if (normalized === pn || normalized.startsWith(`${pn} `) || normalized.startsWith(`${pn}-`)) {
+      const pn = normalizeQuotationPackageLabel(pkg.name);
+      if (normalized === pn || normalized.startsWith(`${pn} `)) {
         return pkg;
       }
     }
@@ -711,6 +713,9 @@ export default function GmPoolAddGm() {
   }, [companyProfile, editRow, packages, rcRenewalFlow, activeQuotationId]);
 
   const quotationPrefillApplied = useRef<string | null>(null);
+  // Catalog packages without a fixed price (e.g. DigiSME, price 0) take the
+  // approved quotation's line price instead.
+  const [quotationLinePrice, setQuotationLinePrice] = useState(0);
 
   useEffect(() => {
     if (!activeQuotationId || !linkedQuotation?.data?.quotation || packages.length === 0) return;
@@ -749,6 +754,7 @@ export default function GmPoolAddGm() {
         : Number(q.dollarRate) || 0;
 
     quotationPrefillApplied.current = activeQuotationId;
+    setQuotationLinePrice(unitPrice > 0 ? unitPrice : 0);
     setForm((prev) => ({
       ...prev,
       packageId: matchedPackage?.id ?? prev.packageId,
@@ -762,12 +768,16 @@ export default function GmPoolAddGm() {
 
   useEffect(() => {
     quotationPrefillApplied.current = null;
+    setQuotationLinePrice(0);
   }, [activeQuotationId]);
 
-  const selectedPackage = useMemo(
-    () => packages.find((pkg) => pkg.id === form.packageId),
-    [packages, form.packageId],
-  );
+  const selectedPackage = useMemo(() => {
+    const pkg = packages.find((p) => p.id === form.packageId);
+    if (pkg && !(pkg.orderDollar || pkg.priceUsd) && quotationLinePrice > 0) {
+      return { ...pkg, priceUsd: quotationLinePrice, orderDollar: quotationLinePrice };
+    }
+    return pkg;
+  }, [packages, form.packageId, quotationLinePrice]);
 
   const numericValues = useMemo(() => {
     const pkrAmountNum = Number(form.pkrAmount) || 0;
@@ -1160,7 +1170,14 @@ export default function GmPoolAddGm() {
         headers: { "Content-Type": "application/json", ...getAuthHeader() },
         credentials: "include",
       });
-      if (!res.ok) throw new Error((await res.json()).error || "Failed to delete");
+      if (!res.ok) {
+        const body: any = await res.json().catch(() => ({}));
+        const e = body?.error;
+        // Permission middleware sends error as an object ({ message, ... }), routes as a string.
+        const msg = typeof e === "string" ? e : e?.message || body?.message
+          || (res.status === 403 ? "You don't have permission to delete this GM in your current role." : "");
+        throw new Error(msg || "Failed to delete");
+      }
       return res.json();
     },
     onSuccess: (data: any) => {
