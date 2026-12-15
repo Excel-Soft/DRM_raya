@@ -380,8 +380,16 @@ export function TopBar({
 
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button variant="ghost" size="icon" data-testid="button-user-menu">
-              <User className="w-5 h-5" />
+            <Button
+              variant="ghost"
+              data-testid="button-user-menu"
+              title={userName || "Account"}
+              className="h-9 gap-2 px-2 sm:px-3"
+            >
+              <User className="w-5 h-5 shrink-0" />
+              {userName && (
+                <span className="hidden sm:inline max-w-[160px] truncate text-sm font-semibold">{userName}</span>
+              )}
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-48">
