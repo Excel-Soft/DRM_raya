@@ -14,6 +14,25 @@ import { CalendarClock, ChevronDown, ChevronUp, Lock, Upload as UploadIcon } fro
 export type FollowupSubserviceOption = { id: string; code: string; name: string };
 export type FollowupServiceOption = { id: string; code: string; name: string; subServices?: FollowupSubserviceOption[] };
 
+/**
+ * What the backend (/api/sales/followups) would reject for one filled-in sub-service:
+ * Purpose, Grade, Method and Comment are all required, and talk time must be a
+ * whole number of minutes between 1 and 600. Returned as readable field names so
+ * the rep sees exactly what to fill instead of "Invalid follow-up request".
+ */
+export function followupDetailProblems(detail: Partial<SubserviceDetail>): string[] {
+  const out: string[] = [];
+  if (!String(detail.purpose ?? "").trim()) out.push("Purpose");
+  if (!String(detail.grade ?? "").trim()) out.push("Grade");
+  if (!String(detail.method ?? "").trim()) out.push("Method");
+  if (!String(detail.comment ?? "").trim()) out.push("Comment");
+  const tt = detail.talkTimeMinutes;
+  if (detail.method && tt != null && (!Number.isFinite(Number(tt)) || Math.round(Number(tt)) < 1 || Math.round(Number(tt)) > 600)) {
+    out.push("Talk time (1-600 minutes)");
+  }
+  return out;
+}
+
 export type SubserviceDetail = {
   purpose?: string;
   grade?: string;
@@ -220,7 +239,7 @@ export function FollowCustomerServicesPanel({
                     return (
                       <div
                         key={sub.id}
-                        title={lock ? "Locked — another user is working on this service (60 days)" : undefined}
+                        title={lock ? `Locked — ${lock.lockedByName || "another user"} is working on this service (60 days)` : undefined}
                         className={`relative border rounded-md px-4 py-3 transition-all duration-200 ${
                           lock
                             ? "bg-slate-50 border-slate-200 opacity-60 dark:bg-zinc-900/40"
@@ -240,7 +259,7 @@ export function FollowCustomerServicesPanel({
                               <span className="font-medium whitespace-nowrap subServiceName">{sub.name}</span>
                               {lock && (
                                 <span className="inline-flex items-center gap-1 text-[11px] font-normal text-amber-600 dark:text-amber-500">
-                                  <Lock className="h-3 w-3" /> Locked
+                                  <Lock className="h-3 w-3" /> Locked{lock.lockedByName && lock.lockedByName !== "another user" ? ` — followed up by ${lock.lockedByName}` : ""}
                                 </span>
                               )}
                             </label>

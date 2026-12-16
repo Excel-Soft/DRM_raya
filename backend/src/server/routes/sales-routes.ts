@@ -321,6 +321,24 @@ type LeadPoolListResponse = {
   pageSize: number;
 };
 
+// A 400 used to say only "Invalid follow-up request", so reps could not tell what to fix.
+// Name the field (and the sub-service it belongs to) for each problem instead.
+function followupZodMessage(error: z.ZodError, body: any): string {
+  const details: any[] = body?.subServiceDetails ?? body?.sub_service_details ?? [];
+  const parts = error.errors.slice(0, 5).map((i) => {
+    const field = String(i.path[i.path.length - 1] ?? "");
+    if (i.path[0] === "subServiceDetails" && typeof i.path[1] === "number") {
+      const d = details[i.path[1]] || {};
+      const label = d.subServiceCode || d.serviceCode || `service ${i.path[1] + 1}`;
+      if (field === "talkTimeMinutes") return `${label}: talk time must be 1-600 minutes`;
+      return `${label}: ${i.message.includes("required") ? i.message : `${field} is invalid`}`;
+    }
+    if (field === "nextDate") return "Next date is invalid";
+    return `${field || "request"}: ${i.message}`;
+  });
+  return `Invalid follow-up request — ${parts.join("; ")}`;
+}
+
 const followUpCreateSchema = z.object({
   customerId: z.string().uuid("customer_id must be a valid uuid"),
   services: z.array(z.string().trim().min(1)).optional(),
@@ -591,7 +609,7 @@ async function buildLeadPoolSummary(userId: string, roleId?: string): Promise<Le
       0::int as email,
       0::int as sms,
       0::int as instagram,
-      count(*) filter (where pool_type = 'Private' OR pool_type = 'GMBV')::int as private_pool,
+      count(*) filter (where pool_type = 'Private' OR pool_type = 'GMBV'${orgWide ? "" : " OR pool_type = 'Service'"})::int as private_pool,
       count(*) filter (where pool_type = 'Service')::int as service_pool,
       count(*) filter (where pool_type = 'GMBV')::int as gmbv_pool,
       count(*) filter (where pool_type = 'Public')::int as public_pool,
@@ -669,7 +687,7 @@ async function buildLeadPoolList(
         appendServicePrivatePoolScope(conditions, addParam, userId);
         break;
       }
-      conditions.push("(c.pool_type = 'Private' OR c.pool_type = 'GMBV')");
+      conditions.push(orgWide ? "(c.pool_type = 'Private' OR c.pool_type = 'GMBV')" : "(c.pool_type IN ('Private', 'GMBV', 'Service'))"); // own Service-pool companies too (user decision 2026-12-16)
       if (!orgWide) {
         appendLeadPoolSelfOwnerScope(conditions, addParam, userId);
       }
@@ -3103,7 +3121,7 @@ export function registerSalesRoutes(app: Express) {
             appendServicePrivatePoolScope(conditions, addParam, req.user.userId);
             break;
           }
-          conditions.push("(c.pool_type = 'Private' OR c.pool_type = 'GMBV')");
+          conditions.push(orgWide ? "(c.pool_type = 'Private' OR c.pool_type = 'GMBV')" : "(c.pool_type IN ('Private', 'GMBV', 'Service'))"); // own Service-pool companies too (user decision 2026-12-16)
           if (!orgWide) {
             appendLeadPoolSelfOwnerScope(conditions, addParam, req.user.userId);
           }
@@ -3247,7 +3265,7 @@ export function registerSalesRoutes(app: Express) {
       switch (poolParam) {
         case "private":
           if (ownServiceLines) break;
-          conditions.push("(c.pool_type = 'Private' OR c.pool_type = 'GMBV')");
+          conditions.push(orgWide ? "(c.pool_type = 'Private' OR c.pool_type = 'GMBV')" : "(c.pool_type IN ('Private', 'GMBV', 'Service'))"); // own Service-pool companies too (user decision 2026-12-16)
           if (!orgWide) {
             appendLeadPoolSelfOwnerScope(conditions, addParam, req.user.userId);
           }
@@ -3269,7 +3287,7 @@ export function registerSalesRoutes(app: Express) {
           conditions.push("c.pool_type = 'Public'");
           break;
         default:
-          conditions.push("(c.pool_type = 'Private' OR c.pool_type = 'GMBV')");
+          conditions.push(orgWide ? "(c.pool_type = 'Private' OR c.pool_type = 'GMBV')" : "(c.pool_type IN ('Private', 'GMBV', 'Service'))"); // own Service-pool companies too (user decision 2026-12-16)
           if (!orgWide) {
             appendLeadPoolSelfOwnerScope(conditions, addParam, req.user.userId);
           }
@@ -4169,7 +4187,7 @@ export function registerSalesRoutes(app: Express) {
       }
     } catch (error) {
       if (error instanceof z.ZodError) {
-        return res.status(400).json({ error: "Invalid follow-up request", details: error.errors });
+        return res.status(400).json({ error: followupZodMessage(error, req.body), details: error.errors });
       }
       console.error("Error updating followup", error);
       res.status(500).json({ error: "Failed to update followup" });
@@ -4384,8 +4402,8 @@ export function registerSalesRoutes(app: Express) {
             lockedSubIds.add(id);
             lockedDetails.push({
               subServiceId: id,
-              name: meta?.name || id,
-              reason: "locked — another user is working on this service (60 days)",
+              name: `${meta?.name || id}${lock.userName ? ` (followed up by ${lock.userName})` : ""}`,
+              reason: `locked — ${lock.userName || "another user"} is working on this service (60 days)`,
             });
           }
         }
@@ -4530,7 +4548,7 @@ export function registerSalesRoutes(app: Express) {
       }
     } catch (error) {
       if (error instanceof z.ZodError) {
-        return res.status(400).json({ error: "Invalid follow-up request", details: error.errors });
+        return res.status(400).json({ error: followupZodMessage(error, req.body), details: error.errors });
       }
       if (error instanceof ApiError) return sendError(res, error);
       console.error("Error creating followup", error);
@@ -4560,7 +4578,7 @@ export function registerSalesRoutes(app: Express) {
           .map((x) => ({
             subServiceId: x.id,
             lockedByUserId: x.lock!.userId,
-            lockedByName: "another user",
+            lockedByName: x.lock!.userName || "another user",
             lockedUntil: x.lock!.until.toISOString(),
           })),
       });

@@ -12,6 +12,8 @@ import { normalizeRole, isManagerialRole } from "../utils/role-utils";
 import { DEPARTMENT_TEAM_ROLES, listDepartmentTeamIds } from "../middleware/penalty-permission";
 import { taskStatusHistoryRepository } from "../repositories/task-status-history.repository";
 import { notifyTaskAssignee } from "../utils/task-notifications";
+import { taskTimeLogsRepository } from "../repositories/task-time-logs.repository";
+import { getAssignedSeconds } from "./task-execution-routes";
 
 /** Start of the report period: today, this week (Monday) or this month. */
 function periodStart(period: string): Date {
@@ -256,7 +258,10 @@ export function registerDdTeamDailyReportRoutes(app: Express) {
         return res.status(403).json({ error: "That person is not in your team." });
       }
       const { rows } = await pool.query(
-        `SELECT id, title, status, assigned_to_user_id, project_id, timer_started_at FROM drm.tasks
+        `SELECT id, title, status, assigned_to_user_id, project_id, timer_started_at,
+                notes, due_date, created_at, remaining_seconds,
+                extract(epoch from (now() - timer_started_at))::int AS elapsed_seconds
+           FROM drm.tasks
           WHERE id::text = $1 AND coalesce(is_deleted, false) = false`,
         [req.params.id],
       );
@@ -265,8 +270,30 @@ export function registerDdTeamDailyReportRoutes(app: Express) {
       if (["READY_FOR_QA", "Completed"].includes(task.status)) {
         return res.status(400).json({ error: "This task is already submitted / completed." });
       }
-      if (task.timer_started_at) return res.status(400).json({ error: "The executive's timer is running — stop it first." });
       if (String(task.assigned_to_user_id) === assigneeId) return res.json({ success: true });
+
+      // Executive's timer still running (often they just closed the tab): stop it the same
+      // way the executive's own Stop does — log the time so far to them and keep the
+      // remaining budget — then move. The new person starts their own timer.
+      let stoppedMinutes: number | null = null;
+      if (task.timer_started_at) {
+        const elapsedSeconds = Math.max(0, Number(task.elapsed_seconds) || 0);
+        stoppedMinutes = Math.round(elapsedSeconds / 60);
+        if (task.assigned_to_user_id) {
+          await taskTimeLogsRepository.create({
+            taskId: task.id,
+            userId: task.assigned_to_user_id,
+            timeSpentMinutes: stoppedMinutes,
+            timeSpentSeconds: elapsedSeconds,
+            logDate: new Date(task.timer_started_at),
+          } as any);
+        }
+        const baseline = task.remaining_seconds ?? getAssignedSeconds(task);
+        await pool.query(
+          `UPDATE drm.tasks SET timer_started_at = NULL, remaining_seconds = $2, updated_at = now() WHERE id = $1`,
+          [task.id, Math.max(0, baseline - elapsedSeconds)],
+        );
+      }
 
       await pool.query(`UPDATE drm.tasks SET assigned_to_user_id = $2, updated_at = now() WHERE id = $1`, [task.id, assigneeId]);
       const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
@@ -275,7 +302,10 @@ export function registerDdTeamDailyReportRoutes(app: Express) {
         userId: (req.user as any).userId,
         fromStatus: task.status,
         toStatus: task.status,
-        notes: JSON.stringify({ reason: reason || "Task moved by manager", moved: true, from: task.assigned_to_user_id, to: assigneeId }),
+        notes: JSON.stringify({
+          reason: reason || "Task moved by manager", moved: true, from: task.assigned_to_user_id, to: assigneeId,
+          ...(stoppedMinutes !== null ? { timerStoppedMinutes: stoppedMinutes } : {}),
+        }),
       } as any);
       try {
         await notifyTaskAssignee({

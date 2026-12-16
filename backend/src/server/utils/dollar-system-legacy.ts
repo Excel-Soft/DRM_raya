@@ -32,8 +32,15 @@ export const LEGACY_PARTIAL_GM_NOT_FULLY_PAID = `v.id::text NOT IN (
    AND m_ab.legacy_table = 'webxl_verify_gm'
   JOIN drm.webxl_verify_gm_effective v_ab ON v_ab.id::text = m_ab.legacy_id
  WHERE ap_ab.gm_entry_id IS NOT NULL AND coalesce(ap_ab.is_deleted, false) = false
- GROUP BY m_ab.legacy_id, v_ab.price
- HAVING sum(ap_ab.amount_usd) >= ${NUM("v_ab.price")} - 0.01)`;
+ GROUP BY m_ab.legacy_id, m_ab.modern_id, v_ab.price
+ -- Paid off = AB payments made in the new app + installments the customer paid to
+ -- Alibaba directly ("Customer Paid": nothing for us to pay) cover the order price.
+ HAVING sum(ap_ab.amount_usd)
+        + (SELECT coalesce(sum(r_cp.amount_usd), 0) FROM drm.gm_partial_receipts r_cp
+            WHERE r_cp.gm_id = m_ab.modern_id AND r_cp.method = 'Customer Paid'
+              AND NOT EXISTS (SELECT 1 FROM drm.ab_payments ap_cp
+                               WHERE ap_cp.partial_receipt_id = r_cp.id::text AND coalesce(ap_cp.is_deleted, false) = false))
+        >= ${NUM("v_ab.price")} - 0.01)`;
 
 /** Old installment row (webxl_verify_gm_delay_amount, given alias) not yet paid to Alibaba in the new DRM. */
 export const legacyInstallmentNotPaidInNewApp = (alias: string) => `${alias}.id::text NOT IN (

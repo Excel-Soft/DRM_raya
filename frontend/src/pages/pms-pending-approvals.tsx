@@ -533,7 +533,7 @@ export default function PmsPendingApprovals() {
                                 <Input 
                                     placeholder="Phone"
                                     value={uploadFormData.phone}
-                                    maxLength={11}
+                                    maxLength={20}
                                     onChange={(e) => setUploadFormData(prev => ({ ...prev, phone: e.target.value }))}
                                     className="border-gray-200 h-10 text-[13px] dark:border-zinc-800"
                                 />
@@ -543,7 +543,7 @@ export default function PmsPendingApprovals() {
                                 <Input 
                                     placeholder="Mobile"
                                     value={uploadFormData.mobile}
-                                    maxLength={11}
+                                    maxLength={20}
                                     onChange={(e) => setUploadFormData(prev => ({ ...prev, mobile: e.target.value }))}
                                     className="border-gray-200 h-10 text-[13px] dark:border-zinc-800"
                                 />
