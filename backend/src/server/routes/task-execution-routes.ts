@@ -57,7 +57,7 @@ async function existingTaskLinkDescriptions(taskId: string, excludeFileId?: stri
 // pms-status.tsx): task.notes.duration (minutes) when set at assign-task
 // time, else the gap between due_date and created_at for tasks assigned
 // before that field existed.
-function getAssignedSeconds(row: { notes: string | null; due_date: Date | string | null; created_at: Date | string | null }): number {
+export function getAssignedSeconds(row: { notes: string | null; due_date: Date | string | null; created_at: Date | string | null }): number {
   try {
     if (row.notes) {
       const mins = parseInt(JSON.parse(row.notes)?.duration);
