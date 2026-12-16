@@ -11,7 +11,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiRequest, extractApiError } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { exportToCSV, exportToPDF } from "@/lib/export-utils";
-import { FollowCustomerServicesPanel, SubserviceDetail, FollowupServiceOption } from "@/components/FollowCustomerServicesPanel";
+import { FollowCustomerServicesPanel, SubserviceDetail, FollowupServiceOption, followupDetailProblems } from "@/components/FollowCustomerServicesPanel";
 import { InvoiceReceipt } from "@/components/invoice/InvoiceReceipt";
 import { savedInvoiceToDocumentData } from "@/components/invoice/invoice-document";
 import { normalizeRole } from "@/lib/role-utils";
@@ -2268,6 +2268,9 @@ export function FollowupModal({ open, onClose, customerId, companyName, onBefore
             });
 
             const detailPayloads: any[] = [];
+            const problems: string[] = [];
+            const subIdToName = new Map<string, string>();
+            followupServices.forEach((svc) => svc.subServices?.forEach((sub) => subIdToName.set(sub.id, sub.name)));
             Object.entries(selectedSubservices).forEach(([serviceCode, set]) => {
                 if (!selectedServiceCodes.has(serviceCode)) return;
                 set.forEach((subId) => {
@@ -2278,8 +2281,10 @@ export function FollowupModal({ open, onClose, customerId, companyName, onBefore
                     const grade = detail.grade ?? "";
                     const method = detail.method ?? "";
                     const comment = detail.comment ?? "";
-                    const noteValue = detail.note ?? comment ?? "Note";
-                    if ([purpose, grade, method, comment, noteValue].every((v) => !v)) return;
+                    const noteValue = detail.note || comment || "Note";
+                    if ([purpose, grade, method, comment].every((v) => !v)) return;
+                    const missing = followupDetailProblems(detail);
+                    if (missing.length) problems.push(`${subIdToName.get(subId) || meta.subCode}: ${missing.join(", ")}`);
                     detailPayloads.push({
                         serviceCode: meta.serviceCode,
                         subServiceCode: meta.subCode,
@@ -2291,11 +2296,14 @@ export function FollowupModal({ open, onClose, customerId, companyName, onBefore
                         comment,
                         note: noteValue,
                         dateTime: detail.date ? new Date(detail.date).toISOString() : "",
-                        talkTimeMinutes: method ? detail.talkTimeMinutes ?? null : null,
+                        talkTimeMinutes: method && detail.talkTimeMinutes != null ? Math.round(Number(detail.talkTimeMinutes)) : null,
                         attachments: detail.attachments ?? [],
                     });
                 });
             });
+            if (problems.length) {
+                throw new Error(`Please fill: ${problems.join(" | ")}`);
+            }
 
             const res = await apiRequest("POST", "/api/sales/followups", {
                 customerId,

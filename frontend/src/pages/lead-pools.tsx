@@ -51,7 +51,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Breadcrumb } from "@/components/breadcrumb";
-import { FollowCustomerServicesPanel, SubserviceDetail } from "@/components/FollowCustomerServicesPanel";
+import { FollowCustomerServicesPanel, SubserviceDetail, followupDetailProblems } from "@/components/FollowCustomerServicesPanel";
 import {
   Users,
   UserCheck,
@@ -1511,11 +1511,13 @@ export default function LeadPools() {
         const method = detail.method ?? "";
         const isCall = !!method;
         const comment = detail.comment ?? "";
-        const noteValue = detail.note ?? comment ?? "Note";
-        if ([purpose, grade, method, comment, noteValue].every((v) => !v)) return;
+        const noteValue = detail.note || comment || "Note";
+        if ([purpose, grade, method, comment].every((v) => !v)) return;
         if (isCall && (!detail.talkTimeMinutes || detail.talkTimeMinutes < 1)) {
           invalid.push(`Talk time required for ${meta.subCode}`);
         }
+        const missing = followupDetailProblems(detail);
+        if (missing.length) invalid.push(`${meta.subCode}: ${missing.join(", ")}`);
         detailPayloads.push({
           serviceCode: meta.serviceCode,
           subServiceCode: meta.subCode,
@@ -1527,14 +1529,14 @@ export default function LeadPools() {
           comment,
           note: noteValue,
           dateTime: detail.date ? new Date(detail.date).toISOString() : "",
-          talkTimeMinutes: isCall ? detail.talkTimeMinutes ?? null : null,
+          talkTimeMinutes: isCall && detail.talkTimeMinutes != null ? Math.round(Number(detail.talkTimeMinutes)) : null,
           attachments: detail.attachments ?? [],
         });
       });
     });
 
     if (invalid.length) {
-      toast({ title: "Talk time required", description: invalid.join(", "), variant: "destructive" });
+      toast({ title: "Please fill the required fields", description: invalid.join(" | "), variant: "destructive" });
       setSubmittingFollowup(false);
       return;
     }
