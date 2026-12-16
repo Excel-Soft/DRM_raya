@@ -77,7 +77,9 @@ export const dailyClosingJob = catalogJob("daily_closing", async ({ now }) => {
          -- Customer Paid is not Client Payment (AB report client_stats).
          (SELECT coalesce(sum(CASE WHEN g.payment_status = 'Customer Paid' THEN coalesce(g.extra_discount_pkr, 0) ELSE g.amount_pkr END), 0)
             FROM ga g WHERE g.status::text IN ('Approved', 'Completed') AND g.payment_status IN ${CASH_STATUSES}
-             AND g.payment_status IS DISTINCT FROM 'Customer Paid')::float8 AS client_pkr,
+             AND g.payment_status IS DISTINCT FROM 'Customer Paid'
+             -- Partial GM: only received installments count (added below), not its whole amount.
+             AND NOT (coalesce(g.is_partial_payment, 0) <> 0 AND coalesce(g.is_loan, 0) = 0))::float8 AS client_pkr,
          (SELECT coalesce(sum(amount_pkr), 0) FROM ga WHERE status::text IN ('Approved', 'Completed') AND payment_status = 'Cash Received'
              AND coalesce(is_loan, 0) = 0 AND coalesce(is_partial_payment, 0) = 0)::float8 AS full_cash,
          (SELECT coalesce(sum(amount_pkr), 0) FROM ga WHERE status::text IN ('Approved', 'Completed') AND payment_status = 'Online Paid'

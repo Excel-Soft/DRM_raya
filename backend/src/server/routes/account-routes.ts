@@ -5668,6 +5668,10 @@ export function registerAccountRoutes(app: Express) {
                    CASE WHEN g.payment_status = 'Customer Paid' THEN coalesce(g.extra_discount_pkr, 0) ELSE g.amount_pkr END AS amount_pkr
               FROM drm.gm_entries g
              WHERE g.payment_status IS DISTINCT FROM 'Customer Paid'
+               -- Partial (installment) GM: only the installments actually received count
+               -- (partial_rcpt_stats, old DRM partial_cash_in_hand). Its whole order amount
+               -- on approval day was counted twice.
+               AND NOT (coalesce(g.is_partial_payment, 0) <> 0 AND coalesce(g.is_loan, 0) = 0)
           ) gm_entries
           WHERE coalesce(is_deleted, false) = false ${dateWhere.replace(/created_at/g, "coalesce(account_manager_approved_at, created_at)")} ${NOT_LEGACY('gm_entries', 'gm_entries.id')}
         ),
@@ -6312,6 +6316,8 @@ export function registerAccountRoutes(app: Express) {
               WHERE coalesce(is_deleted,false)=false AND status IN ('Approved', 'Completed')
                 -- Customer Paid is not Client Payment (see client_stats)
                 AND g.payment_status IS DISTINCT FROM 'Customer Paid'
+                -- Partial GM: listed by its received installments below, not its whole amount.
+                AND NOT (coalesce(g.is_partial_payment, 0) <> 0 AND coalesce(g.is_loan, 0) = 0)
                 AND payment_status IN ('Cash Received','Online Paid','Customer Paid')
                 ${extra}
                 ${range("coalesce(account_manager_approved_at, created_at)")}
