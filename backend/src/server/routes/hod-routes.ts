@@ -1392,12 +1392,14 @@ router.get("/verification/super-hod-update-requests", async (req, res) => {
         ge.package_type as "package",
         ge.entry_type as "type",
         ge.entry_type as "entryType",
-        ge.amount_usd as "orderDollar",
+        -- GM copied from the old DRM: amount_usd was often filled with the customer dollar,
+        -- so the order amount (and AB discount) come from the old DRM row + overrides.
+        COALESCE(lg.price, ge.amount_usd) as "orderDollar",
         ge.customer_dollar as "customerDollar",
         ge.dollar_rate as "dollarRate",
         ge.amount_pkr as "pkr",
-        ge.alibaba_discount_usd as "discount",
-        ge.alibaba_discount_usd as "abDiscount",
+        COALESCE(lg.discount, ge.alibaba_discount_usd) as "discount",
+        COALESCE(lg.discount, ge.alibaba_discount_usd) as "abDiscount",
         ge.extra_discount_usd as "extraDiscount",
         ge.extra_discount_pkr as "extraPkrDiscount",
         ge.extra_discount_hod as "extraDiscountHod",
@@ -1432,6 +1434,15 @@ router.get("/verification/super-hod-update-requests", async (req, res) => {
         COALESCE(u.full_name, u.username, u.email) as "requestedBy"
       FROM drm.gm_entries ge
       LEFT JOIN drm.users u ON ge.update_requested_by = u.id
+      LEFT JOIN LATERAL (
+        SELECT CASE WHEN w.price ~ '^[0-9]+(\\.[0-9]+)?$' THEN w.price::numeric END AS price,
+               CASE WHEN w.discount ~ '^[0-9]+(\\.[0-9]+)?$' THEN w.discount::numeric END AS discount
+          FROM migration_meta.migration_legacy_ids l
+          JOIN drm.webxl_verify_gm_effective w ON w.id = l.legacy_id
+         WHERE l.modern_table = 'gm_entries' AND l.legacy_table = 'webxl_verify_gm'
+           AND l.modern_id = ge.id::text
+         LIMIT 1
+      ) lg ON true
       WHERE ge.update_request_status = 'pending_super_hod'
         AND COALESCE(ge.is_deleted, false) = false
       ORDER BY ge.update_requested_at ASC

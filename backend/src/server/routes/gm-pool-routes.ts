@@ -2361,6 +2361,43 @@ export function registerGmPoolRoutes(app: Express) {
             return res.status(400).json({ error: "Installment receipt not found for this GM" });
           }
         }
+        // Partial GM: the extra discount is also stored as an "Extra Discount Paid" receipt
+        // (and its scheduled installment). When the Super HOD changes the extra discount
+        // without editing that receipt, keep the single such receipt in step with it.
+        if (updates.extraDiscount !== undefined) {
+          const exRc = await client.query(
+            `SELECT r.id, r.dollar_rate, lm.legacy_id
+               FROM drm.gm_partial_receipts r
+               LEFT JOIN migration_meta.migration_legacy_ids lm
+                 ON lm.modern_table = 'gm_partial_receipts' AND lm.modern_id = r.id::text
+              WHERE r.gm_id = $1 AND r.method = 'Extra Discount Paid'`,
+            [String(id)],
+          );
+          const editedIds = new Set(receipts.map((r) => String(r.id)));
+          if (exRc.rowCount === 1 && !editedIds.has(String(exRc.rows[0].id))) {
+            const rc = exRc.rows[0];
+            const usd = Number(updates.extraDiscount);
+            const pkr = updates.extraPkrDiscount !== undefined
+              ? Number(updates.extraPkrDiscount)
+              : Math.round(usd * Number(rc.dollar_rate || 0) * 100) / 100;
+            await client.query(
+              `UPDATE drm.gm_partial_receipts SET amount_usd = $2, amount_pkr = $3 WHERE id = $1`,
+              [rc.id, usd, pkr],
+            );
+            if (rc.legacy_id && updates.installments === undefined) {
+              await client.query(
+                `UPDATE drm.gm_entries
+                    SET installments = (
+                      SELECT jsonb_agg(CASE WHEN e->>'legacyId' = $2
+                                            THEN e || jsonb_build_object('dollar', $3::numeric, 'pkr', $4::numeric)
+                                            ELSE e END ORDER BY o)
+                        FROM jsonb_array_elements(installments) WITH ORDINALITY x(e, o))
+                  WHERE id = $1 AND jsonb_typeof(installments) = 'array' AND jsonb_array_length(installments) > 0`,
+                [String(id), String(rc.legacy_id), usd, pkr],
+              );
+            }
+          }
+        }
         await client.query("COMMIT");
       } catch (e) {
         await client.query("ROLLBACK").catch(() => {});
