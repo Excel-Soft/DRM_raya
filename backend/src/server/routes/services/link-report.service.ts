@@ -192,9 +192,12 @@ export async function listLinkReport(userId: string, startDate: string, endDate:
         AND lr.deleted_at IS NULL
         AND lr.link_url IS NOT NULL
     )
-    SELECT * FROM combined cb
+    -- LEFT JOIN (hash anti-join) instead of a correlated NOT EXISTS: the per-row probe
+    -- over ~40k legacy URLs took ~40s for busy posters and the page never loaded.
+    SELECT cb.* FROM combined cb
+    LEFT JOIN legacy_urls lu ON lu.u = lower(btrim(cb.links))
     WHERE cb.id LIKE 'linkreport:%'
-       OR NOT EXISTS (SELECT 1 FROM legacy_urls lu WHERE lu.u = lower(btrim(cb.links)))
+       OR lu.u IS NULL
     ORDER BY link_date ASC
     `,
     [userId, startDate, endDate],
