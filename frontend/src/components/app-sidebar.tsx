@@ -13,6 +13,7 @@ import {
   CheckSquare,
   UserPlus,
   FileSearch,
+  ClipboardCheck,
   Database,
   Headset,
   Ticket,
@@ -225,6 +226,13 @@ const menuItems: MenuItem[] = [
       { title: "Bot system", url: "/drm/bot-system", icon: Bot, slug: "bot-system" },
       { title: "Online Form", url: "/drm/online-form", icon: FileText, slug: "form-created" },
       { title: "Fb Post", url: "/drm/fb-post", icon: Facebook, slug: "fb-post" },
+    ],
+  },
+  {
+    // Admin only: no DRM Permission row exists for this menu, so only real admins see it.
+    title: "Audit Reports", icon: ClipboardCheck, permKey: "Audit Reports",
+    items: [
+      { title: "Dept Wise Performance", url: "/audit-reports/dept-wise", icon: Building2 },
     ],
   },
   {
