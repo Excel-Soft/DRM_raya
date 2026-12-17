@@ -235,6 +235,10 @@ const menuItems: MenuItem[] = [
     title: "Audit Reports", icon: ClipboardCheck, permKey: "Audit Reports",
     items: [
       { title: "Dept Wise Performance", url: "/audit-reports/dept-wise", icon: Building2 },
+      { title: "Dept Size & Budget", url: "/audit-reports/dept-size", icon: Building2 },
+      { title: "Admin Expenses Split", url: "/audit-reports/admin-expense-split", icon: Building2 },
+      { title: "Sales Dept Report", url: "/audit-reports/sales-dept", icon: Building2 },
+      { title: "AB Service Dept Report", url: "/audit-reports/ab-service-dept", icon: Building2 },
     ],
   },
   {
