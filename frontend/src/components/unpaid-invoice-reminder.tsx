@@ -54,23 +54,23 @@ export function UnpaidInvoiceReminder() {
         </div>
       )}
       {toasts.map((t) => (
-        <div key={t.key} className="rounded-md border border-gray-200 bg-white p-3 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
-          <div className="flex items-start justify-between gap-2">
-            <p className="flex items-center gap-1.5 text-[13px] font-bold uppercase text-gray-900 dark:text-zinc-100">
-              <AlertTriangle className="h-4 w-4 flex-shrink-0 text-amber-500" />
-              <span className="truncate">{t.company}</span>
+        <div key={t.key} className="w-full min-w-0 overflow-hidden rounded-md border border-gray-200 bg-white p-3 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
+          <div className="flex min-w-0 items-start justify-between gap-2">
+            <p className="flex min-w-0 flex-1 items-start gap-1.5 text-[13px] font-bold uppercase leading-snug text-gray-900 dark:text-zinc-100">
+              <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0 text-amber-500" />
+              <span className="min-w-0 break-words line-clamp-2" title={t.company}>{t.company}</span>
             </p>
             <button
               type="button"
               aria-label="Close"
               onClick={() => setToasts((cur) => cur.filter((x) => x.key !== t.key))}
-              className="text-gray-400 hover:text-gray-600"
+              className="flex-shrink-0 text-gray-400 hover:text-gray-600"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
-          <p className="mt-1 text-[12px] text-gray-600 dark:text-zinc-400">Your payment is overdue. Please clear it soon. Thank you!</p>
-          <p className="mt-1 text-[12px] text-gray-700 dark:text-zinc-300">
+          <p className="mt-1 break-words text-[12px] text-gray-600 dark:text-zinc-400">Your payment is overdue. Please clear it soon. Thank you!</p>
+          <p className="mt-1 break-words text-[12px] text-gray-700 dark:text-zinc-300">
             Invoice #{t.invoiceId} · Hod: <span className="font-semibold text-emerald-700">{t.hod}</span>{" "}
             Account: <span className="font-semibold text-emerald-700">Not Pay</span>
           </p>

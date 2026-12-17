@@ -273,9 +273,14 @@ export async function fetchLegacyDelayProjectsDetailed(
         WHERE ta.pro_id = b.pro_id ORDER BY NULLIF(trim(ta.id), '')::bigint DESC NULLS LAST LIMIT 1) AS task_finish,
       (SELECT ta.last_update FROM legacy_archive.webxl_task_assign ta
         WHERE ta.pro_id = b.pro_id ORDER BY NULLIF(trim(ta.id), '')::bigint DESC NULLS LAST LIMIT 1) AS qa_start,
-      (SELECT ta.qa_date FROM legacy_archive.webxl_task_assign ta
+      -- QA on old-DRM tasks is now recorded in drm.legacy_task_qa_reviews (legacy_archive is read-only).
+      (SELECT COALESCE(NULLIF(trim(ta.qa_date), ''),
+                 (SELECT to_char(r.reviewed_at AT TIME ZONE 'Asia/Karachi', 'YYYY-MM-DD HH24:MI:SS')
+                    FROM drm.legacy_task_qa_reviews r WHERE r.legacy_task_pk = ta._legacy_pk::text)) FROM legacy_archive.webxl_task_assign ta
         WHERE ta.pro_id = b.pro_id ORDER BY NULLIF(trim(ta.id), '')::bigint DESC NULLS LAST LIMIT 1) AS qa_finish,
-      (SELECT ta.qa_date FROM legacy_archive.webxl_task_assign ta
+      (SELECT COALESCE(NULLIF(trim(ta.qa_date), ''),
+                 (SELECT to_char(r.reviewed_at AT TIME ZONE 'Asia/Karachi', 'YYYY-MM-DD HH24:MI:SS')
+                    FROM drm.legacy_task_qa_reviews r WHERE r.legacy_task_pk = ta._legacy_pk::text)) FROM legacy_archive.webxl_task_assign ta
         WHERE ta.pro_id = b.pro_id ORDER BY NULLIF(trim(ta.id), '')::bigint DESC NULLS LAST LIMIT 1) AS vfy_start,
       (SELECT ta.fy_date FROM legacy_archive.webxl_task_assign ta
         WHERE ta.pro_id = b.pro_id ORDER BY NULLIF(trim(ta.id), '')::bigint DESC NULLS LAST LIMIT 1) AS vfy_finish

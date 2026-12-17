@@ -147,6 +147,13 @@ const typeBg: Record<string, string> = {
   Downgrade: "bg-gray-500 text-white",
 };
 
+// Partial / Loan GM: Accounts can approve or reject it only after ALL installments are
+// received (the backend enforces the same rule). Full GMs: always.
+function installmentsComplete(entry: { isPartialPayment?: any; isLoan?: any; fullyPaid?: boolean }): boolean {
+  if (!entry.isPartialPayment && !entry.isLoan) return true;
+  return entry.fullyPaid === true;
+}
+
 export default function AccountGmEntries() {
   const { toast } = useToast();
 
@@ -704,10 +711,10 @@ export default function AccountGmEntries() {
                     <div className="flex items-center gap-1.5">
                       {/* ── Account Approve (HOD-approved / pending_managers) ──
                           Opens Accountant Approve modal for Full / Loan / Partial.
-                          Loan & Partial: Save stays disabled inside the modal until
-                          all installments are collected; screenshot is optional.
+                          Loan & Partial: the buttons show only once all installments
+                          are collected; screenshot is optional.
                           Full: payment screenshot is required. */}
-                      {(entry.approvalStatus === "pending_managers" && entry.accountManagerStatus === "pending") && (
+                      {(entry.approvalStatus === "pending_managers" && entry.accountManagerStatus === "pending" && installmentsComplete(entry)) && (
                         <button
                           onClick={() => setApproveModalEntry(entry)}
                           title="Account Approve"
@@ -717,7 +724,7 @@ export default function AccountGmEntries() {
                           Approve
                         </button>
                       )}
-                      {(entry.approvalStatus === "pending_managers" && entry.accountManagerStatus === "pending") && (
+                      {(entry.approvalStatus === "pending_managers" && entry.accountManagerStatus === "pending" && installmentsComplete(entry)) && (
                         <button
                           onClick={() => { setRejectReason(""); setRejectEntry(entry); }}
                           title="Account Reject"
@@ -726,6 +733,14 @@ export default function AccountGmEntries() {
                           <XCircle className="h-3.5 w-3.5" />
                           Reject
                         </button>
+                      )}
+                      {(entry.approvalStatus === "pending_managers" && entry.accountManagerStatus === "pending" && !installmentsComplete(entry)) && (
+                        <span
+                          title="Accounts can approve or reject this GM after all installments are received"
+                          className="text-[10px] font-semibold px-2 py-1 rounded-md bg-amber-50 text-amber-700 border border-amber-200 whitespace-nowrap"
+                        >
+                          Installments {entry.installmentsCollected || 0}/{entry.installmentsTotal || "?"}
+                        </span>
                       )}
                       {/* ── Installment receipts / loan terms ──
                           Loan & Partial: wallet opens installment ledger.

@@ -121,8 +121,15 @@ export async function createOrLinkProjectForLegacySource({
     // Function to check items against service_subservices for proper routing
     const resolveDepartmentFromItems = async (items: any[]) => {
         if (!items || items.length === 0) return false;
-        for (const item of items) {
-            if (item.productId) {
+        for (let item of items) {
+            // productId is a uuid for catalogue items, but some invoices store the service
+            // NAME there (e.g. "Alibaba Product Posting"): querying it as a uuid threw and
+            // the whole project creation failed after the invoice was already approved.
+            const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+            if (item.productId && !UUID_RE.test(String(item.productId))) {
+                item = { ...item, name: String(item.productId) };
+            }
+            if (item.productId && UUID_RE.test(String(item.productId))) {
                 const ssById = await pool.query(`
                     SELECT COALESCE(ss.project_department, s_parent.project_department) AS project_department
                     FROM drm.service_subservices ss

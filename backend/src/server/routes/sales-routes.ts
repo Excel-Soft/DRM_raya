@@ -5397,12 +5397,22 @@ export function registerSalesRoutes(app: Express) {
             ? "Assigned to self"
             : "Reassigned";
 
-      const [updated] = await db
+      const [assigned] = await db
         .update(customers)
         .set({ ownerUserId: toUserId as any, updatedAt: new Date() as any })
         .where(eq(customers.id, req.params.id))
         .returning();
-      if (!updated) return res.status(404).json({ error: "Lead not found" });
+      if (!assigned) return res.status(404).json({ error: "Lead not found" });
+      // A lead assigned to someone is theirs: a Public-pool company goes to the new owner's
+      // Private pool (GMBV / Service companies keep their pool). Without this the owner was set
+      // but the company stayed in Public, so it never showed in the owner's Private pool.
+      let updated: any = assigned;
+      const toPrivate = await pool.query(
+        `UPDATE drm.customers SET pool_type = 'Private', updated_at = now()
+          WHERE id = $1 AND pool_type = 'Public' RETURNING pool_type`,
+        [req.params.id],
+      );
+      if (toPrivate.rowCount) updated = { ...assigned, poolType: "Private", pool_type: "Private" };
 
       await leadActivitiesRepository.log({
         customerId: req.params.id,

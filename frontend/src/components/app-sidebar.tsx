@@ -13,6 +13,8 @@ import {
   CheckSquare,
   UserPlus,
   FileSearch,
+  ClipboardCheck,
+  Lock,
   Database,
   Headset,
   Ticket,
@@ -216,6 +218,7 @@ const menuItems: MenuItem[] = [
       { title: "Security", url: "/drm/security", icon: ShieldCheck, slug: "drm-security" },
       { title: "Old Data Import", url: "/admin/legacy-import", icon: DatabaseBackup, slug: "legacy-import" },
       { title: "Scheduled Jobs", url: "/drm/scheduled-jobs", icon: CalendarClock, slug: "scheduled-jobs" },
+      { title: "Follow-up Unlock", url: "/super-hod/followup-unlock", icon: Lock, slug: "followup-unlock" },
       { title: "Attributes", url: "/drm/attributes", icon: List, slug: "drm-attributes" },
       { title: "Drm Permission", url: "/drm/permission", icon: Shield, slug: "drm-permission" },
       { title: "Promotion", url: "/drm/promotion", icon: Megaphone, slug: "add-promotion" },
@@ -225,6 +228,17 @@ const menuItems: MenuItem[] = [
       { title: "Bot system", url: "/drm/bot-system", icon: Bot, slug: "bot-system" },
       { title: "Online Form", url: "/drm/online-form", icon: FileText, slug: "form-created" },
       { title: "Fb Post", url: "/drm/fb-post", icon: Facebook, slug: "fb-post" },
+    ],
+  },
+  {
+    // Admin only: no DRM Permission row exists for this menu, so only real admins see it.
+    title: "Audit Reports", icon: ClipboardCheck, permKey: "Audit Reports",
+    items: [
+      { title: "Dept Wise Performance", url: "/audit-reports/dept-wise", icon: Building2 },
+      { title: "Dept Size & Budget", url: "/audit-reports/dept-size", icon: Building2 },
+      { title: "Admin Expenses Split", url: "/audit-reports/admin-expense-split", icon: Building2 },
+      { title: "Sales Dept Report", url: "/audit-reports/sales-dept", icon: Building2 },
+      { title: "AB Service Dept Report", url: "/audit-reports/ab-service-dept", icon: Building2 },
     ],
   },
   {

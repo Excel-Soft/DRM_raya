@@ -421,9 +421,28 @@ const MODERN_FULL_GM_WHERE = `
 const MODERN_FULL_GM_KIND = `CASE
     WHEN g.entry_type = '1' OR g.entry_type ILIKE 'New%' THEN 'New'
     WHEN g.entry_type = '3' OR g.entry_type ILIKE 'Rc-Up%' OR g.entry_type ILIKE 'Rc Up%' THEN 'Rc-Up'
-    WHEN g.entry_type = '0' OR g.entry_type ILIKE 'Rc%' THEN 'Rc'
+    WHEN g.entry_type = '0' OR g.entry_type ILIKE 'Rc%' OR g.entry_type ILIKE 'Renew%' THEN 'Rc'
     WHEN g.entry_type = '2' OR g.entry_type ILIKE 'Ec%' THEN 'Ec'
     ELSE 'New' END`;
+
+/**
+ * Expire date of a new-app GM. The new GM form does not ask for it, so for an RC / Rc-Up / Ec GM
+ * use the customer's membership expiry from the latest earlier GM of the same DRM id (old DRM
+ * sales entered it on every GM; else that GM's date + 1 year), rolled forward a year at a time while it is more than
+ * 6 months before this GM (a renewed membership runs for a year). New GMs keep their own value.
+ */
+const MODERN_GM_EXPIRY = `CASE
+    WHEN g.expiry_date IS NOT NULL THEN to_char(g.expiry_date, 'YYYY-MM-DD')
+    WHEN (${MODERN_FULL_GM_KIND}) = 'New' THEN NULL
+    ELSE (SELECT to_char(x.b + make_interval(years => GREATEST(0, CEIL(
+                   EXTRACT(EPOCH FROM ((g.created_at - interval '6 months') - x.b)) / 31557600.0))::int), 'YYYY-MM-DD')
+            FROM (SELECT coalesce(p.expiry_date, p.created_at + interval '1 year') AS b
+                    FROM drm.gm_entries p
+                   WHERE btrim(p.drm_id) = btrim(g.drm_id) AND p.id <> g.id
+                     AND p.created_at <= g.created_at AND NOT coalesce(p.is_deleted, false)
+                     AND (p.expiry_date IS NOT NULL OR p.approval_status = 'approved')
+                   ORDER BY (p.expiry_date IS NULL), p.created_at DESC LIMIT 1) x)
+  END`;
 
 const MODERN_FULL_CUSTOMER_PAID = `btrim(coalesce(g.payment_status, '')) = 'Customer Paid'`;
 
@@ -560,7 +579,7 @@ export async function fetchLegacyDollarFullPayments(
          g.order_id,
          g.package_type,
          ${MODERN_FULL_GM_KIND},
-         g.expiry_date::text,
+         (${MODERN_GM_EXPIRY}),
          g.dropout::text,
          g.payment_status,
          to_char(g.created_at, 'YYYY-MM-DD HH24:MI:SS')
@@ -895,6 +914,49 @@ export async function modernPartialRequiredTotals(pool: Pool): Promise<{ count: 
   return { count: Number(rows[0]?.c || 0), amount: Number(rows[0]?.a || 0) };
 }
 
+/**
+ * AB Liabilities of GMs made in the new app (the legacy block only reads webxl_verify_gm).
+ * Same rows as the Full / Partial lists' new-app side:
+ *  - Full: MODERN_FULL_GM_WHERE, split by payment_status like old acc_pay_status
+ *    (USD = customer dollar, PKR = amount); extra discount of every paid mode.
+ *  - Partial (all installments collected, Account approved): same split + installment extra discount.
+ *  - Uncompleted partials (HOD approved, installments still coming in): received
+ *    installments by receipt method (Customer Paid receipts owe nothing to Alibaba).
+ */
+async function modernAbLiabilities(pool: { query: (sql: string, params?: unknown[]) => Promise<any> }) {
+  const usd = `coalesce(g.customer_dollar, g.amount_usd, 0)`;
+  const pkr = `coalesce(g.amount_pkr, 0)`;
+  const paid = `btrim(coalesce(g.payment_status, ''))`;
+  const acc = `lower(coalesce(g.accountant_status, '')) IN ('approved', 'approve')`;
+  const hod = `lower(coalesce(g.hod_status, '')) IN ('approved', 'approve')`;
+  const agg = (where: string, u: string, k: string) => pool.query(
+    `SELECT count(*)::int AS c, coalesce(sum(${u}), 0)::float AS usd, coalesce(sum(${k}), 0)::float AS pkr
+       FROM drm.gm_entries g WHERE ${where}`,
+  ).then((r: any) => r.rows[0] || { c: 0, usd: 0, pkr: 0 });
+  const PARTIAL = `${MODERN_PARTIAL_GM_WHERE} AND ${hod}`;
+  const uncReceipts = (methods: string[]) => pool.query(
+    `SELECT count(DISTINCT g.id)::int AS c, coalesce(sum(r.amount_usd), 0)::float AS usd, coalesce(sum(r.amount_pkr), 0)::float AS pkr
+       FROM drm.gm_entries g JOIN drm.gm_partial_receipts r ON r.gm_id = g.id::text
+      WHERE ${PARTIAL} AND NOT (${acc}) AND r.method = ANY($1::text[])`,
+    [methods],
+  ).then((r: any) => r.rows[0] || { c: 0, usd: 0, pkr: 0 });
+  const PAID_MODES = `${paid} IN ('Online Paid', 'Cash Received', 'Customer Paid')`;
+  const [fo, fc, fx, po, pc, px, uo, uc, ux] = await Promise.all([
+    agg(`${MODERN_FULL_GM_WHERE} AND ${paid} = 'Online Paid'`, usd, pkr),
+    agg(`${MODERN_FULL_GM_WHERE} AND ${paid} = 'Cash Received'`, usd, pkr),
+    agg(`${MODERN_FULL_GM_WHERE} AND ${PAID_MODES} AND coalesce(g.extra_discount_usd, 0) > 0`,
+        `coalesce(g.extra_discount_usd, 0)`, `coalesce(g.extra_discount_pkr, 0)`),
+    agg(`${PARTIAL} AND ${acc} AND ${paid} = 'Online Paid'`, usd, pkr),
+    agg(`${PARTIAL} AND ${acc} AND ${paid} = 'Cash Received'`, usd, pkr),
+    agg(`${PARTIAL} AND ${acc} AND ${PAID_MODES} AND coalesce(g.extra_discount_usd, 0) > 0`,
+        `coalesce(g.extra_discount_usd, 0)`, `coalesce(g.extra_discount_pkr, 0)`),
+    uncReceipts(["Online Paid"]),
+    uncReceipts(["Cash Received"]),
+    uncReceipts(["Extra Discount Paid", "Extra Discount"]),
+  ]);
+  return { fo, fc, fx, po, pc, px, uo, uc, ux };
+}
+
 export async function fetchLegacyDollarPartialPayments(
   pool: Pool,
   opts: DollarPartialPaymentsQuery,
@@ -1008,7 +1070,7 @@ export async function fetchLegacyDollarPartialPayments(
         g.order_id,
         g.package_type,
         ${MODERN_FULL_GM_KIND},
-        g.expiry_date::text,
+        (${MODERN_GM_EXPIRY}),
         g.dropout::text,
         g.payment_status,
         CASE WHEN lower(coalesce(g.accountant_status, '')) IN ('approved', 'approve') THEN 'Approved' ELSE g.accountant_status END,
@@ -1556,7 +1618,7 @@ export async function computeLegacyDollarAbLiabilities(poolIn: Pool): Promise<Le
     return rows[0] || { c: 0, usd: 0, pkr: 0 };
   };
 
-  const [
+  let [
     fullOnline,
     fullCash,
     fullExtra,
@@ -1656,6 +1718,23 @@ export async function computeLegacyDollarAbLiabilities(poolIn: Pool): Promise<Le
           )`,
     ).then((r) => r.rows[0]),
   ]);
+
+  // New-app GMs: add them to the legacy totals (the legacy queries above only see old DRM).
+  const m = await modernAbLiabilities(pool);
+  const add = (a: any, b: any) => ({
+    c: Number(a?.c || 0) + Number(b?.c || 0),
+    usd: Number(a?.usd || 0) + Number(b?.usd || 0),
+    pkr: Number(a?.pkr || 0) + Number(b?.pkr || 0),
+  });
+  fullOnline = add(fullOnline, m.fo);
+  fullCash = add(fullCash, m.fc);
+  fullExtra = add(fullExtra, m.fx);
+  partialOnline = add(partialOnline, m.po);
+  partialCash = add(partialCash, m.pc);
+  partialExtra = add(partialExtra, m.px);
+  uncOnline = add(uncOnline, m.uo);
+  uncCash = add(uncCash, m.uc);
+  uncExtra = add(uncExtra, m.ux);
 
   const uncompletedCount =
     Number(uncOnline?.c || 0) + Number(uncCash?.c || 0) + Number(uncExtra?.c || 0);

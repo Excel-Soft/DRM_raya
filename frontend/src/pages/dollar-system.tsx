@@ -1,5 +1,6 @@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { getAuthHeader, apiRequestJson, queryClient } from "@/lib/queryClient";
+import { exportToExcel, type ExportColumn } from "@/lib/export-utils";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -290,7 +291,7 @@ function PartialPaymentReceivedTable({ items = [], onViewInstallments, onAttach,
   );
 }
 
-function FilterBar({ searchTerm, onSearch, startDate, onStart, endDate, onEnd, onClear, onExcel }: any) {
+function FilterBar({ searchTerm, onSearch, startDate, onStart, endDate, onEnd, onClear, onExcel, exporting }: any) {
   return (
     <div className="flex flex-wrap items-center gap-2 bg-gray-50/50 dark:bg-zinc-900 p-3 rounded-lg border border-gray-100 dark:border-zinc-800">
       <div className="relative w-60">
@@ -300,7 +301,7 @@ function FilterBar({ searchTerm, onSearch, startDate, onStart, endDate, onEnd, o
       <Input type="date" value={startDate} onChange={(e) => onStart(e.target.value)} className="h-9 w-40 text-sm border-gray-200 dark:border-zinc-800" />
       <Input type="date" value={endDate} onChange={(e) => onEnd(e.target.value)} className="h-9 w-40 text-sm border-gray-200 dark:border-zinc-800" />
       <Button onClick={onClear} className="bg-[#6c757d] hover:bg-[#5a6268] text-white px-6 h-9 rounded-md font-bold text-xs uppercase">Clear Filter</Button>
-      {onExcel && <Button onClick={onExcel} className="bg-[#00a65a] hover:bg-[#008d4c] text-white px-4 h-9 rounded-md font-bold text-xs uppercase flex items-center gap-1"><FileSpreadsheet size={14}/> Export Excel</Button>}
+      {onExcel && <Button onClick={onExcel} disabled={!!exporting} className="bg-[#00a65a] hover:bg-[#008d4c] text-white px-4 h-9 rounded-md font-bold text-xs uppercase flex items-center gap-1"><FileSpreadsheet size={14}/> {exporting ? "Exporting..." : "Export Excel"}</Button>}
     </div>
   );
 }
@@ -1123,6 +1124,92 @@ export default function DollarSystem() {
   const TX_PAGE_SIZE = TABLE_PAGE_SIZE;
   const txTotalPages = Math.max(1, Math.ceil(txItems.length / TX_PAGE_SIZE));
   const txPagedItems = useMemo(() => paginate(txItems, txPage, TX_PAGE_SIZE), [txItems, txPage]);
+
+  // ── Excel export (all rows matching the current filters, not just the visible page) ──
+  const [exporting, setExporting] = useState(false);
+  const d10 = (v: any) => (v ? String(v).slice(0, 10) : "");
+  const FULL_EXPORT_COLS: ExportColumn[] = [
+    { key: "drmId", header: "Drm id" },
+    { key: "date", header: "Created Date", format: d10 },
+    { key: "company", header: "Company" },
+    { key: "salePerson", header: "Sale Person" },
+    { key: "dollar", header: "Dollar" },
+    { key: "customerDollar", header: "Cus Dollar" },
+    { key: "pkr", header: "Pkr" },
+    { key: "rate", header: "Dollar Rate" },
+    { key: "exDisc", header: "Ex-Disc" },
+    { key: "exDiscPkr", header: "Ex-Disc Pkr" },
+    { key: "package", header: "Package" },
+    { key: "type", header: "Type" },
+    { key: "expireDate", header: "Expire", format: d10 },
+    { key: "dropout", header: "Droupout" },
+    { key: "status", header: "Status" },
+  ];
+  const PARTIAL_EXPORT_COLS: ExportColumn[] = [
+    { key: "drmId", header: "Drm Id" },
+    { key: "memberId", header: "Member Id" },
+    { key: "orderId", header: "Order Id" },
+    { key: "company", header: "Company" },
+    { key: "salePerson", header: "Sale Person" },
+    { key: "package", header: "Package" },
+    { key: "type", header: "Type" },
+    { key: "dollar", header: "Dollar" },
+    { key: "rate", header: "Dollar Rate" },
+    { key: "pkr", header: "Pkr" },
+    { key: "expireDate", header: "Expiry Date", format: (_v: any, r: any) => d10(r.bvEndDate || r.expireDate) },
+    { key: "discount", header: "Discount" },
+    { key: "exDisc", header: "Extra Discount" },
+    { key: "exDiscPkr", header: "Extra Pkr Discount" },
+    { key: "paymentStatus", header: "Status" },
+    { key: "date", header: "Create", format: d10 },
+    { key: "accountantStatus", header: "Accountant", format: (v: any) => v || "Pending" },
+    { key: "hodStatus", header: "HOD", format: (v: any) => v || "Pending" },
+    { key: "installments", header: "Installments", format: (_v: any, r: any) => (r.installmentsTotal ? `${r.installmentsCollected || 0}/${r.installmentsTotal}` : "") },
+    { key: "payDate", header: "Pay Date", format: d10 },
+  ];
+  const fetchAllPages = async (url: string, params: Record<string, string>) => {
+    const rows: any[] = [];
+    for (let page = 1; page <= 200; page++) {
+      const q = new URLSearchParams({ ...params, page: String(page), pageSize: "100" });
+      const res: any = await apiRequestJson("GET", `${url}?${q.toString()}`);
+      const data: any[] = res?.data || [];
+      rows.push(...data);
+      if (data.length < 100 || rows.length >= Number(res?.total || 0)) break;
+    }
+    return rows;
+  };
+  const runExport = async (name: string, load: () => Promise<any[]> | any[], cols: ExportColumn[]) => {
+    if (exporting) return;
+    setExporting(true);
+    try {
+      const rows = await load();
+      if (!rows.length) {
+        toast({ title: "Nothing to export", description: "No rows match the current filters." });
+        return;
+      }
+      exportToExcel(rows, cols, name);
+    } catch (e: any) {
+      toast({ title: "Export failed", description: e?.message || "Please try again", variant: "destructive" });
+    } finally {
+      setExporting(false);
+    }
+  };
+  const exportFull = () => runExport("dollar_system_full", () => {
+    const p: Record<string, string> = { type: fullTypeFilter };
+    if (fullSearchDebounced) p.search = fullSearchDebounced;
+    if (fullStart) p.start = fullStart;
+    if (fullEnd) p.end = fullEnd;
+    return fetchAllPages("/api/account/dollar-system/full-payments", p);
+  }, FULL_EXPORT_COLS);
+  const exportPartialCleared = () => runExport("dollar_system_partial", () => {
+    if (partialClearedPaged?.data == null) return fPartial;
+    const p: Record<string, string> = { mode: "cleared" };
+    if (partialSearchDebounced) p.search = partialSearchDebounced;
+    if (partialStart) p.start = partialStart;
+    if (partialEnd) p.end = partialEnd;
+    return fetchAllPages("/api/account/dollar-system/partial-payments", p);
+  }, PARTIAL_EXPORT_COLS);
+  const exportPartialPending = () => runExport("dollar_system_partial_pending", () => fPartialPending, PARTIAL_EXPORT_COLS);
 
   const fPartialPagedClient = useMemo(() => paginate(fPartial, partialPage), [fPartial, partialPage]);
   const fPartialPaged = partialClearedPaged?.data != null ? fPartial : fPartialPagedClient;
@@ -2249,7 +2336,7 @@ export default function DollarSystem() {
                         ))}
                       </div>
                     </div>
-                    <FilterBar searchTerm={fullSearch} onSearch={setFullSearch} startDate={fullStart} onStart={setFullStart} endDate={fullEnd} onEnd={setFullEnd} onClear={()=>{setFullSearch("");setFullStart("");setFullEnd("");setFullTypeFilter("all");}} onExcel={()=>{}}/>
+                    <FilterBar searchTerm={fullSearch} onSearch={setFullSearch} startDate={fullStart} onStart={setFullStart} endDate={fullEnd} onEnd={setFullEnd} onClear={()=>{setFullSearch("");setFullStart("");setFullEnd("");setFullTypeFilter("all");}} onExcel={exportFull} exporting={exporting}/>
                     {fullFetching && !fullPaged ? <TableSkeleton rows={10} cols={14} /> : <div className={cn("border border-gray-100 rounded-sm shadow-sm dark:border-zinc-800", fullFetching && "opacity-60")}><PaymentTable items={fFull} rowOffset={(fullPage - 1) * FULL_PAGE_SIZE} onView={setViewItem} onAttach={setAttachItem} onDollarModal={openDollarModal}/></div>}
                     <TablePagination page={fullPage} total={fullTotal} onPageChange={setFullPage} pageSize={FULL_PAGE_SIZE} />
                   </div>
@@ -2277,7 +2364,7 @@ export default function DollarSystem() {
                         ))}
                       </div>
                     </div>
-                    <FilterBar searchTerm={partialSearch} onSearch={setPartialSearch} startDate={partialStart} onStart={setPartialStart} endDate={partialEnd} onEnd={setPartialEnd} onClear={()=>{setPartialSearch("");setPartialStart("");setPartialEnd("");}} onExcel={()=>{}}/>
+                    <FilterBar searchTerm={partialSearch} onSearch={setPartialSearch} startDate={partialStart} onStart={setPartialStart} endDate={partialEnd} onEnd={setPartialEnd} onClear={()=>{setPartialSearch("");setPartialStart("");setPartialEnd("");}} onExcel={exportPartialCleared} exporting={exporting}/>
                     {partialClearedFetching && !partialClearedPaged ? <TableSkeleton rows={10} cols={12} /> : <div className={cn("border border-gray-100 rounded-sm shadow-sm dark:border-zinc-800", partialClearedFetching && "opacity-60")}><PartialPaymentReceivedTable items={fPartialPaged} rowOffset={(partialPage - 1) * TABLE_PAGE_SIZE} onViewInstallments={setInstallmentItem} onAttach={setAttachItem}/></div>}
                     <TablePagination page={partialPage} total={partialClearedTotal} onPageChange={setPartialPage} pageSize={TABLE_PAGE_SIZE} />
                   </div>
@@ -2449,7 +2536,7 @@ export default function DollarSystem() {
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <FilterBar searchTerm={partialSearch} onSearch={setPartialSearch} startDate={partialStart} onStart={setPartialStart} endDate={partialEnd} onEnd={setPartialEnd} onClear={()=>{setPartialSearch("");setPartialStart("");setPartialEnd("");}} onExcel={()=>{}}/>
+              <FilterBar searchTerm={partialSearch} onSearch={setPartialSearch} startDate={partialStart} onStart={setPartialStart} endDate={partialEnd} onEnd={setPartialEnd} onClear={()=>{setPartialSearch("");setPartialStart("");setPartialEnd("");}} onExcel={exportPartialPending} exporting={exporting}/>
             </div>
             <div className="border border-gray-100 rounded-sm shadow-sm dark:border-zinc-800"><PartialPaymentReceivedTable items={fPartialPendingPaged} rowOffset={(partialPendingPage - 1) * TABLE_PAGE_SIZE} onViewInstallments={setInstallmentItem} onAttach={setAttachItem}/></div>
             <TablePagination page={partialPendingPage} total={fPartialPending.length} onPageChange={setPartialPendingPage} />

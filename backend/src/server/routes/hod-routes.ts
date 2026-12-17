@@ -8,6 +8,7 @@ import { isHodAllowed, normalizeRole, isManagerialRole } from "../utils/role-uti
 import { getDepartmentFilterUserIds } from "./dashboard-routes";
 import { registerHodQuickActionRoutes } from "./hod-quick-actions.routes";
 import { generateInvoicesAfterFinalGmApproval } from "./services/gm-invoice-generation.service";
+import { startProjectsOnFirstInstallment } from "./services/partial-gm-auto-approve.service";
 import { resolveOrCreateCanonicalDrmId } from "../utils/drm-id-utils";
 import { GM_INVOICE_GENERATION_TIMING } from "../../shared/gm-sales-constants";
 import { NotificationService } from "./services/notification-service";
@@ -937,6 +938,9 @@ router.post("/verification/gms/:id/status", async (req, res) => {
       // Manager approves this GM entry (see gm-pool-routes.ts's
       // account-manager-approve handler), not as soon as HOD approves it via
       // this GM-verification screen.
+
+      // Partial / Loan GM whose first installment is already received: create its Listing Page / Minisite invoices.
+      if (status === "Approved") await startProjectsOnFirstInstallment(String(id), req.user!.userId, req);
 
       const response = { success: true, message: `GM entry ${status} successfully` };
       logApi(req, 200, response);

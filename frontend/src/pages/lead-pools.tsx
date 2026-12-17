@@ -1,3 +1,4 @@
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { useEffect, useState } from "react";
 import { useLocation } from "wouter";
 import { useQuery, useMutation, keepPreviousData, useQueryClient } from "@tanstack/react-query";
@@ -642,6 +643,7 @@ export default function LeadPools() {
     },
   });
 
+  const [moveConfirm, setMoveConfirm] = useState<{ id: string; name: string } | null>(null);
   const moveToPublicMutation = useMutation({
     mutationFn: async (customerId: string) => {
       const res = await apiRequest("POST", `/api/sales/customers/${customerId}/pick`, {});
@@ -2093,9 +2095,23 @@ export default function LeadPools() {
                                               <ActionIcon onClick={() => handleEditOpen(customer)} icon={Pencil} label="Edit" />
                                             )}
                                             <ActionIcon onClick={() => handlePrint(customer)} icon={Printer} label="Print" />
-                                            {activePool === "Private" && (
-                                              <ActionIcon onClick={() => moveToPublicMutation.mutate(customer.id)} icon={UserPlus} label="Move Customer" />
-                                            )}
+                                            {activePool === "Private" && (<>
+                                              <ActionIcon onClick={() => setMoveConfirm({ id: customer.id, name: customer.companyName || (customer as any).company || "" })} icon={UserPlus} label="Move Customer" />
+                                              <AlertDialog open={moveConfirm?.id === customer.id} onOpenChange={(o) => !o && setMoveConfirm(null)}>
+                                                <AlertDialogContent>
+                                                  <AlertDialogHeader>
+                                                    <AlertDialogTitle>Move to Public Pool?</AlertDialogTitle>
+                                                    <AlertDialogDescription>
+                                                      <b>{moveConfirm?.name || "This customer"}</b> will leave your Private Pool and become available to all Sales Executives in the Public Pool. Are you sure?
+                                                    </AlertDialogDescription>
+                                                  </AlertDialogHeader>
+                                                  <AlertDialogFooter>
+                                                    <AlertDialogCancel>Cancel</AlertDialogCancel>
+                                                    <AlertDialogAction onClick={() => { moveToPublicMutation.mutate(customer.id); setMoveConfirm(null); }}>Yes, Move</AlertDialogAction>
+                                                  </AlertDialogFooter>
+                                                </AlertDialogContent>
+                                              </AlertDialog>
+                                            </>)}
                                           </>
                                         )}
                                         {/* ── GMBV-specific actions ── */}

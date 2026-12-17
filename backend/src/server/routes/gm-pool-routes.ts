@@ -14,6 +14,7 @@ import {
   syncGmInvoicesAfterHodApproval,
 } from "./services/gm-invoice-generation.service.js";
 import { CrossDepartmentStatusService } from "./services/cross-department-status.service.js";
+import { startProjectsOnFirstInstallment } from "./services/partial-gm-auto-approve.service";
 import { checkGmNotRefunded } from "./services/gm-refund-guard.service.js";
 import { NotificationService } from "./services/notification-service.js";
 import { notifyFromSql, notifyUserIds } from "../utils/action-notify";
@@ -1824,7 +1825,10 @@ export function registerGmPoolRoutes(app: Express) {
         }
       }
 
-      res.json({ success: true, message: "Approved by HOD.", data: hodEntry });
+      // Partial / Loan GM whose first installment is already received: create its
+      // Listing Page / Minisite invoices now (GM approval still waits for all installments).
+      const invoicesStarted = await startProjectsOnFirstInstallment(String(id), req.user.userId, req);
+      res.json({ success: true, message: invoicesStarted ? "Approved by HOD. First installment already received: Listing Page / Minisite invoices sent to HOD." : "Approved by HOD.", data: hodEntry });
     } catch (error) {
       res.status(500).json({ error: "Failed to approve GM entry" });
     }
@@ -3346,7 +3350,10 @@ export function registerGmPoolRoutes(app: Express) {
           after: { receiptId: ins.rows[0]?.id, ...summary },
           req,
         });
-        return sendSuccess(res, { receipt: ins.rows[0], summary }, 201);
+        // Partial / Loan GM: the first installment creates the Listing Page / Minisite
+        // invoices (project). The GM itself is approved only after all installments.
+        const invoicesStarted = await startProjectsOnFirstInstallment(String(id), req.user.userId, req);
+        return sendSuccess(res, { receipt: ins.rows[0], summary, invoicesStarted }, 201);
       } catch (err) {
         if (err instanceof z.ZodError) return sendError(res, 400, "VALIDATION", "Invalid receipt data", zodIssues(err));
         console.error("[gm-pool] add partial receipt error:", err);
