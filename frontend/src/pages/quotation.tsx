@@ -78,16 +78,18 @@ function ProductCombobox({
   flatProducts,
   updateItemProduct,
   onBeforeSelectProduct,
+  onOpen,
 }: {
   item: QuotationItemForm;
   flatProducts: any[];
   updateItemProduct: (productId: string, selectedProduct: any) => void;
   onBeforeSelectProduct: (productId: string, productName: string) => Promise<boolean>;
+  onOpen?: () => void;
 }) {
     const [open, setOpen] = useState(false);
 
     return (
-        <Popover open={open} onOpenChange={setOpen}>
+        <Popover open={open} onOpenChange={(v) => { setOpen(v); if (v) onOpen?.(); }}>
             <PopoverTrigger asChild>
                 <Button
                     variant="outline"
@@ -195,7 +197,7 @@ export default function QuotationPage() {
     staleTime: 60_000,
   });
 
-  const { data: eligibleProductsRes, isLoading: eligibleLoading } = useQuery<{
+  const { data: eligibleProductsRes, isLoading: eligibleLoading, refetch: refetchEligible } = useQuery<{
     success: boolean;
     data: Array<{ subserviceId: string; subserviceName: string }>;
   }>({
@@ -210,7 +212,7 @@ export default function QuotationPage() {
       return res.json();
     },
     enabled: !!customerIdForQuotation && !viewOnly,
-    staleTime: 60_000,
+    staleTime: 0, // a follow-up just added must be quotable right away
   });
 
   const eligibleProductIds = useMemo(() => {
@@ -821,6 +823,7 @@ export default function QuotationPage() {
                         item={item} 
                         flatProducts={productsForPicker} 
                         onBeforeSelectProduct={beforeSelectProduct}
+                        onOpen={() => { if (customerIdForQuotation && !viewOnly) void refetchEligible(); }}
                         updateItemProduct={(productId, selectedProduct) => {
                           const isDom = selectedProduct
                             ? isDomainHostingProductName(selectedProduct.name || "", selectedProduct.parentName || "")
