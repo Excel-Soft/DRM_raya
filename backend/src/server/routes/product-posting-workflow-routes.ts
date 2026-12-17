@@ -24,9 +24,16 @@ import {
     LEGACY_LINK_STATUS_SQL,
 } from "./services/pp-manager-legacy-queue.service";
 import { DEFAULT_TTL_MS, invalidatePpLegacyCache, withPpLegacyCache } from "./services/pp-legacy-cache";
-import { sqlDepartmentFamilyIn } from "@shared/project-department-variants";
+import { sqlDepartmentFamilyIn, sqlDepartmentFamiliesIn } from "@shared/project-department-variants";
 import { canonicalRoleKey } from "@shared/legacy-role-keys";
 import { logTaskFileQaHistory } from "../utils/task-file-qa-history";
+import {
+    completeLegacyQa,
+    countLegacyQaPending,
+    listLegacyQaCompleted,
+    listLegacyQaQueue,
+} from "./services/legacy-qa-queue.service";
+import { legacyProjectInvoices, qtyFromTitle } from "./services/legacy-project-invoice";
 
 const router = Router();
 
@@ -1414,6 +1421,22 @@ router.post("/projects/:id/assign-task", async (req: any, res: any) => {
 // for any department's tasks, not just Product Posting.
 // ---------------------------------------------------------------------------
 
+// QA department tabs use one code per family (LEGACY-9 / "Product Posting" -> PRODUCT_POSTING, …).
+const QA_DEPT_CANON_SQL = `CASE
+                    WHEN ${sqlDepartmentFamilyIn("p.department_type", "product_posting")} THEN 'PRODUCT_POSTING'
+                    WHEN ${sqlDepartmentFamilyIn("p.department_type", "dnd")} THEN 'DND'
+                    WHEN ${sqlDepartmentFamilyIn("p.department_type", "seo_smm")} THEN 'SEO_SMM'
+                    WHEN ${sqlDepartmentFamilyIn("p.department_type", "ai")} THEN 'AI'
+                    ELSE p.department_type END`;
+
+// Completed (manager-approved) PP / D&D / SEO-SMM / AI tasks show in QA even when the
+// manager never pressed "Send to QA" — unless QA or the Verification Manager already
+// reviewed them. Alias: t = drm.tasks, p = drm.projects.
+const QA_AUTO_PENDING_SQL = `t.status = 'Completed' AND t.sent_to_qa_at IS NULL AND t.qa_reviewed_at IS NULL
+                  AND t.verification_reviewed_at IS NULL
+                  AND ${sqlDepartmentFamiliesIn("p.department_type", ["product_posting", "dnd", "seo_smm", "ai"])}
+                  AND NOT EXISTS (SELECT 1 FROM drm.task_status_history h WHERE h.task_id = t.id AND h.notes LIKE '%"qaReturn":true%')`;
+
 function isQaManagerRole(req: any): boolean {
     const role = canonicalRoleKey(
         String(req.user?.activeRoleId || req.user?.roleId || req.user?.role || ""),
@@ -1436,6 +1459,8 @@ router.get("/qa/queue", async (req: any, res: any) => {
             : `(
                   (t.sent_to_qa_at IS NOT NULL AND t.qa_reviewed_at IS NULL)
                   OR
+                  (${QA_AUTO_PENDING_SQL})
+                  OR
                   (t.status = 'Blocked' AND t.sent_to_qa_at IS NULL AND EXISTS (SELECT 1 FROM drm.task_status_history h WHERE h.task_id = t.id AND h.to_status = 'Blocked' AND h.notes LIKE '%"qaReturn":true%'))
               )`;
         const order = completed ? `t.qa_reviewed_at DESC LIMIT 200` : `COALESCE(t.sent_to_qa_at, t.updated_at) DESC`;
@@ -1447,7 +1472,10 @@ router.get("/qa/queue", async (req: any, res: any) => {
                 t.title,
                 t.status,
                 t.notes,
-                t.sent_to_qa_at as "executiveSubmittedAt",
+                COALESCE(t.sent_to_qa_at, t.updated_at) as "executiveSubmittedAt",
+                'modern'::text as source,
+                ${QA_DEPT_CANON_SQL} as "departmentType",
+                p.project_number as "legacyProId",
                 t.updated_at as "updatedAt",
                 COALESCE(c.company_name, inv.company_name, rinv.customer_name, p.name) as "companyName",
                 p.id as "projectId",
@@ -1483,10 +1511,84 @@ router.get("/qa/queue", async (req: any, res: any) => {
             ORDER BY ${order}
         `);
 
+        // Projects copied from old DRM have no invoice link in the new app: find the
+        // old invoice (and quantity) from the project's company + service.
+        const needInv = rows.filter((r: any) => !r.invoiceNumber && r.legacyProId).map((r: any) => String(r.legacyProId));
+        const legacyInv = needInv.length
+            ? await legacyProjectInvoices(needInv).catch((e) => {
+                  console.error("[qa/queue] legacy invoices failed:", e);
+                  return new Map();
+              })
+            : new Map();
+        for (const r of rows as any[]) {
+            const li = r.legacyProId ? legacyInv.get(String(r.legacyProId)) : undefined;
+            if (!r.invoiceNumber && li) r.invoiceNumber = li.invoiceNumber;
+            const titleQty = r.departmentType === "PRODUCT_POSTING" ? qtyFromTitle(r.title) : null;
+            if (!(Number(r.qty) > 0)) r.qty = titleQty ?? li?.qty ?? r.qty;
+        }
+
+        if (completed) {
+            // Old-DRM tasks QA completed in the new app (drm.legacy_task_qa_reviews).
+            const legacyDone = await listLegacyQaCompleted(200).catch((e) => {
+                console.error("[qa/queue] legacy completed failed:", e);
+                return [] as any[];
+            });
+            const merged = [...rows, ...legacyDone]
+                .sort((a: any, b: any) => new Date(b.qaReviewedAt || 0).getTime() - new Date(a.qaReviewedAt || 0).getTime())
+                .slice(0, 200);
+            return res.json({ success: true, data: merged });
+        }
+
         res.json({ success: true, data: rows });
     } catch (error) {
         console.error("Error fetching QA queue:", error);
         res.status(500).json({ error: "Failed to fetch QA queue" });
+    }
+});
+
+// GET /api/product-posting/qa/legacy-queue?search=&department=&limit=&offset=
+// Old-DRM tasks the executive ended that QA never reviewed and the Verification
+// Manager never closed (see services/legacy-qa-queue.service.ts).
+router.get("/qa/legacy-queue", async (req: any, res: any) => {
+    try {
+        if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+        const result = await listLegacyQaQueue({
+            search: String(req.query.search || ""),
+            department: String(req.query.department || ""),
+            limit: Number(req.query.limit) || 50,
+            offset: Number(req.query.offset) || 0,
+        });
+        res.json({ success: true, ...result });
+    } catch (error) {
+        console.error("Error fetching legacy QA queue:", error);
+        res.status(500).json({ error: "Failed to fetch old DRM QA queue" });
+    }
+});
+
+// POST /api/product-posting/qa/legacy/:pk/complete — { level?, remarks? }
+// legacy_archive is read-only, so the decision goes to drm.legacy_task_qa_reviews.
+router.post("/qa/legacy/:pk/complete", async (req: any, res: any) => {
+    try {
+        if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+        if (!isQaManagerRole(req)) {
+            return res.status(403).json({ error: "Only QA can review this task." });
+        }
+        const pk = String(req.params.pk || "").replace(/^legacy-qa-/, "").trim();
+        if (!/^[0-9A-Za-z_-]{1,40}$/.test(pk)) return res.status(400).json({ error: "Invalid task id" });
+        const { level, remarks } = req.body || {};
+        const row = await completeLegacyQa(pk, getUserId(req) || null, level, remarks);
+        if (!row) return res.status(400).json({ error: "This old DRM task isn't waiting on a QA review." });
+        if (row.assignee.id) {
+            void notifyUserIds([row.assignee.id], {
+                message: `Old DRM task ${row.title} (${row.companyName}) was approved by QA.`,
+                type: "SUCCESS",
+                actorId: getUserId(req) || null,
+            }).catch(() => {});
+        }
+        res.json({ success: true });
+    } catch (error) {
+        console.error("Error completing legacy QA review:", error);
+        res.status(500).json({ error: "Failed to record QA review" });
     }
 });
 
@@ -1750,10 +1852,11 @@ router.get("/qa/dashboard-stats", async (req: any, res: any) => {
                 `
             SELECT
                 COUNT(*) FILTER (WHERE t.sent_to_qa_at IS NOT NULL OR t.qa_reviewed_at IS NOT NULL OR EXISTS (SELECT 1 FROM drm.task_status_history h WHERE h.task_id = t.id AND h.to_status = 'Blocked' AND h.notes LIKE '%"qaReturn":true%'))::int as total,
-                COUNT(*) FILTER (WHERE t.sent_to_qa_at IS NOT NULL AND t.qa_reviewed_at IS NULL)::int as pending,
+                COUNT(*) FILTER (WHERE (t.sent_to_qa_at IS NOT NULL AND t.qa_reviewed_at IS NULL) OR (${QA_AUTO_PENDING_SQL}))::int as pending,
                 COUNT(*) FILTER (WHERE t.qa_reviewed_at IS NOT NULL)::int as complete,
                 COUNT(*) FILTER (WHERE t.status = 'Blocked' AND t.sent_to_qa_at IS NULL AND EXISTS (SELECT 1 FROM drm.task_status_history h WHERE h.task_id = t.id AND h.to_status = 'Blocked' AND h.notes LIKE '%"qaReturn":true%'))::int as changing
             FROM drm.tasks t
+            JOIN drm.projects p ON p.id = t.project_id
             WHERE coalesce(t.is_deleted, false) = false ${timeFilter}
         `,
                 params,
@@ -1782,10 +1885,18 @@ router.get("/qa/dashboard-stats", async (req: any, res: any) => {
 
         const rows = statsRes.rows;
         const legacyChanging = legacyChangingRes.rows[0]?.total ?? 0;
+        // Old-DRM tasks waiting on QA all ended before 2026-12-08: count them only
+        // for the all-time view, not for a today/week period.
+        const legacyPending = from
+            ? 0
+            : await countLegacyQaPending().catch((e) => {
+                  console.error("[qa/dashboard-stats] legacy pending failed:", e);
+                  return 0;
+              });
 
         res.json({
             total: rows[0]?.total ?? 0,
-            pending: rows[0]?.pending ?? 0,
+            pending: (rows[0]?.pending ?? 0) + legacyPending,
             complete: rows[0]?.complete ?? 0,
             changing: (rows[0]?.changing ?? 0) + legacyChanging,
         });
@@ -1814,12 +1925,15 @@ router.post("/tasks/:id/qa-review", async (req: any, res: any) => {
         }
 
         const taskRes = await pool.query(
-            `SELECT id, status, sent_to_qa_at, qa_reviewed_at FROM drm.tasks WHERE id = $1`,
+            `SELECT t.id, t.status, t.sent_to_qa_at, t.qa_reviewed_at,
+                    (${QA_AUTO_PENDING_SQL}) AS auto_pending
+               FROM drm.tasks t JOIN drm.projects p ON p.id = t.project_id
+              WHERE t.id = $1`,
             [req.params.id],
         );
         if (taskRes.rowCount === 0) return res.status(404).json({ error: "Task not found" });
         const task = taskRes.rows[0];
-        if (!task.sent_to_qa_at || task.qa_reviewed_at) {
+        if ((!task.sent_to_qa_at && !task.auto_pending) || task.qa_reviewed_at) {
             return res.status(400).json({ error: "This task isn't waiting on a QA review." });
         }
 

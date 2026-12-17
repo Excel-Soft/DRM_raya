@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { DashboardPromotionAside } from "@/components/dashboard-promotion-aside";
 import { isSupportModuleEnabled } from "@/lib/feature-flags";
 import { useMutation, useQuery } from "@tanstack/react-query";
@@ -33,6 +33,7 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Button } from "@/components/ui/button";
 import { WorkflowTimeline } from "@/components/workflow-timeline";
+import { TableRowsSkeleton } from "@/components/skeletons";
  
  interface ProjectRow {
      no: number;
@@ -139,7 +140,17 @@ export function QAManagerWidget() {
     const [, setLocation] = useLocation();
     // Default "pending" — most QA work is tasks sent on earlier days still awaiting review;
     // "Today" only shows items sent to QA today (PK).
-    const [projectTab, setProjectTab] = useState<"today" | "pending" | "complete">("pending");
+    const [projectTab, setProjectTab] = useState<"today" | "pending" | "complete" | "olddrm">("pending");
+    // "Old DRM" tab: tasks ended in old DRM that QA never reviewed (/qa/legacy-queue).
+    const [listSearch, setListSearch] = useState("");
+    const [deptTab, setDeptTab] = useState<"all" | "PRODUCT_POSTING" | "DND" | "AI" | "SEO_SMM">("all");
+    const [listPage, setListPage] = useState(0);
+    const LIST_PAGE_SIZE = 20;
+    useEffect(() => { setListPage(0); }, [projectTab, deptTab, listSearch]);
+    const legacySearch = listSearch;
+    const legacyDept = deptTab;
+    const legacyPage = listPage;
+    const LEGACY_PAGE_SIZE = LIST_PAGE_SIZE;
     const [sellingPeriod, setSellingPeriod] = useState("ALL");
     const [entriesCount, setEntriesCount] = useState("10");
     const [searchQuery, setSearchQuery] = useState("");
@@ -317,6 +328,45 @@ export function QAManagerWidget() {
         }
     });
 
+    const { data: legacyQaRes, isLoading: isLoadingLegacyQa } = useQuery<{ success: boolean; data: any[]; total: number }>({
+        queryKey: ["/api/product-posting/qa/legacy-queue", legacySearch, legacyDept, legacyPage],
+        queryFn: async () => {
+            const params = new URLSearchParams({
+                search: legacySearch,
+                department: legacyDept,
+                limit: String(LEGACY_PAGE_SIZE),
+                offset: String(legacyPage * LEGACY_PAGE_SIZE),
+            });
+            const res = await apiRequest("GET", `/api/product-posting/qa/legacy-queue?${params}`);
+            return res.json();
+        },
+    });
+    const legacyTotal = legacyQaRes?.total ?? 0;
+    const legacyDeptCounts: Record<string, number> = (legacyQaRes as any)?.deptCounts || {};
+    // Unfiltered Old DRM count for the tab label (independent of search / department).
+    const { data: legacyAllRes } = useQuery<{ total: number }>({
+        queryKey: ["/api/product-posting/qa/legacy-queue", "count"],
+        queryFn: async () => (await apiRequest("GET", "/api/product-posting/qa/legacy-queue?limit=1")).json(),
+    });
+    const qaStatsLegacyAll = legacyAllRes?.total ?? 0;
+
+    const legacyQaCompleteMutation = useMutation({
+        mutationFn: async ({ taskId, remarks, level }: { taskId: string; remarks?: string; level?: string }) => {
+            const res = await apiRequest("POST", `/api/product-posting/qa/legacy/${encodeURIComponent(taskId)}/complete`, { remarks, level });
+            if (!res.ok) throw new Error((await res.json().catch(() => ({})))?.error || "Failed to save QA review");
+            return res.json();
+        },
+        onSuccess: () => {
+            queryClient.invalidateQueries({ queryKey: ["/api/product-posting/qa/legacy-queue"] });
+            queryClient.invalidateQueries({ queryKey: ["/api/product-posting/qa/queue"] });
+            queryClient.invalidateQueries({ queryKey: ["/api/product-posting/qa/dashboard-stats"] });
+            setIsStatusDialogOpen(false);
+            setStatusValue("");
+            setLevelValue("");
+            setRemarksValue("");
+        },
+    });
+
     const qaReviewMutation = useMutation({
         mutationFn: async ({ taskId, action, remarks, level }: { taskId: string; action: "complete" | "return"; remarks?: string; level?: string }) =>
             apiRequest("POST", `/api/product-posting/tasks/${taskId}/qa-review`, { action, remarks, level }),
@@ -357,8 +407,9 @@ export function QAManagerWidget() {
     // returned them, sent_to_qa_at cleared) — they belong only in Changing
     // Projects below until resubmitted, not here too. Without this filter
     // every returned task showed in both tables simultaneously.
-    const projectListData = queueRows.filter((p: any) => p.status !== 'Blocked').slice(0, 50).map((p: any, idx: number) => ({
+    const projectListData = queueRows.filter((p: any) => p.status !== 'Blocked').map((p: any, idx: number) => ({
         no: idx + 1,
+        department: p.departmentType || "",
         company: p.companyName || "N/A",
         tasker: p.assignee?.name || "Posting Executive",
         project: p.name || p.title,
@@ -480,6 +531,7 @@ export function QAManagerWidget() {
 
     const completedProjects = ((completedQaData as any)?.data || []).map((p: any, idx: number) => ({
         no: idx + 1,
+        department: p.departmentType || "",
         company: p.companyName || "N/A",
         tasker: p.assignee?.name || "Posting Executive",
         project: p.name || p.title,
@@ -495,7 +547,59 @@ export function QAManagerWidget() {
         raw: p,
     }));
 
-    const projectsToDisplay = projectTab === "today" ? todayProjects : projectTab === "pending" ? pendingProjects : completedProjects;
+    const legacyProjects = (legacyQaRes?.data || []).map((p: any, idx: number) => ({
+        no: legacyPage * LEGACY_PAGE_SIZE + idx + 1,
+        company: p.companyName || "N/A",
+        tasker: p.assignee?.name || "Unknown",
+        department: p.departmentType || "",
+        project: `${p.projectName && p.projectName !== p.title ? `${p.title} — ${p.projectName}` : p.title} (Old DRM #${p.legacyProId})`,
+        status: p.managerApproved ? "End · Manager OK" : "End",
+        qty: p.qty != null && Number(p.qty) > 0 ? String(p.qty) : "-",
+        invoiceNumber: p.invoiceNumber ? `#${p.invoiceNumber}` : "-",
+        time: p.executiveSubmittedAt
+            ? new Date(p.executiveSubmittedAt).toLocaleString("en-PK", { timeZone: "Asia/Karachi", day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: true })
+            : "N/A",
+        vmComment: "",
+        id: p.taskId,
+        links: p.links || [],
+        raw: p,
+    }));
+
+    // Today / Pending / Complete are loaded whole: search, department tab and paging
+    // happen here. Old DRM is searched, filtered and paged by the server.
+    const localRows: any[] =
+        projectTab === "today" ? todayProjects
+        : projectTab === "pending" ? pendingProjects
+        : projectTab === "complete" ? completedProjects
+        : [];
+    const searchLc = listSearch.trim().toLowerCase();
+    const localSearched = searchLc
+        ? localRows.filter((r: any) =>
+            [r.company, r.tasker, r.project, r.invoiceNumber, r.raw?.legacyProId]
+                .some((v) => String(v ?? "").toLowerCase().includes(searchLc)))
+        : localRows;
+    const deptCounts: Record<string, number> = projectTab === "olddrm"
+        ? legacyDeptCounts
+        : localSearched.reduce((acc: Record<string, number>, r: any) => {
+            acc.all = (acc.all || 0) + 1;
+            if (r.department) acc[r.department] = (acc[r.department] || 0) + 1;
+            return acc;
+        }, { all: 0 } as Record<string, number>);
+    const localFiltered = deptTab === "all" ? localSearched : localSearched.filter((r: any) => r.department === deptTab);
+    const listTotal = projectTab === "olddrm" ? legacyTotal : localFiltered.length;
+    const projectsToDisplay = projectTab === "olddrm"
+        ? legacyProjects
+        : localFiltered
+            .slice(listPage * LIST_PAGE_SIZE, (listPage + 1) * LIST_PAGE_SIZE)
+            .map((r: any, i: number) => ({ ...r, no: listPage * LIST_PAGE_SIZE + i + 1 }));
+    const DEPT_TABS: { key: typeof deptTab; label: string }[] = [
+        { key: "all", label: "All" },
+        { key: "PRODUCT_POSTING", label: "PP" },
+        { key: "DND", label: "DD" },
+        { key: "AI", label: "AI" },
+        { key: "SEO_SMM", label: "SEO/SMM" },
+    ];
+    const isLegacyRow = (row: any) => row?.raw?.source === "legacy";
 
     return (
         <div className="space-y-4 min-w-0">
@@ -562,7 +666,37 @@ export function QAManagerWidget() {
                                 >
                                     Complete Project
                                 </button>
+                                <button
+                                    onClick={() => setProjectTab("olddrm")}
+                                    className={`px-6 py-1.5 text-[12px] font-bold rounded-md transition-all ${projectTab === "olddrm" ? "bg-[#00a65a] text-white shadow-sm" : "text-gray-500 dark:text-slate-400 hover:text-gray-700 font-medium"}`}
+                                >
+                                    Old DRM{qaStatsLegacyAll ? ` (${qaStatsLegacyAll})` : ""}
+                                </button>
                             </div>
+                        </div>
+                        {projectTab === "olddrm" && (
+                            <p className="px-4 pt-3 text-[12px] text-amber-800 dark:text-amber-300">
+                                Tasks the executive ended in old DRM (since 1 Sep 2026) that QA never reviewed and the Verification Manager never closed.
+                            </p>
+                        )}
+                        <div className="flex flex-wrap items-center gap-2 px-4 py-3 border-b">
+                            <div className="flex bg-gray-100 p-1 rounded-lg dark:bg-zinc-800">
+                                {DEPT_TABS.map((d) => (
+                                    <button
+                                        key={d.key}
+                                        onClick={() => setDeptTab(d.key)}
+                                        className={`px-3 py-1 text-[12px] font-bold rounded-md transition-all ${deptTab === d.key ? "bg-[#00a65a] text-white shadow-sm" : "text-gray-500 dark:text-slate-400 hover:text-gray-700"}`}
+                                    >
+                                        {d.label} ({deptCounts[d.key] || 0})
+                                    </button>
+                                ))}
+                            </div>
+                            <Input
+                                value={listSearch}
+                                onChange={(e) => setListSearch(e.target.value)}
+                                placeholder="Search company, tasker, project, invoice #"
+                                className="h-8 w-64 text-[12px] ml-auto"
+                            />
                         </div>
                         <div className="overflow-x-auto">
                             <table className="w-full text-[13px] border-separate border-spacing-0">
@@ -576,9 +710,11 @@ export function QAManagerWidget() {
                                     </tr>
                                 </thead>
                                 <tbody className="bg-white dark:bg-zinc-900">
-                                    {projectsToDisplay.length > 0 ? (
+                                    {projectTab === "olddrm" && isLoadingLegacyQa ? (
+                                        <TableRowsSkeleton rows={6} cols={5} />
+                                    ) : projectsToDisplay.length > 0 ? (
                                         projectsToDisplay.map((row: any) => (
-                                            <tr key={row.no} className="border-b hover:bg-gray-50/50 dark:hover:bg-zinc-800 transition-colors group">
+                                            <tr key={row.id || row.no}  className="border-b hover:bg-gray-50/50 dark:hover:bg-zinc-800 transition-colors group">
                                                 <td className="px-4 py-6 text-gray-500 align-middle dark:text-zinc-400">
                                                     <div className="flex items-center gap-3">
                                                         <Checkbox className="rounded shadow-none border-gray-300 data-[state=checked]:bg-[#00a65a] data-[state=checked]:border-[#00a65a] dark:border-zinc-800" />
@@ -610,14 +746,21 @@ export function QAManagerWidget() {
                                                 </td>
                                                 <td className="px-4 py-6 align-middle">
                                                     <div className="flex items-center justify-center gap-4">
-                                                        <Database 
-                                                            className="h-5 w-5 text-[#00a65a] cursor-pointer hover:scale-110 transition-transform dark:text-zinc-400" 
-                                                            onClick={() => openDetailDialog(row)} 
+                                                        {!isLegacyRow(row) && (<>
+                                                        <Database
+                                                            className="h-5 w-5 text-[#00a65a] cursor-pointer hover:scale-110 transition-transform dark:text-zinc-400"
+                                                            onClick={() => openDetailDialog(row)}
                                                         />
-                                                        <Tag 
-                                                            className="h-5 w-5 text-[#00a65a] -rotate-45 cursor-pointer hover:scale-110 transition-transform dark:text-zinc-400" 
-                                                            onClick={() => openLinksDialog(row)} 
+                                                        <Tag
+                                                            className="h-5 w-5 text-[#00a65a] -rotate-45 cursor-pointer hover:scale-110 transition-transform dark:text-zinc-400"
+                                                            onClick={() => openLinksDialog(row)}
                                                         />
+                                                        </>)}
+                                                        {isLegacyRow(row) && row.links?.length > 0 && (
+                                                            <a href={row.links[0]} target="_blank" rel="noreferrer" title={row.links.join("\n")}>
+                                                                <Tag className="h-5 w-5 text-[#00a65a] -rotate-45 hover:scale-110 transition-transform dark:text-zinc-400" />
+                                                            </a>
+                                                        )}
                                                         {projectTab !== "complete" && (<Send 
                                                             className="h-5 w-5 text-[#00a65a] cursor-pointer hover:scale-110 transition-transform dark:text-zinc-400" 
                                                             onClick={() => openStatusDialog(row)} 
@@ -629,12 +772,19 @@ export function QAManagerWidget() {
                                     ) : (
                                         <tr>
                                             <td colSpan={5} className="py-10 text-center text-gray-400 italic font-medium">
-                                                {projectTab === "complete" && isLoadingCompletedQa ? "Loading..." : projectTab === "complete" ? "No completed projects yet" : "No projects found"}
+                                                {projectTab === "complete" && isLoadingCompletedQa ? "Loading..." : projectTab === "complete" ? "No completed projects yet" : projectTab === "olddrm" ? "No old DRM tasks waiting for QA" : "No projects found"}
                                             </td>
                                         </tr>
                                     )}
                                 </tbody>
                             </table>
+                        </div>
+                        <div className="flex items-center justify-end gap-2 px-4 py-3 border-t text-[12px] text-gray-600 dark:text-zinc-400">
+                            <span>
+                                {listTotal === 0 ? "0" : `${listPage * LIST_PAGE_SIZE + 1}–${Math.min((listPage + 1) * LIST_PAGE_SIZE, listTotal)}`} of {listTotal}
+                            </span>
+                            <Button size="sm" variant="outline" className="h-7 px-2" disabled={listPage === 0} onClick={() => setListPage((p) => Math.max(0, p - 1))}>Prev</Button>
+                            <Button size="sm" variant="outline" className="h-7 px-2" disabled={(listPage + 1) * LIST_PAGE_SIZE >= listTotal} onClick={() => setListPage((p) => p + 1)}>Next</Button>
                         </div>
                     </div>
 
@@ -928,7 +1078,7 @@ export function QAManagerWidget() {
                                                     >
                                                         Complete
                                                     </CommandItem>
-                                                    <CommandItem
+                                                    {!isLegacyRow(selectedProject) && <CommandItem
                                                         value="Changing"
                                                         onSelect={() => {
                                                             setStatusValue("Changing");
@@ -937,7 +1087,7 @@ export function QAManagerWidget() {
                                                         className={`px-3 py-2 text-[13px] cursor-pointer ${statusValue === "Changing" ? "bg-[#00a65a] text-white font-semibold" : "text-gray-600 dark:text-slate-300 hover:bg-emerald-50"}`}
                                                     >
                                                         Changing
-                                                    </CommandItem>
+                                                    </CommandItem>}
                                                 </CommandList>
                                             </Command>
                                         </PopoverContent>
@@ -1020,7 +1170,9 @@ export function QAManagerWidget() {
                                     // (complete -> VERIFICATION_PENDING, return ->
                                     // RETURNED_FOR_CHANGE) and notifies downstream roles;
                                     // no localStorage handoff queues are written.
-                                    if (selectedProject?.id) {
+                                    if (selectedProject?.id && isLegacyRow(selectedProject)) {
+                                        legacyQaCompleteMutation.mutate({ taskId: selectedProject.id, remarks: remarksValue, level: levelValue });
+                                    } else if (selectedProject?.id) {
                                         qaReviewMutation.mutate({
                                             taskId: selectedProject?.id,
                                             action: statusValue === "Changing" ? "return" : "complete",
@@ -1034,10 +1186,10 @@ export function QAManagerWidget() {
                                         setRemarksValue("");
                                     }
                                 }}
-                                disabled={!selectedProject || !statusValue || qaReviewMutation.isPending}
+                                disabled={!selectedProject || !statusValue || qaReviewMutation.isPending || legacyQaCompleteMutation.isPending}
                                 className="bg-[#00a65a] hover:bg-[#008d4c] text-white px-6 font-medium shadow-none h-9 text-[14px]"
                             >
-                                {qaReviewMutation.isPending ? "Saving..." : "Save"}
+                                {qaReviewMutation.isPending || legacyQaCompleteMutation.isPending ? "Saving..." : "Save"}
                             </Button>
                         </div>
                     </DialogContent>
