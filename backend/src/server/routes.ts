@@ -32,6 +32,7 @@ import { registerPmsPerformanceReportRoutes } from "./routes/pms-performance-rep
 import { registerPmsOverallReportRoutes } from "./routes/pms-overall-report-routes";
 import { registerDdTeamDailyReportRoutes } from "./routes/dd-team-daily-report-routes";
 import { registerAuditReportRoutes } from "./routes/audit-report-routes";
+import { registerFollowupUnlockRoutes } from "./routes/followup-unlock-routes";
 import { registerAccountSecurityRoutes } from "./routes/account-security-routes";
 import { registerStage3ReportsRoutes } from "./routes/stage3-reports-routes";
 import { registerLeaveRoutes } from "./routes/leave-routes";
@@ -439,6 +440,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   registerPmsOverallReportRoutes(app);
   registerDdTeamDailyReportRoutes(app);
   registerAuditReportRoutes(app);
+  registerFollowupUnlockRoutes(app);
   registerAccountSecurityRoutes(app);
 
   // Leave routes (protected)

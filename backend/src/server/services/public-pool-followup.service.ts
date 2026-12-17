@@ -87,10 +87,51 @@ export async function customerHasOpenPublicPoolFollowup(customerId: string): Pro
 // every other service of the company stays open to everyone. Admin-level roles
 // are not locked (checked by the caller).
 
-export type ServiceLock = { sub: string; userId: string; userName: string | null; at: Date; until: Date };
+export type ServiceLock = {
+  sub: string; userId: string; userName: string | null; at: Date; until: Date;
+  /** Latest quotation / direct invoice on this service in the 60 days (null = follow-ups only). */
+  dealAt?: Date | null;
+};
+
+/** Latest Super HOD / Admin unlock per sub-service of this customer (drm.followup_service_unlocks). */
+async function latestUnlocks(customerId: string): Promise<Map<string, { at: Date; byName: string | null; reason: string | null }>> {
+  const out = new Map<string, { at: Date; byName: string | null; reason: string | null }>();
+  try {
+    const { rows } = await pool.query(
+      `SELECT DISTINCT ON (x.sub) x.sub, x.unlocked_at, x.reason,
+              coalesce(nullif(trim(u.full_name), ''), u.name) AS by_name
+         FROM drm.followup_service_unlocks x
+         LEFT JOIN drm.users u ON u.id = x.unlocked_by
+        WHERE x.customer_id = $1::uuid
+        ORDER BY x.sub, x.unlocked_at DESC`,
+      [customerId],
+    );
+    for (const r of rows) out.set(String(r.sub), { at: new Date(r.unlocked_at), byName: r.by_name ?? null, reason: r.reason ?? null });
+  } catch (e) {
+    console.error("[service-locks] unlock lookup failed (ignored):", (e as any)?.message ?? e);
+  }
+  return out;
+}
+
+/**
+ * Locks as enforced: a follow-up-only lock (no quotation / invoice) is dropped when Super HOD /
+ * Admin unlocked it after its latest follow-up. A new follow-up after the unlock locks it again.
+ */
+export async function serviceLocksForCustomer(customerId: string, subNames: string[]): Promise<Map<string, ServiceLock>> {
+  const locks = await rawServiceLocksForCustomer(customerId, subNames);
+  if (!locks.size) return locks;
+  const unlocks = await latestUnlocks(customerId);
+  for (const [sub, lock] of Array.from(locks.entries())) {
+    const un = unlocks.get(sub);
+    if (un && !lock.dealAt && un.at >= lock.at) locks.delete(sub);
+  }
+  return locks;
+}
+
+export { latestUnlocks as latestServiceUnlocks };
 
 /** Latest activity holder per normalized sub-service name for this customer, last 60 days. */
-export async function serviceLocksForCustomer(customerId: string, subNames: string[]): Promise<Map<string, ServiceLock>> {
+export async function rawServiceLocksForCustomer(customerId: string, subNames: string[]): Promise<Map<string, ServiceLock>> {
   const wanted = Array.from(new Set(subNames.map(normServiceName).filter(Boolean)));
   const locks = new Map<string, ServiceLock>();
   if (!wanted.length) return locks;
@@ -99,13 +140,13 @@ export async function serviceLocksForCustomer(customerId: string, subNames: stri
     `
     WITH acts AS (
       SELECT l.added_by AS user_id, ${norm("l.service_type")} AS sub,
-             coalesce(l.legacy_created_at, l.created_at) AS at
+             coalesce(l.legacy_created_at, l.created_at) AS at, false AS deal
         FROM drm.follow_up_service_lines l
        WHERE l.customer_id = $1::uuid AND l.service_type IS NOT NULL AND l.added_by IS NOT NULL
          AND coalesce(l.legacy_created_at, l.created_at) >= now() - interval '${OPEN_SERVICE_DAYS} days'
       UNION ALL
       SELECT coalesce(f.created_by, f.assigned_to), ${norm("ss.name")},
-             coalesce(d.activity_at, d.created_at)
+             coalesce(d.activity_at, d.created_at), false
         FROM drm.follow_ups f
         JOIN drm.followup_subservice_details d ON d.followup_id = f.id
         JOIN drm.service_subservices ss ON ss.id = d.subservice_id
@@ -113,7 +154,7 @@ export async function serviceLocksForCustomer(customerId: string, subNames: stri
          AND coalesce(f.created_by, f.assigned_to) IS NOT NULL
          AND coalesce(d.activity_at, d.created_at) >= now() - interval '${OPEN_SERVICE_DAYS} days'
       UNION ALL
-      SELECT q.created_by::uuid, ${norm("ss.name")}, q.created_at
+      SELECT q.created_by::uuid, ${norm("ss.name")}, q.created_at, true
         FROM drm.quotations q
         JOIN drm.quotation_items qi ON qi.quotation_id = q.id
         JOIN drm.service_subservices ss ON ss.id::text = qi.product_id OR ss.name = qi.product_id
@@ -122,7 +163,8 @@ export async function serviceLocksForCustomer(customerId: string, subNames: stri
          AND q.created_at >= now() - interval '${OPEN_SERVICE_DAYS} days'
     )
     SELECT DISTINCT ON (a.sub) a.sub, a.user_id::text AS user_id, a.at,
-           coalesce(nullif(trim(u.full_name), ''), u.name) AS user_name
+           coalesce(nullif(trim(u.full_name), ''), u.name) AS user_name,
+           max(a.at) FILTER (WHERE a.deal) OVER (PARTITION BY a.sub) AS deal_at
       FROM acts a
       LEFT JOIN drm.users u ON u.id = a.user_id
      WHERE a.sub = ANY($2::text[])
@@ -135,6 +177,7 @@ export async function serviceLocksForCustomer(customerId: string, subNames: stri
     locks.set(String(r.sub), {
       sub: String(r.sub), userId: String(r.user_id), userName: r.user_name ?? null, at,
       until: new Date(at.getTime() + OPEN_SERVICE_DAYS * 86_400_000),
+      dealAt: r.deal_at ? new Date(r.deal_at) : null,
     });
   }
 
@@ -162,9 +205,12 @@ export async function serviceLocksForCustomer(customerId: string, subNames: stri
         if (!wanted.includes(sub)) continue;
         const at = new Date(r.created_at);
         const cur = locks.get(sub);
+        const dealAt = cur?.dealAt && cur.dealAt > at ? cur.dealAt : at;
         if (!cur || cur.at < at) {
           locks.set(sub, { sub, userId: String(r.user_id), userName: r.user_name ?? null, at,
-            until: new Date(at.getTime() + OPEN_SERVICE_DAYS * 86_400_000) });
+            until: new Date(at.getTime() + OPEN_SERVICE_DAYS * 86_400_000), dealAt });
+        } else {
+          cur.dealAt = dealAt;
         }
       }
     }

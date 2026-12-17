@@ -140,6 +140,7 @@ const AllowedIpList = lazy(() => import("@/pages/allowed-ip-list"));
 const SecurityPage = lazy(() => import("@/pages/drm/security"));
 const ScheduledJobsPage = lazy(() => import("@/pages/drm/scheduled-jobs"));
 const DeptWisePerformancePage = lazy(() => import("@/pages/audit/dept-wise-performance"));
+const FollowupUnlockPage = lazy(() => import("@/pages/followup-unlock"));
 
 // ---------------------------------------------------------------------------
 // Lazily loaded (code-split) heavy pages: dashboards, reports, service, PMS,
@@ -576,6 +577,7 @@ function Router() {
       <Route path="/drm/security" component={SecurityPage} />
       <Route path="/drm/scheduled-jobs" component={ScheduledJobsPage} />
       <Route path="/audit-reports/dept-wise" component={DeptWisePerformancePage} />
+      <Route path="/super-hod/followup-unlock" component={FollowupUnlockPage} />
       <Route path="/daily-reports/added-gm" component={DailyAddedGmReport} />
 
       <Route component={NotFound} />
