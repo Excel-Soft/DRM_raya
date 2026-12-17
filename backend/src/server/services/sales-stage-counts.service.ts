@@ -74,7 +74,7 @@ export async function countSalesStagesLikeOldDrm(params: {
     one(`${OWNED_CTE} SELECT count(*) AS n FROM drm.gm_entries g JOIN drm.customers c ON c.id = g.customer_id
           WHERE coalesce(g.is_deleted, false) = false AND g.sales_person_id = ANY($1::uuid[])
             AND ${ownedBy("c.id", "g.sales_person_id")} AND g.created_at >= $2 AND g.created_at <= $3
-            AND g.entry_type::text = '0'`),
+            AND (g.entry_type::text = '0' OR g.entry_type::text ILIKE 'Renew%')`),
     one(`${OWNED_CTE} SELECT count(*) AS n FROM drm.gm_entries g JOIN drm.customers c ON c.id = g.customer_id
           WHERE coalesce(g.is_deleted, false) = false AND g.sales_person_id = ANY($1::uuid[])
             AND ${ownedBy("c.id", "g.sales_person_id")} AND g.created_at >= $2 AND g.created_at <= $3

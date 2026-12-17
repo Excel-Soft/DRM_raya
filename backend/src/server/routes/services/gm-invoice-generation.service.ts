@@ -83,7 +83,7 @@ export const generateInvoicesAfterFinalGmApproval = async (gmId: string, actorUs
         -- Same New / Rc / Ec rule as the GM type shown elsewhere (dollar system receipts).
         CASE
           WHEN gm.renwal::text = '1' OR gm.entry_type = '1' OR gm.entry_type ILIKE 'New%' OR gm.gm_type::text = '1' OR gm.gm_type::text ILIKE 'New%' THEN 'New'
-          WHEN gm.renwal::text = '0' OR gm.entry_type = '0' OR gm.entry_type ILIKE 'Rc%' OR gm.gm_type::text = '0' OR gm.gm_type::text ILIKE 'Rc%' THEN 'Rc'
+          WHEN gm.renwal::text = '0' OR gm.entry_type = '0' OR gm.entry_type ILIKE 'Rc%' OR gm.entry_type ILIKE 'Renew%' OR gm.gm_type::text = '0' OR gm.gm_type::text ILIKE 'Rc%' THEN 'Rc'
           WHEN gm.renwal::text = '2' OR gm.entry_type = '2' OR gm.entry_type ILIKE 'Ec%' OR gm.gm_type::text = '2' OR gm.gm_type::text ILIKE 'Ec%' THEN 'Ec'
           WHEN gm.renwal::text = '3' OR gm.entry_type = '3' OR gm.entry_type ILIKE 'Rc-Up%' OR gm.gm_type::text = '3' OR gm.gm_type::text ILIKE 'Rc-Up%' THEN 'Rc-Up'
           ELSE 'Unknown'

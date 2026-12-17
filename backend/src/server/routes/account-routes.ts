@@ -6764,7 +6764,7 @@ export function registerAccountRoutes(app: Express) {
       const where = modernDollarFullPaymentsWhere(params, { search, start, end });
       const TYPE_SQL = `CASE
           WHEN g.renwal::text = '1' OR g.entry_type = '1' OR g.entry_type ILIKE 'New%' OR g.gm_type::text = '1' THEN 'New'
-          WHEN g.renwal::text = '0' OR g.entry_type = '0' OR g.entry_type ILIKE 'Rc%' OR g.gm_type::text = '0' THEN 'Rc'
+          WHEN g.renwal::text = '0' OR g.entry_type = '0' OR g.entry_type ILIKE 'Rc%' OR g.entry_type ILIKE 'Renew%' OR g.gm_type::text = '0' THEN 'Rc'
           WHEN g.renwal::text = '2' OR g.entry_type = '2' OR g.entry_type ILIKE 'Ec%' OR g.gm_type::text = '2' THEN 'Ec'
           WHEN g.renwal::text = '3' OR g.entry_type = '3' OR g.entry_type ILIKE 'Rc-Up%' OR g.gm_type::text = '3' THEN 'Rc-Up'
           ELSE 'New' END`;
@@ -7123,7 +7123,7 @@ export function registerAccountRoutes(app: Express) {
                g.package_type as "package",
                CASE
                   WHEN g.renwal::text = '1' OR g.entry_type = '1' OR g.entry_type ILIKE 'New%' OR g.gm_type::text = '1' OR g.gm_type::text ILIKE 'New%' THEN 'New'
-                  WHEN g.renwal::text = '0' OR g.entry_type = '0' OR g.entry_type ILIKE 'Rc%' OR g.gm_type::text = '0' OR g.gm_type::text ILIKE 'Rc%' THEN 'Rc'
+                  WHEN g.renwal::text = '0' OR g.entry_type = '0' OR g.entry_type ILIKE 'Rc%' OR g.entry_type ILIKE 'Renew%' OR g.gm_type::text = '0' OR g.gm_type::text ILIKE 'Rc%' THEN 'Rc'
                   WHEN g.renwal::text = '2' OR g.entry_type = '2' OR g.entry_type ILIKE 'Ec%' OR g.gm_type::text = '2' OR g.gm_type::text ILIKE 'Ec%' THEN 'Ec'
                   WHEN g.renwal::text = '3' OR g.entry_type = '3' OR g.entry_type ILIKE 'Rc-Up%' OR g.gm_type::text = '3' OR g.gm_type::text ILIKE 'Rc-Up%' THEN 'Rc-Up'
                   ELSE 'New'
@@ -7201,7 +7201,7 @@ export function registerAccountRoutes(app: Express) {
                package_type as "package",
                CASE
                   WHEN renwal::text = '1' OR entry_type = '1' OR entry_type ILIKE 'New%' OR gm_type::text = '1' OR gm_type::text ILIKE 'New%' THEN 'New'
-                  WHEN renwal::text = '0' OR entry_type = '0' OR entry_type ILIKE 'Rc%' OR gm_type::text = '0' OR gm_type::text ILIKE 'Rc%' THEN 'Rc'
+                  WHEN renwal::text = '0' OR entry_type = '0' OR entry_type ILIKE 'Rc%' OR entry_type ILIKE 'Renew%' OR gm_type::text = '0' OR gm_type::text ILIKE 'Rc%' THEN 'Rc'
                   WHEN renwal::text = '2' OR entry_type = '2' OR entry_type ILIKE 'Ec%' OR gm_type::text = '2' OR gm_type::text ILIKE 'Ec%' THEN 'Ec'
                   WHEN renwal::text = '3' OR entry_type = '3' OR entry_type ILIKE 'Rc-Up%' OR gm_type::text = '3' OR gm_type::text ILIKE 'Rc-Up%' THEN 'Rc-Up'
                   ELSE 'New'
@@ -8192,7 +8192,7 @@ export function registerAccountRoutes(app: Express) {
                g.package_type as "package", g.dropout, g.payment_status as "status",
                CASE
                   WHEN g.renwal::text = '1' OR g.entry_type = '1' OR g.entry_type ILIKE 'New%' OR g.gm_type::text = '1' OR g.gm_type::text ILIKE 'New%' THEN 'New'
-                  WHEN g.renwal::text = '0' OR g.entry_type = '0' OR g.entry_type ILIKE 'Rc%' OR g.gm_type::text = '0' OR g.gm_type::text ILIKE 'Rc%' THEN 'Rc'
+                  WHEN g.renwal::text = '0' OR g.entry_type = '0' OR g.entry_type ILIKE 'Rc%' OR g.entry_type ILIKE 'Renew%' OR g.gm_type::text = '0' OR g.gm_type::text ILIKE 'Rc%' THEN 'Rc'
                   WHEN g.renwal::text = '2' OR g.entry_type = '2' OR g.entry_type ILIKE 'Ec%' OR g.gm_type::text = '2' OR g.gm_type::text ILIKE 'Ec%' THEN 'Ec'
                   WHEN g.renwal::text = '3' OR g.entry_type = '3' OR g.entry_type ILIKE 'Rc-Up%' OR g.gm_type::text = '3' OR g.gm_type::text ILIKE 'Rc-Up%' THEN 'Rc-Up'
                   ELSE 'New'
@@ -8248,7 +8248,7 @@ export function registerAccountRoutes(app: Express) {
                g.package_type as "package", g.dropout, g.payment_status as "status",
                CASE
                   WHEN g.renwal::text = '1' OR g.entry_type = '1' OR g.entry_type ILIKE 'New%' OR g.gm_type::text = '1' OR g.gm_type::text ILIKE 'New%' THEN 'New'
-                  WHEN g.renwal::text = '0' OR g.entry_type = '0' OR g.entry_type ILIKE 'Rc%' OR g.gm_type::text = '0' OR g.gm_type::text ILIKE 'Rc%' THEN 'Rc'
+                  WHEN g.renwal::text = '0' OR g.entry_type = '0' OR g.entry_type ILIKE 'Rc%' OR g.entry_type ILIKE 'Renew%' OR g.gm_type::text = '0' OR g.gm_type::text ILIKE 'Rc%' THEN 'Rc'
                   WHEN g.renwal::text = '2' OR g.entry_type = '2' OR g.entry_type ILIKE 'Ec%' OR g.gm_type::text = '2' OR g.gm_type::text ILIKE 'Ec%' THEN 'Ec'
                   WHEN g.renwal::text = '3' OR g.entry_type = '3' OR g.entry_type ILIKE 'Rc-Up%' OR g.gm_type::text = '3' OR g.gm_type::text ILIKE 'Rc-Up%' THEN 'Rc-Up'
                   ELSE 'New'
@@ -8856,7 +8856,7 @@ export function registerAccountRoutes(app: Express) {
           -- payments submitted before that.
           COALESCE(ap.type, CASE
             WHEN g.renwal::text = '1' OR g.entry_type = '1' OR g.entry_type ILIKE 'New%' OR g.gm_type::text = '1' OR g.gm_type::text ILIKE 'New%' THEN 'New'
-            WHEN g.renwal::text = '0' OR g.entry_type = '0' OR g.entry_type ILIKE 'Rc%' OR g.gm_type::text = '0' OR g.gm_type::text ILIKE 'Rc%' THEN 'Rc'
+            WHEN g.renwal::text = '0' OR g.entry_type = '0' OR g.entry_type ILIKE 'Rc%' OR g.entry_type ILIKE 'Renew%' OR g.gm_type::text = '0' OR g.gm_type::text ILIKE 'Rc%' THEN 'Rc'
             WHEN g.renwal::text = '2' OR g.entry_type = '2' OR g.entry_type ILIKE 'Ec%' OR g.gm_type::text = '2' OR g.gm_type::text ILIKE 'Ec%' THEN 'Ec'
             WHEN g.renwal::text = '3' OR g.entry_type = '3' OR g.entry_type ILIKE 'Rc-Up%' OR g.gm_type::text = '3' OR g.gm_type::text ILIKE 'Rc-Up%' THEN 'Rc-Up'
             ELSE NULL

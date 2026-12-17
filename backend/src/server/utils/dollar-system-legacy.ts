@@ -421,9 +421,28 @@ const MODERN_FULL_GM_WHERE = `
 const MODERN_FULL_GM_KIND = `CASE
     WHEN g.entry_type = '1' OR g.entry_type ILIKE 'New%' THEN 'New'
     WHEN g.entry_type = '3' OR g.entry_type ILIKE 'Rc-Up%' OR g.entry_type ILIKE 'Rc Up%' THEN 'Rc-Up'
-    WHEN g.entry_type = '0' OR g.entry_type ILIKE 'Rc%' THEN 'Rc'
+    WHEN g.entry_type = '0' OR g.entry_type ILIKE 'Rc%' OR g.entry_type ILIKE 'Renew%' THEN 'Rc'
     WHEN g.entry_type = '2' OR g.entry_type ILIKE 'Ec%' THEN 'Ec'
     ELSE 'New' END`;
+
+/**
+ * Expire date of a new-app GM. The new GM form does not ask for it, so for an RC / Rc-Up / Ec GM
+ * use the customer's membership expiry from the latest earlier GM of the same DRM id (old DRM
+ * sales entered it on every GM; else that GM's date + 1 year), rolled forward a year at a time while it is more than
+ * 6 months before this GM (a renewed membership runs for a year). New GMs keep their own value.
+ */
+const MODERN_GM_EXPIRY = `CASE
+    WHEN g.expiry_date IS NOT NULL THEN to_char(g.expiry_date, 'YYYY-MM-DD')
+    WHEN (${MODERN_FULL_GM_KIND}) = 'New' THEN NULL
+    ELSE (SELECT to_char(x.b + make_interval(years => GREATEST(0, CEIL(
+                   EXTRACT(EPOCH FROM ((g.created_at - interval '6 months') - x.b)) / 31557600.0))::int), 'YYYY-MM-DD')
+            FROM (SELECT coalesce(p.expiry_date, p.created_at + interval '1 year') AS b
+                    FROM drm.gm_entries p
+                   WHERE btrim(p.drm_id) = btrim(g.drm_id) AND p.id <> g.id
+                     AND p.created_at <= g.created_at AND NOT coalesce(p.is_deleted, false)
+                     AND (p.expiry_date IS NOT NULL OR p.approval_status = 'approved')
+                   ORDER BY (p.expiry_date IS NULL), p.created_at DESC LIMIT 1) x)
+  END`;
 
 const MODERN_FULL_CUSTOMER_PAID = `btrim(coalesce(g.payment_status, '')) = 'Customer Paid'`;
 
@@ -560,7 +579,7 @@ export async function fetchLegacyDollarFullPayments(
          g.order_id,
          g.package_type,
          ${MODERN_FULL_GM_KIND},
-         g.expiry_date::text,
+         (${MODERN_GM_EXPIRY}),
          g.dropout::text,
          g.payment_status,
          to_char(g.created_at, 'YYYY-MM-DD HH24:MI:SS')
@@ -1008,7 +1027,7 @@ export async function fetchLegacyDollarPartialPayments(
         g.order_id,
         g.package_type,
         ${MODERN_FULL_GM_KIND},
-        g.expiry_date::text,
+        (${MODERN_GM_EXPIRY}),
         g.dropout::text,
         g.payment_status,
         CASE WHEN lower(coalesce(g.accountant_status, '')) IN ('approved', 'approve') THEN 'Approved' ELSE g.accountant_status END,

@@ -29,7 +29,7 @@ export function registerAdminDashboardWidgetRoutes(app: Express) {
                   coalesce(nullif(g.sales_person_name, ''), u.full_name, u.name) AS person,
                   coalesce(nullif(g.payment_status, ''), g.status::text) AS status,
                   CASE WHEN g.entry_type::text IN ('1', 'New') THEN 'New'
-                       WHEN g.entry_type::text = '0' THEN 'Rc'
+                       WHEN g.entry_type::text = '0' OR g.entry_type::text ILIKE 'Renew%' THEN 'Rc'
                        WHEN g.entry_type::text = '2' THEN 'Ec'
                        WHEN g.entry_type::text = '3' THEN 'Rc-Up'
                        WHEN g.entry_type::text = '4' THEN 'Kwa'
