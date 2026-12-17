@@ -914,6 +914,49 @@ export async function modernPartialRequiredTotals(pool: Pool): Promise<{ count: 
   return { count: Number(rows[0]?.c || 0), amount: Number(rows[0]?.a || 0) };
 }
 
+/**
+ * AB Liabilities of GMs made in the new app (the legacy block only reads webxl_verify_gm).
+ * Same rows as the Full / Partial lists' new-app side:
+ *  - Full: MODERN_FULL_GM_WHERE, split by payment_status like old acc_pay_status
+ *    (USD = customer dollar, PKR = amount); extra discount of every paid mode.
+ *  - Partial (all installments collected, Account approved): same split + installment extra discount.
+ *  - Uncompleted partials (HOD approved, installments still coming in): received
+ *    installments by receipt method (Customer Paid receipts owe nothing to Alibaba).
+ */
+async function modernAbLiabilities(pool: { query: (sql: string, params?: unknown[]) => Promise<any> }) {
+  const usd = `coalesce(g.customer_dollar, g.amount_usd, 0)`;
+  const pkr = `coalesce(g.amount_pkr, 0)`;
+  const paid = `btrim(coalesce(g.payment_status, ''))`;
+  const acc = `lower(coalesce(g.accountant_status, '')) IN ('approved', 'approve')`;
+  const hod = `lower(coalesce(g.hod_status, '')) IN ('approved', 'approve')`;
+  const agg = (where: string, u: string, k: string) => pool.query(
+    `SELECT count(*)::int AS c, coalesce(sum(${u}), 0)::float AS usd, coalesce(sum(${k}), 0)::float AS pkr
+       FROM drm.gm_entries g WHERE ${where}`,
+  ).then((r: any) => r.rows[0] || { c: 0, usd: 0, pkr: 0 });
+  const PARTIAL = `${MODERN_PARTIAL_GM_WHERE} AND ${hod}`;
+  const uncReceipts = (methods: string[]) => pool.query(
+    `SELECT count(DISTINCT g.id)::int AS c, coalesce(sum(r.amount_usd), 0)::float AS usd, coalesce(sum(r.amount_pkr), 0)::float AS pkr
+       FROM drm.gm_entries g JOIN drm.gm_partial_receipts r ON r.gm_id = g.id::text
+      WHERE ${PARTIAL} AND NOT (${acc}) AND r.method = ANY($1::text[])`,
+    [methods],
+  ).then((r: any) => r.rows[0] || { c: 0, usd: 0, pkr: 0 });
+  const PAID_MODES = `${paid} IN ('Online Paid', 'Cash Received', 'Customer Paid')`;
+  const [fo, fc, fx, po, pc, px, uo, uc, ux] = await Promise.all([
+    agg(`${MODERN_FULL_GM_WHERE} AND ${paid} = 'Online Paid'`, usd, pkr),
+    agg(`${MODERN_FULL_GM_WHERE} AND ${paid} = 'Cash Received'`, usd, pkr),
+    agg(`${MODERN_FULL_GM_WHERE} AND ${PAID_MODES} AND coalesce(g.extra_discount_usd, 0) > 0`,
+        `coalesce(g.extra_discount_usd, 0)`, `coalesce(g.extra_discount_pkr, 0)`),
+    agg(`${PARTIAL} AND ${acc} AND ${paid} = 'Online Paid'`, usd, pkr),
+    agg(`${PARTIAL} AND ${acc} AND ${paid} = 'Cash Received'`, usd, pkr),
+    agg(`${PARTIAL} AND ${acc} AND ${PAID_MODES} AND coalesce(g.extra_discount_usd, 0) > 0`,
+        `coalesce(g.extra_discount_usd, 0)`, `coalesce(g.extra_discount_pkr, 0)`),
+    uncReceipts(["Online Paid"]),
+    uncReceipts(["Cash Received"]),
+    uncReceipts(["Extra Discount Paid", "Extra Discount"]),
+  ]);
+  return { fo, fc, fx, po, pc, px, uo, uc, ux };
+}
+
 export async function fetchLegacyDollarPartialPayments(
   pool: Pool,
   opts: DollarPartialPaymentsQuery,
@@ -1575,7 +1618,7 @@ export async function computeLegacyDollarAbLiabilities(poolIn: Pool): Promise<Le
     return rows[0] || { c: 0, usd: 0, pkr: 0 };
   };
 
-  const [
+  let [
     fullOnline,
     fullCash,
     fullExtra,
@@ -1675,6 +1718,23 @@ export async function computeLegacyDollarAbLiabilities(poolIn: Pool): Promise<Le
           )`,
     ).then((r) => r.rows[0]),
   ]);
+
+  // New-app GMs: add them to the legacy totals (the legacy queries above only see old DRM).
+  const m = await modernAbLiabilities(pool);
+  const add = (a: any, b: any) => ({
+    c: Number(a?.c || 0) + Number(b?.c || 0),
+    usd: Number(a?.usd || 0) + Number(b?.usd || 0),
+    pkr: Number(a?.pkr || 0) + Number(b?.pkr || 0),
+  });
+  fullOnline = add(fullOnline, m.fo);
+  fullCash = add(fullCash, m.fc);
+  fullExtra = add(fullExtra, m.fx);
+  partialOnline = add(partialOnline, m.po);
+  partialCash = add(partialCash, m.pc);
+  partialExtra = add(partialExtra, m.px);
+  uncOnline = add(uncOnline, m.uo);
+  uncCash = add(uncCash, m.uc);
+  uncExtra = add(uncExtra, m.ux);
 
   const uncompletedCount =
     Number(uncOnline?.c || 0) + Number(uncCash?.c || 0) + Number(uncExtra?.c || 0);
