@@ -1,3 +1,4 @@
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { useState, useEffect } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { queryClient, apiRequest } from "@/lib/queryClient";
@@ -171,6 +172,7 @@ export default function CustomerManagement() {
   const [sortOrder, setSortOrder] = useState<"asc" | "desc">("desc");
   const [selectedCustomers, setSelectedCustomers] = useState<Set<string>>(new Set());
   const [expandedCustomer, setExpandedCustomer] = useState<string | null>(null);
+  const [moveConfirm, setMoveConfirm] = useState<{ id: string; name: string } | null>(null);
   const [noteDialogOpen, setNoteDialogOpen] = useState(false);
   const [noteCustomer, setNoteCustomer] = useState<CustomerWithOpportunity | null>(null);
   const [noteText, setNoteText] = useState("");
@@ -981,7 +983,7 @@ export default function CustomerManagement() {
                                     <History className="h-4 w-4 mr-2" />
                                     View History
                                   </DropdownMenuItem>
-                                  <DropdownMenuItem onClick={() => pickCustomerMutation.mutate(customer.id)}>
+                                  <DropdownMenuItem onClick={() => setMoveConfirm({ id: customer.id, name: customer.companyName || "" })}>
                                     <UserPlus className="h-4 w-4 mr-2 text-emerald-600" />
                                     Move Customer
                                   </DropdownMenuItem>
@@ -1392,6 +1394,20 @@ export default function CustomerManagement() {
             </DialogFooter>
           </DialogContent>
         </Dialog>
+      <AlertDialog open={!!moveConfirm} onOpenChange={(o) => !o && setMoveConfirm(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Move to Public Pool?</AlertDialogTitle>
+            <AlertDialogDescription>
+              <b>{moveConfirm?.name || "This customer"}</b> will leave the Private Pool and become available to all Sales Executives in the Public Pool. Are you sure?
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={() => { if (moveConfirm) pickCustomerMutation.mutate(moveConfirm.id); setMoveConfirm(null); }}>Yes, Move</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
       </div>
     </main >
   );
