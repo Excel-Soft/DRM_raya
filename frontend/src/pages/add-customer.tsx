@@ -219,9 +219,10 @@ const REGIONS = ["UAE", "USA", "Pakistan"];
 // checkbox) doesn't force the entire 1600-line form — the other two of these
 // sections plus every Card/Select above — to re-render on every keystroke.
 const EmailFieldsList = memo(function EmailFieldsList({
-  emails, fieldChecks, onChange, onBlur, onAdd, onRemove,
+  emails, fieldChecks, onChange, onBlur, onAdd, onRemove, error,
 }: {
   emails: string[];
+  error?: string;
   fieldChecks: Record<string, { available: boolean; message: string }>;
   onChange: (index: number, value: string) => void;
   onBlur: (index: number, value: string) => void;
@@ -262,6 +263,10 @@ const EmailFieldsList = memo(function EmailFieldsList({
                 {fieldChecks[`email_${index}`].message}
               </p>
             )}
+            {/* Form validation error (required / format) — was never shown, so Save did nothing silently. */}
+            {index === 0 && error && !fieldChecks[`email_0`]?.message && (
+              <p className="text-xs font-medium text-destructive mt-1">{error}</p>
+            )}
           </div>
         );
       })}
@@ -270,9 +275,10 @@ const EmailFieldsList = memo(function EmailFieldsList({
 });
 
 const MobileFieldsList = memo(function MobileFieldsList({
-  mobiles, fieldChecks, onChange, onBlur, onAdd, onRemove, internationalMobile,
+  mobiles, fieldChecks, onChange, onBlur, onAdd, onRemove, internationalMobile, error,
 }: {
   mobiles: string[];
+  error?: string;
   fieldChecks: Record<string, { available: boolean; message: string }>;
   onChange: (index: number, value: string) => void;
   onBlur: (index: number, value: string) => void;
@@ -322,6 +328,10 @@ const MobileFieldsList = memo(function MobileFieldsList({
               <p className="text-xs font-medium text-destructive mt-1">
                 {fieldChecks[`mobile_${index}`].message}
               </p>
+            )}
+            {/* Form validation error (required / format) — was never shown, so Save did nothing silently. */}
+            {index === 0 && error && !fieldChecks[`mobile_0`]?.message && (
+              <p className="text-xs font-medium text-destructive mt-1">{error}</p>
             )}
           </div>
         );
@@ -715,6 +725,21 @@ export default function AddCustomer() {
       });
     },
   });
+
+  // Any field that fails validation: say which, instead of Save silently doing nothing.
+  const FIELD_LABELS: Record<string, string> = {
+    companyName: "Company Name", title: "Title", accountName: "Account Holder Name",
+    email: "Email", mobile: "Mobile", phone: "Phone", cnic: "CNIC", ntn: "NTN",
+  };
+  const onInvalid = (errors: Record<string, any>) => {
+    const keys = Object.keys(errors);
+    if (!keys.length) return;
+    const list = keys.map((k) => `${FIELD_LABELS[k] || k}: ${errors[k]?.message || "invalid"}`);
+    toast({ title: "Please fix the form", description: list.join(" · "), variant: "destructive" });
+    const first = document.querySelector(`[name="${keys[0]}"], [data-testid="input-${keys[0]}-0"]`) as HTMLElement | null;
+    first?.scrollIntoView({ behavior: "smooth", block: "center" });
+    first?.focus?.();
+  };
 
   const onSubmit = (data: CustomerFormData) => {
     // Check if there are any existing errors flagged by our API checks
@@ -1242,7 +1267,7 @@ export default function AddCustomer() {
       </div>
 
       <Form {...form}>
-        <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-6">
+        <form onSubmit={form.handleSubmit(onSubmit, onInvalid)} className="space-y-6">
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             <Card>
               <CardHeader>
@@ -1612,6 +1637,7 @@ export default function AddCustomer() {
                   onBlur={handleEmailBlur}
                   onAdd={addEmailField}
                   onRemove={removeEmailField}
+                  error={form.formState.errors.email?.message as string | undefined}
                 />
 
                 <FormField
@@ -1644,6 +1670,7 @@ export default function AddCustomer() {
                   onAdd={addMobileField}
                   onRemove={removeMobileField}
                   internationalMobile={!!internationalMobile}
+                  error={form.formState.errors.mobile?.message as string | undefined}
                 />
 
                 <FormField
