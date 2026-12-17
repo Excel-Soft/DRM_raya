@@ -1003,11 +1003,25 @@ async function fetchPpQueueInvoiceInfo(projectIds: string[]): Promise<Map<string
                 coalesce(ppi.invoice_number, inv.invoice_number) AS invoice_number,
                 coalesce(ppi.created_at, inv.created_at) AS inv_created,
                 -- Invoice made in this app from a quotation (drm.invoices, linked by
-                -- legacy_source_id): product count = quantity of its posting item(s).
+                -- legacy_source_id): product count = quantity of its posting item(s). When a
+                -- line has qty 1 the count was typed elsewhere (as in old DRM): the number in
+                -- the detail ("product posting 300"), else unit price x qty ($1 per product,
+                -- e.g. unit price 300 x 1 on INV-00009).
                 (SELECT coalesce(
-                          sum((it->>'quantity')::numeric) FILTER (WHERE it->>'name' ILIKE '%posting%'),
-                          max((it->>'quantity')::numeric))::int
+                          sum(x.cnt) FILTER (WHERE it->>'name' ILIKE '%posting%' OR it->>'productId' ILIKE '%posting%'),
+                          max(x.cnt))::int
                    FROM jsonb_array_elements(CASE WHEN pg_input_is_valid(inv.items, 'jsonb') AND left(btrim(inv.items), 1) = '[' THEN inv.items::jsonb ELSE '[]'::jsonb END) it
+                  CROSS JOIN LATERAL (
+                    SELECT CASE
+                             WHEN (it->>'quantity')::numeric > 1 THEN (it->>'quantity')::numeric
+                             WHEN substring(coalesce(it->>'detail', '') from '(?i)posting\\s*([0-9]+)') IS NOT NULL
+                               THEN substring(it->>'detail' from '(?i)posting\\s*([0-9]+)')::numeric
+                             WHEN coalesce(it->>'unitPrice', '') ~ '^[0-9]+([.][0-9]+)?$'
+                                  AND round((it->>'unitPrice')::numeric * (it->>'quantity')::numeric) > 1
+                               THEN round((it->>'unitPrice')::numeric * (it->>'quantity')::numeric)
+                             ELSE (it->>'quantity')::numeric
+                           END AS cnt
+                  ) x
                   WHERE (it->>'quantity') ~ '^[0-9]+([.][0-9]+)?$') AS app_inv_qty
            FROM drm.projects p
            LEFT JOIN migration_meta.migration_legacy_ids m
