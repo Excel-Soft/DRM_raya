@@ -10,6 +10,8 @@ import { apiRequestJson } from "@/lib/queryClient";
 import { QuotationDocumentDialog } from "@/components/invoice/QuotationDocumentDialog";
 import { TableRowsSkeleton } from "@/components/skeletons";
 import { cn } from "@/lib/utils";
+import { utils, writeFile } from "xlsx";
+import { Download } from "lucide-react";
 
 /**
  * IT Quotation Report — quotations made by the IT team (IT executives / IT managers):
@@ -43,6 +45,22 @@ type Resp = {
 
 const STATUSES = ["All", "Pending", "Approved", "Rejected"] as const;
 
+/** Detailed status filter (dropdown). `base` is what the server filters on; `match` narrows client-side. */
+const STATUS_OPTIONS: { value: string; label: string; base: (typeof STATUSES)[number]; match?: (r: Row) => boolean }[] = [
+  { value: "All", label: "All Statuses", base: "All" },
+  { value: "Pending", label: "Pending (all)", base: "Pending" },
+  { value: "PendingNotSubmitted", label: "Pending (not submitted)", base: "Pending", match: (r) => !r.submitted },
+  { value: "PendingSubmitted", label: "Pending (submitted to HOD)", base: "Pending", match: (r) => r.submitted },
+  { value: "Approved", label: "Approved (all)", base: "Approved" },
+  { value: "ApprovedInvoice", label: "Approved - Invoice made", base: "Approved", match: (r) => r.converted === "Invoice" },
+  { value: "ApprovedGM", label: "Approved - GM made", base: "Approved", match: (r) => r.converted === "GM" },
+  { value: "ApprovedNotConverted", label: "Approved - not converted", base: "Approved", match: (r) => !r.converted },
+  { value: "Rejected", label: "Rejected", base: "Rejected" },
+];
+
+const statusLabel = (r: Row) =>
+  (r.status === "Pending" && !r.submitted ? "Pending (not submitted)" : r.status) + (r.converted ? ` - ${r.converted}` : "");
+
 const statusClass: Record<string, string> = {
   Approved: "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400",
   Pending: "bg-amber-100 text-amber-700 dark:bg-amber-950/40 dark:text-amber-400",
@@ -54,7 +72,9 @@ export default function ItQuotationReport() {
   const [startDate, setStartDate] = useState(today);
   const [endDate, setEndDate] = useState(today);
   const [applied, setApplied] = useState({ startDate: today, endDate: today });
-  const [status, setStatus] = useState<(typeof STATUSES)[number]>("All");
+  const [statusOpt, setStatusOpt] = useState("All");
+  const statusDef = STATUS_OPTIONS.find((o) => o.value === statusOpt) ?? STATUS_OPTIONS[0];
+  const status = statusDef.base;
   const [createdBy, setCreatedBy] = useState("");
   const [qType, setQType] = useState<"All" | "New" | "Renewal">("All");
   const [search, setSearch] = useState("");
@@ -72,13 +92,14 @@ export default function ItQuotationReport() {
   });
 
   const rows = useMemo(() => {
-    const all = data?.rows ?? [];
+    let all = data?.rows ?? [];
+    if (statusDef.match) all = all.filter(statusDef.match);
     const q = search.trim().toLowerCase();
     if (!q) return all;
     return all.filter((r) =>
       [r.company, r.services, r.createdBy].some((v) => String(v || "").toLowerCase().includes(q)),
     );
-  }, [data, search]);
+  }, [data, search, statusDef]);
 
   const totals = useMemo(
     () => rows.reduce((a, r) => ({ usd: a.usd + (r.amountUsd || 0), pkr: a.pkr + (r.amountPkr || 0) }), { usd: 0, pkr: 0 }),
@@ -87,6 +108,33 @@ export default function ItQuotationReport() {
 
   const s = data?.summary;
   const forbidden = (error as any)?.message?.includes("403") || (error as any)?.status === 403;
+
+  const exportXls = () => {
+    const sheet = rows.map((r, i) => ({
+      "#": i + 1,
+      Date: format(new Date(r.date), "dd MMM yyyy, hh:mm a"),
+      Company: r.company,
+      Services: r.services,
+      Type: r.quotationType || "New",
+      "Created By": r.createdBy,
+      "Amount $": Number(r.amountUsd || 0),
+      "Amount PKR": r.amountPkr != null ? Math.round(r.amountPkr) : "",
+      Status: statusLabel(r),
+      "HOD Comment": r.hodComment || "",
+      "Reviewed By": r.reviewedBy || "",
+      "Reviewed At": r.reviewedAt ? format(new Date(r.reviewedAt), "dd MMM yyyy, hh:mm a") : "",
+    }));
+    sheet.push({
+      "#": "" as any, Date: "", Company: "TOTAL", Services: "", Type: "", "Created By": "",
+      "Amount $": Math.round(totals.usd * 100) / 100, "Amount PKR": Math.round(totals.pkr),
+      Status: "", "HOD Comment": "", "Reviewed By": "", "Reviewed At": "",
+    });
+    const ws = utils.json_to_sheet(sheet);
+    ws["!cols"] = [5, 20, 30, 45, 10, 24, 12, 12, 26, 35, 20, 20].map((wch) => ({ wch }));
+    const wb = utils.book_new();
+    utils.book_append_sheet(wb, ws, "IT Quotations");
+    writeFile(wb, `it_quotation_report_${applied.startDate}_to_${applied.endDate}.xlsx`);
+  };
 
   const quick = (days: number) => {
     const end = new Date();
@@ -139,10 +187,10 @@ export default function ItQuotationReport() {
                 <button
                   key={st}
                   type="button"
-                  onClick={() => setStatus(st)}
+                  onClick={() => setStatusOpt(st)}
                   className={cn(
                     "rounded-lg border p-3 text-left transition-colors dark:border-zinc-800",
-                    status === st ? "border-[#00a65a] bg-emerald-50 dark:bg-emerald-950/20" : "hover:bg-gray-50 dark:hover:bg-zinc-800",
+                    statusOpt === st ? "border-[#00a65a] bg-emerald-50 dark:bg-emerald-950/20" : "hover:bg-gray-50 dark:hover:bg-zinc-800",
                   )}
                 >
                   <div className="text-[11px] font-bold uppercase text-gray-500 dark:text-zinc-400">{st === "All" ? "Total" : st}</div>
@@ -178,6 +226,18 @@ export default function ItQuotationReport() {
                 <option value="Renewal">Renewal</option>
               </select>
             </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs text-gray-500">Status</Label>
+              <select
+                value={statusOpt}
+                onChange={(e) => setStatusOpt(e.target.value)}
+                className="h-10 min-w-[200px] rounded-md border border-input bg-background px-3 text-sm dark:bg-zinc-900 dark:border-zinc-800"
+              >
+                {STATUS_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>{o.label}</option>
+                ))}
+              </select>
+            </div>
             <div className="space-y-1.5 flex-1 min-w-[220px]">
               <Label className="text-xs text-gray-500">Search</Label>
               <Input placeholder="Company, service or person..." value={search} onChange={(e) => setSearch(e.target.value)} />
@@ -185,6 +245,9 @@ export default function ItQuotationReport() {
             <div className="text-xs text-gray-500 dark:text-zinc-400 pb-2">
               {rows.length} quotation{rows.length === 1 ? "" : "s"} · ${totals.usd.toLocaleString(undefined, { maximumFractionDigits: 2 })} · Rs. {Math.round(totals.pkr).toLocaleString()}
             </div>
+            <Button variant="outline" onClick={exportXls} disabled={isLoading || rows.length === 0} className="gap-1.5">
+              <Download className="h-4 w-4" /> Export XLS
+            </Button>
           </div>
 
           <div className={cn("border rounded-md overflow-x-auto dark:border-zinc-800", isFetching && !isLoading && "opacity-60")}>
