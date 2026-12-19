@@ -1,4 +1,5 @@
 import { Switch, Route, Redirect, useLocation } from "wouter";
+import { DEPT_REPORTS } from "@/pages/audit/dept-report-config";
 import { reportPageView } from "@/lib/page-view-audit";
 import { queryClient } from "./lib/queryClient";
 import { QueryClientProvider } from "@tanstack/react-query";
@@ -144,6 +145,11 @@ const DeptSizeBudgetPage = lazy(() => import("@/pages/audit/dept-size-budget"));
 const AdminExpenseSplitPage = lazy(() => import("@/pages/audit/admin-expense-split"));
 const SalesDeptReportPage = lazy(() => import("@/pages/audit/sales-dept"));
 const AbServiceDeptReportPage = lazy(() => import("@/pages/audit/ab-service-dept"));
+const CeoHomeStaffReportPage = lazy(() => import("@/pages/audit/ceo-home-staff"));
+const AdminExpenseDetailsPage = lazy(() => import("@/pages/audit/admin-expense-details"));
+const ProfitLossKpiPage = lazy(() => import("@/pages/audit/profit-loss-kpi"));
+const ShiftManagementPage = lazy(() => import("@/pages/hr/shift-management"));
+const DeptReportPage = lazy(() => import("@/pages/audit/dept-report-page"));
 const FollowupUnlockPage = lazy(() => import("@/pages/followup-unlock"));
 
 // ---------------------------------------------------------------------------
@@ -203,6 +209,7 @@ const HodMeetingReport = lazy(() => import("@/pages/hod-meeting-report"));
 const QuotationReport = lazy(() => import("@/pages/quotation-report"));
 const ItQuotationReport = lazy(() => import("@/pages/it-quotation-report"));
 const ItRenewalNoQuotationReport = lazy(() => import("@/pages/it-renewal-no-quotation-report"));
+const ItDhsInvoicesPage = lazy(() => import("@/pages/it-dhs-invoices"));
 const NotificationsPage = lazy(() => import("@/pages/notifications"));
 const ReportsProjects = lazy(() => import("@/pages/reports-projects"));
 const ReportsDayTarget = lazy(() => import("@/pages/reports-day-target"));
@@ -401,6 +408,7 @@ function Router() {
       <Route path="/hr/attendance/todo" component={AttendanceTodo} />
       <Route path="/hr/leave-request" component={LeaveRequest} />
       <Route path="/hr/overtime" component={OvertimeSubmission} />
+      <Route path="/hr/shift-management" component={ShiftManagementPage} />
       <Route path="/hr/loan" component={LoanRequest} />
       <Route path="/projects/upcoming" component={UpcomingProjectPage} />
       <Route path="/pms/tasks" component={PmsTasks} />
@@ -481,6 +489,7 @@ function Router() {
       <Route path="/reports/quotation-report" component={QuotationReport} />
       <Route path="/reports/it-quotation-report" component={ItQuotationReport} />
       <Route path="/reports/it-renewal-no-quotation" component={ItRenewalNoQuotationReport} />
+      <Route path="/reports/it-dhs-invoices" component={ItDhsInvoicesPage} />
       <Route path="/notifications" component={NotificationsPage} />
       <Route path="/reports/projects" component={ReportsProjects} />
       <Route path="/reports/day-target" component={ReportsDayTarget} />
@@ -583,8 +592,14 @@ function Router() {
       <Route path="/audit-reports/dept-wise" component={DeptWisePerformancePage} />
       <Route path="/audit-reports/dept-size" component={DeptSizeBudgetPage} />
       <Route path="/audit-reports/admin-expense-split" component={AdminExpenseSplitPage} />
+      <Route path="/audit-reports/admin-expense-details" component={AdminExpenseDetailsPage} />
+      <Route path="/audit-reports/profit-loss-kpi" component={ProfitLossKpiPage} />
       <Route path="/audit-reports/sales-dept" component={SalesDeptReportPage} />
       <Route path="/audit-reports/ab-service-dept" component={AbServiceDeptReportPage} />
+      <Route path="/audit-reports/ceo-home-staff" component={CeoHomeStaffReportPage} />
+      {DEPT_REPORTS.map((c) => (
+        <Route key={c.slug} path={`/audit-reports/${c.slug}`} component={DeptReportPage} />
+      ))}
       <Route path="/super-hod/followup-unlock" component={FollowupUnlockPage} />
       <Route path="/daily-reports/added-gm" component={DailyAddedGmReport} />
 

@@ -1,3 +1,4 @@
+import { DEPT_REPORTS } from "@/pages/audit/dept-report-config";
 import {
   LayoutDashboard,
   Users,
@@ -159,6 +160,7 @@ const menuItems: MenuItem[] = [
       { title: "Leave Request", url: "/hr/leave-request", icon: Calendar, slug: "leave-form" },
       { title: "Overtime Submission", url: "/hr/overtime", icon: Timer, slug: "over-time" },
       { title: "Loan / Advance Salary", url: "/hr/loan", icon: Banknote, slug: "advance-salary" },
+      { title: "Shift Management", url: "/hr/shift-management", icon: Clock, slug: "shift-management", newPage: true },
     ],
   },
   {
@@ -234,11 +236,15 @@ const menuItems: MenuItem[] = [
     // Admin only: no DRM Permission row exists for this menu, so only real admins see it.
     title: "Audit Reports", icon: ClipboardCheck, permKey: "Audit Reports",
     items: [
+      { title: "Profit and Loss KPI Report", url: "/audit-reports/profit-loss-kpi", icon: Building2 },
       { title: "Dept Wise Performance", url: "/audit-reports/dept-wise", icon: Building2 },
       { title: "Dept Size & Budget", url: "/audit-reports/dept-size", icon: Building2 },
       { title: "Admin Expenses Split", url: "/audit-reports/admin-expense-split", icon: Building2 },
+      { title: "Admin Expenses Details", url: "/audit-reports/admin-expense-details", icon: Building2 },
       { title: "Sales Dept Report", url: "/audit-reports/sales-dept", icon: Building2 },
       { title: "AB Service Dept Report", url: "/audit-reports/ab-service-dept", icon: Building2 },
+      { title: "CEO Home Staff Report", url: "/audit-reports/ceo-home-staff", icon: Building2 },
+      ...DEPT_REPORTS.map((c) => ({ title: c.title, url: `/audit-reports/${c.slug}`, icon: Building2 })),
     ],
   },
   {
@@ -497,6 +503,7 @@ export function AppSidebar() {
     super_hod: "/dashboard/super-hod",
     hod: "/dashboard/hod",
     dd_manager: "/dashboard/dd-manager",
+    dd_assistant_manager: "/dashboard/dd-manager",
     dd_executive: "/dashboard/dd-executive",
     qa_manager: "/qa/manager",
     verification_manager: "/verification/manager",
@@ -550,6 +557,15 @@ export function AppSidebar() {
       const isAdminTier = currentUserRoles.some((r) =>
         ["admin", "super_admin", "administrator", "adm"].includes(r),
       );
+
+      // Shift Management (2026-12-18): Admin and Account Manager only.
+      if (
+        subItem.url === "/hr/shift-management"
+        && !isAdminTier
+        && !currentUserRoles.includes("account_manager")
+      ) {
+         return false;
+      }
 
       // Hide Invoice Pool for reception_manager (sales-only feature)
       if (subItem.title === "Invoice Pool" && currentUserRoles.includes("reception_manager")) {
