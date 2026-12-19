@@ -370,6 +370,7 @@ export default function AccountGmEntries() {
     extraDiscountPkr: e.extraPkrDiscount || e.extraDiscountPkr || e.extra_discount_pkr,
     totalDiscount: e.totalDiscount || (Number(e.abDiscount || e.alibaba_discount_usd || 0) + Number(e.extraDiscount || e.extra_discount_usd || e.extraDiscountDollar || 0)).toString(),
     paymentProofUrl: e.paymentProofUrl || e.payment_proof_url,
+    paymentStatus: e.paymentStatus || e.payment_status,
     payDate: e.paymentDate || e.payDate || e.pay_date,
     createdAt: e.createdAt || e.created_at,
     // is_loan / is_partial_payment are 0/1 integers in the DB. As raw numbers,

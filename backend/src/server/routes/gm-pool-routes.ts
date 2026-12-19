@@ -850,6 +850,10 @@ export function registerGmPoolRoutes(app: Express) {
           dropout,
           extension,
           payment_proof_url as "paymentProofUrl",
+          -- Added by = the person who entered the GM (e.g. a Service Executive adding an RC GM
+          -- for a sales person); falls back to the creator's user name.
+          coalesce(nullif(btrim(added_by_name), ''),
+                   (select u.full_name from drm.users u where u.id = gm_entries.created_by)) as "addedByName",
           -- Pay Date: old-DRM entries carry it in webxl_verify_gm.pay_date (no gm_entries column)
           (select nullif(nullif(btrim(lv.pay_date), ''), '0000-00-00 00:00:00')
              from migration_meta.migration_legacy_ids lm
