@@ -326,6 +326,34 @@ router.put("/documents/:id/verify", async (req: any, res: any) => {
     }
 });
 
+/**
+ * Files the sales person uploaded for an old-DRM project in the old DRM
+ * (legacy_archive.webxl_project_img.images = "<stored name>|<original name>", read only).
+ * Only the names and dates are known here; the files themselves stay on the old server.
+ */
+async function legacyProjectFiles(projectId: string): Promise<Array<{ name: string; storedName: string; uploadedAt: string | null }>> {
+    try {
+        const r = await pool.query(`
+            SELECT img.images, img.create_date
+              FROM migration_meta.migration_legacy_ids m
+              JOIN legacy_archive.webxl_project_img img ON btrim(img.pid) = btrim(m.legacy_id)
+             WHERE m.modern_table = 'projects' AND m.modern_id = $1::text
+               AND nullif(btrim(img.images), '') IS NOT NULL
+             ORDER BY img._legacy_pk::bigint DESC
+             LIMIT 20`, [String(projectId)]);
+        return r.rows.map((x: any) => {
+            const [stored, original] = String(x.images).split("|");
+            return {
+                storedName: (stored || "").trim(),
+                name: (original || stored || "").trim(),
+                uploadedAt: x.create_date ? String(x.create_date) : null,
+            };
+        });
+    } catch {
+        return [];
+    }
+}
+
 // GET /api/projects/:id/details - Fetch project details
 router.get("/:id/details", async (req: any, res: any) => {
     try {
@@ -383,6 +411,7 @@ router.get("/:id/details", async (req: any, res: any) => {
                 return res.json({ data: {
                     project: projectRes.rows[0],
                     createdAt: projectRes.rows[0].createdAt,
+                    legacyFiles: await legacyProjectFiles(String(id)),
                     ...(legacy ? {
                         packageName: pick("package"),
                         minisiteUrl: pick("web_url"),
@@ -413,7 +442,8 @@ router.get("/:id/details", async (req: any, res: any) => {
                 detailNotes: row.detail_notes,
                 evidenceUrl: row.evidence_url,
                 createdAt: row.created_at,
-                updatedAt: row.updated_at
+                updatedAt: row.updated_at,
+                legacyFiles: await legacyProjectFiles(String(id)),
             }
         });
     } catch (error) {

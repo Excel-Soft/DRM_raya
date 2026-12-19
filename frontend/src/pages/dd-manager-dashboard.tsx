@@ -106,11 +106,28 @@ import { RoleGroupedUserSelect } from "@/components/role-grouped-user-select";
 import { filterDdExecutiveUsers } from "@/lib/dd-executive-users";
 import { apiRequestJson } from "@/lib/queryClient";
 
+const UUID_RX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export default function DDManagerDashboard() {
     const [, setLocation] = useLocation();
     const { toast } = useToast();
     const queryClientObj = useQueryClient();
     const [activeTab, setActiveTab] = useState("waiting");
+    // D&D Assistant Manager assigns the projects the D&D Manager approved, so their
+    // dashboard opens on "Manager Approved Projects" (the D&D Manager starts on Pending).
+    const { data: meData } = useQuery({
+        queryKey: ["/api/auth/me"],
+        queryFn: async () => (await apiRequest("GET", "/api/auth/me")).json(),
+    });
+    const actingRole = String((meData as any)?.activeRoleId || (meData as any)?.user?.activeRoleId || (meData as any)?.role || (meData as any)?.user?.role || "");
+    const isAssistantManager = actingRole === "dd_assistant_manager";
+    const [tabChosen, setTabChosen] = useState(false);
+    useEffect(() => {
+        if (actingRole === "dd_assistant_manager" && (!tabChosen || activeTab === "waiting")) {
+            setActiveTab("approved");
+            setTabChosen(true);
+        }
+    }, [actingRole, tabChosen, activeTab]);
     const [projectQueueSearch, setProjectQueueSearch] = useState("");
     const [storageSync, setStorageSync] = useState(0);
     const [hubPeriod, setHubPeriod] = useState("OverAll");
@@ -149,10 +166,14 @@ export default function DDManagerDashboard() {
 
     const transitionWorkflowMutation = useMutation({
         mutationFn: async (projectId: string) => {
-            return await apiRequest("POST", `/api/product-posting/workflows/${projectId}/transition`, {
-                status: "APPROVED",
-                notes: "Verified by D&D Manager"
+            // /api/product-posting/workflows/:id/transition never existed (every call 404'd);
+            // the document verify endpoint accepts the project id when there is no document.
+            const res = await apiRequest("PUT", `/api/projects/documents/${projectId}/verify`, {
+                action: "APPROVE",
+                reason: "Verified by D&D Manager"
             });
+            await throwIfResNotOk(res);
+            return res;
         },
         onSuccess: () => {
             toast({ title: "Project Verified successfully" });
@@ -419,7 +440,8 @@ export default function DDManagerDashboard() {
         if (!q) return rows;
         return rows.filter((row: any) =>
             String(row.company || "").toLowerCase().includes(q) ||
-            String(row.project || "").toLowerCase().includes(q)
+            String(row.project || "").toLowerCase().includes(q) ||
+            String(row.salesPerson || "").toLowerCase().includes(q)
         );
     };
     // waiting = no task assigned yet; assigned = a task has been given (moves out of Waiting).
@@ -471,7 +493,7 @@ export default function DDManagerDashboard() {
     return (
         <div className="flex-1 overflow-auto bg-background">
             <div className="wide-page p-4 sm:p-6 space-y-6">
-                <Breadcrumb items={[{ label: "DASHBOARD" }, { label: "D&D MANAGER" }]} />
+                <Breadcrumb items={[{ label: "DASHBOARD" }, { label: isAssistantManager ? "D&D ASSISTANT MANAGER" : "D&D MANAGER" }]} />
 
                 <div className="flex items-center justify-between">
                     <div className="space-y-0.5">
@@ -550,14 +572,16 @@ export default function DDManagerDashboard() {
                                 
                                 <div className="flex bg-muted p-1.5 rounded-xl gap-2 border border-border/50">
                                     {[
-                                        { id: 'waiting', label: 'Pending Project' },
+                                        // Pending Project = the D&D Manager's approval list; the Assistant
+                                        // Manager only assigns approved projects, so it is hidden for them.
+                                        ...(isAssistantManager ? [] : [{ id: 'waiting', label: 'Pending Project' }]),
                                         { id: 'assigned', label: 'Assigned Task' },
                                         { id: 'delay', label: 'Delayed Project' },
                                         { id: 'approved', label: 'Manager Approved Projects' }
                                     ].map((tab) => (
                                         <button
                                             key={tab.id}
-                                            onClick={() => { setActiveTab(tab.id); setQueuePage(1); }}
+                                            onClick={() => { setTabChosen(true); setActiveTab(tab.id); setQueuePage(1); }}
                                             className={cn(
                                                 "px-6 py-2 rounded-lg text-[12px] font-bold transition-all duration-300",
                                                 activeTab === tab.id 
@@ -628,6 +652,9 @@ export default function DDManagerDashboard() {
                                                         <Activity className="h-3 w-3" />
                                                         {row.project}
                                                     </span>
+                                                    {row.salesPerson ? (
+                                                        <span className="text-[11px] font-semibold text-emerald-700 mt-1">Sales: {row.salesPerson}</span>
+                                                    ) : null}
                                                     {activeTab === "delay" && row.person ? (
                                                         <span className="text-[11px] font-semibold text-rose-600 mt-1">
                                                             {row.person}
@@ -1113,6 +1140,11 @@ export default function DDManagerDashboard() {
                                                 <p className="text-[15px] text-gray-500 font-medium dark:text-zinc-400">
                                                     {projectDetails?.project?.companyName || "N/A"}
                                                 </p>
+                                                {selectedDoc?.rawRow?.salesPerson && (
+                                                    <p className="text-[13px] text-emerald-700 font-semibold mt-0.5 dark:text-emerald-400">
+                                                        Sales Person: {selectedDoc.rawRow.salesPerson}
+                                                    </p>
+                                                )}
                                             </div>
                                         </div>
                                         <div className="flex items-start gap-2.5 pt-1 pr-2">
@@ -1134,6 +1166,7 @@ export default function DDManagerDashboard() {
                                             {[
                                                 { label: "Product_detail_add", value: String(projectDetails?.project?.id ?? "").slice(0, 8) || "N/A" },
                                                 { label: "Company", value: projectDetails?.project?.companyName || selectedDoc?.projectName || "N/A" },
+                                                { label: "Sales Person", value: selectedDoc?.rawRow?.salesPerson || "N/A" },
                                                 { label: "Package", value: projectDetails?.packageName || "Basic Plus" },
                                                 { label: "Web_url", value: projectDetails?.minisiteUrl || "N/A" },
                                                 { label: "Phone", value: projectDetails?.phone || "N/A" },
@@ -1217,30 +1250,24 @@ export default function DDManagerDashboard() {
                                             <Button
                                                 className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold h-10 px-8 rounded shadow-md transition-all active:scale-95 text-[13px]"
                                                 onClick={() => {
-                                                    if (!selectedDoc.id && selectedDoc?.rawRow?.itemType === 'PRODUCT_POSTING') {
-                                                        transitionWorkflowMutation.mutate(selectedDoc.projectId);
-                                                        setVerifyDocModalOpen(false);
-                                                    } else {
-                                                        verifyDocMutation.mutate({ id: selectedDoc.id, action: 'APPROVE' });
-                                                    }
+                                                    // No document row (old-DRM project, or Minisite / Listing Page):
+                                                    // the verify endpoint takes the project id and stores the decision on its workflow.
+                                                    const verifyId = selectedDoc.id || (UUID_RX.test(String(selectedDoc.projectId || "")) ? selectedDoc.projectId : null);
+                                                    if (verifyId) verifyDocMutation.mutate({ id: verifyId, action: 'APPROVE' });
                                                 }}
-                                                disabled={verifyDocMutation.isPending || transitionWorkflowMutation.isPending || (!selectedDoc.id && selectedDoc?.rawRow?.itemType !== 'PRODUCT_POSTING')}
+                                                disabled={verifyDocMutation.isPending || (!selectedDoc.id && !UUID_RX.test(String(selectedDoc.projectId || "")))}
                                             >
-                                                {(verifyDocMutation.isPending || transitionWorkflowMutation.isPending) ? "Processing..." : "Approve & Send to QA"}
+                                                {verifyDocMutation.isPending ? "Processing..." : "Approve & Send to QA"}
                                             </Button>
                                             <Button
                                                 className="bg-primary hover:bg-primary/90 text-primary-foreground font-bold h-10 px-8 rounded shadow-md transition-all active:scale-95 text-[13px]"
                                                 onClick={() => {
                                                     // Single click: the manager's Verified approves the project directly
                                                     // (the extra "Verification Of Data" + confirmation steps are removed).
-                                                    if (!selectedDoc.id && selectedDoc?.rawRow?.itemType === 'PRODUCT_POSTING') {
-                                                        transitionWorkflowMutation.mutate(selectedDoc.projectId);
-                                                        setVerifyDocModalOpen(false);
-                                                    } else {
-                                                        verifyDocMutation.mutate({ id: selectedDoc.id, action: 'APPROVE', reason: 'Data Verified by manager' });
-                                                    }
+                                                    const verifyId = selectedDoc.id || (UUID_RX.test(String(selectedDoc.projectId || "")) ? selectedDoc.projectId : null);
+                                                    if (verifyId) verifyDocMutation.mutate({ id: verifyId, action: 'APPROVE', reason: 'Data Verified by manager' });
                                                 }}
-                                                disabled={verifyDocMutation.isPending || transitionWorkflowMutation.isPending || (!selectedDoc.id && selectedDoc?.rawRow?.itemType !== 'PRODUCT_POSTING')}
+                                                disabled={verifyDocMutation.isPending || (!selectedDoc.id && !UUID_RX.test(String(selectedDoc.projectId || "")))}
                                             >
                                                 Verified
                                             </Button>
@@ -1252,15 +1279,10 @@ export default function DDManagerDashboard() {
                                                         toast({ title: "Please enter rejection reason", variant: "destructive" });
                                                         return;
                                                     }
-                                                    if (!selectedDoc.id && selectedDoc?.rawRow?.itemType === 'PRODUCT_POSTING') {
-                                                        // No reject API exists for the raw product-posting workflow phase.
-                                                        // Do NOT fake success — surface an honest "not available" message.
-                                                        toast({ title: "Reject not available", description: "Returning a project at this workflow stage isn't supported yet.", variant: "destructive" });
-                                                    } else {
-                                                        verifyDocMutation.mutate({ id: selectedDoc.id, action: 'REJECT', reason: rejectionReason });
-                                                    }
+                                                    const verifyId = selectedDoc.id || (UUID_RX.test(String(selectedDoc.projectId || "")) ? selectedDoc.projectId : null);
+                                                    if (verifyId) verifyDocMutation.mutate({ id: verifyId, action: 'REJECT', reason: rejectionReason });
                                                 }}
-                                                disabled={verifyDocMutation.isPending || transitionWorkflowMutation.isPending || (!selectedDoc.id && selectedDoc?.rawRow?.itemType !== 'PRODUCT_POSTING')}
+                                                disabled={verifyDocMutation.isPending || (!selectedDoc.id && !UUID_RX.test(String(selectedDoc.projectId || "")))}
                                             >
                                                 Reject
                                             </Button>
@@ -1272,7 +1294,18 @@ export default function DDManagerDashboard() {
                                 <div className="space-y-6 bg-muted/30 p-6 rounded-xl border border-border h-fit">
                                     <h4 className="text-[14px] font-bold text-foreground uppercase tracking-wide">Attached Files</h4>
                                     <div className="space-y-4">
-                                        {documents.length === 0 ? (
+                                        {(projectDetails?.legacyFiles || []).map((f: any, i: number) => (
+                                            <div key={`legacy-${i}`} className="flex items-center gap-4 p-4 bg-card rounded-xl border border-dashed border-amber-300 min-w-0">
+                                                <div className="w-11 h-11 bg-amber-50 text-amber-600 rounded-lg flex items-center justify-center shrink-0">
+                                                    <FileText className="h-5 w-5" />
+                                                </div>
+                                                <div className="min-w-0">
+                                                    <p className="text-[14px] font-bold text-foreground truncate" title={f.storedName}>{f.name}</p>
+                                                    <p className="text-[12px] text-muted-foreground font-medium">Uploaded in old DRM{f.uploadedAt ? ` · ${String(f.uploadedAt).slice(0, 16)}` : ""}</p>
+                                                </div>
+                                            </div>
+                                        ))}
+                                        {documents.length === 0 && !(projectDetails?.legacyFiles || []).length ? (
                                             <div className="p-4 text-center border-2 border-dashed rounded-xl border-border bg-card/50">
                                                 <p className="text-[12px] text-muted-foreground">No files attached.</p>
                                             </div>
