@@ -96,7 +96,11 @@ router.get("/manager/links/summary", async (req: any, res: any) => {
         if (!req.user) return res.status(401).json({ error: "Not authenticated" });
         const mode = String(req.query.mode || "qa") === "reject" ? "reject" : "qa";
         const limit = Math.min(200, Math.max(10, Number(req.query.limit) || 50));
-        const legacyRows = await fetchLegacyPpLinksSummary(mode, limit);
+        // "Links for QA (Today)": only links submitted today (Pakistan time). The old DRM closed
+        // on 8 Dec, so its links can never be from today and are left out of this tab (they also
+        // cannot be sent to QA: their ids are not drm.task_files ids). Rejected Links keeps them.
+        const legacyRows = mode === "reject" ? await fetchLegacyPpLinksSummary(mode, limit) : [];
+        const TODAY_START_SQL = `((date_trunc('day', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi') AT TIME ZONE current_setting('TimeZone'))`;
 
         // New-app-only rows (no legacy open assign): keep task_files path for tasks created after go-live.
         await ensureLinkQaColumns();
@@ -107,7 +111,8 @@ router.get("/manager/links/summary", async (req: any, res: any) => {
                    f.uploaded_by_user_id as "taskerId",
                    coalesce(u.full_name, u.name, u.username) as "taskerName",
                    count(*) filter (where f.qa_status = 'approved')::int as "approvedQty",
-                   count(*) filter (where f.send_to_qa = false and f.qa_status is null)::int as "unsentQty",
+                   count(*) filter (where f.send_to_qa = false and f.qa_status is null
+                                      ${mode === "qa" ? `and f.created_at >= ${TODAY_START_SQL}` : ""})::int as "unsentQty",
                    count(*) filter (where f.qa_status = 'rejected')::int as "rejectedQty"
               from drm.task_files f
               join drm.tasks t on t.id = f.task_id
@@ -116,11 +121,13 @@ router.get("/manager/links/summary", async (req: any, res: any) => {
               left join drm.users u on u.id = f.uploaded_by_user_id
              where ${PRODUCT_POSTING_DEPARTMENT_TYPES_SQL}
                and f.file_url is null and f.description is not null and f.description <> ''
-               and not exists (
-                 select 1 from migration_meta.migration_legacy_ids ml
-                  where ml.modern_table = 'projects' and ml.modern_id = p.id::text
-               )
+               -- Projects migrated from the old DRM are included too: work done on them in the
+               -- new app is stored in drm.task_files like any other project.
              group by t.id, t.notes, p.id, p.name, c.company_name, f.uploaded_by_user_id, u.full_name, u.name, u.username
+             ${mode === "qa"
+               ? `having count(*) filter (where f.send_to_qa = false and f.qa_status is null and f.created_at >= ${TODAY_START_SQL}) > 0`
+               : `having count(*) filter (where f.qa_status = 'rejected') > 0`}
+             order by max(f.created_at) desc
              limit $1
         `, [limit]);
 

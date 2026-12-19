@@ -2332,14 +2332,6 @@ function getPeriodRange(periodRaw: string) {
             approvedLinks: 0,
           });
         }
-        if (unsent > 0) {
-          return res.status(400).json({
-            error: `${unsent} of ${total} link(s) not sent to QA yet. Send all links to QA before Send to QA.`,
-            pendingLinks: unsent,
-            totalLinks: total,
-            approvedLinks: approved,
-          });
-        }
         if (rejected > 0) {
           return res.status(400).json({
             error: `${rejected} link(s) were rejected by QA (QA Link Revise). Fix and resubmit them first.`,
@@ -2348,6 +2340,17 @@ function getPeriodRange(periodRaw: string) {
             approvedLinks: approved,
           });
         }
+      }
+
+      // Product Posting: the executive marked the task Complete, so Send to QA
+      // also sends every link not yet sent (counter shows sent / total).
+      if (departmentTypeMatchesFamily(task.department_type, "product_posting")) {
+        await pool.query(
+          `UPDATE drm.task_files SET send_to_qa = true
+            WHERE task_id = $1 AND send_to_qa = false AND qa_status IS NULL
+              AND file_url IS NULL AND description IS NOT NULL AND description <> ''`,
+          [req.params.id],
+        );
       }
 
       const updated = await pool.query(
@@ -4739,6 +4742,10 @@ function getPeriodRange(periodRaw: string) {
         // not fully closed) — otherwise the newest N events can all belong to
         // in-flight tasks and the list comes back empty.
         dateFilter += ` AND t.status IN ('Completed', 'Blocked') AND t.verification_reviewed_at IS NULL`;
+        // Old-record Product Posting tasks (every link added before Dec 2026,
+        // i.e. work done and closed in old DRM) don't belong in Task Complete.
+        dateFilter += ` AND NOT (p.department_type = 'PRODUCT_POSTING'
+              AND COALESCE((SELECT max(f.created_at) FROM drm.task_files f WHERE f.task_id = t.id) < '2026-12-01', false))`;
         params.push(Math.max(limitNum, 3000));
 
         // Sequence gates on the history query itself so QA never even loads
@@ -4767,7 +4774,7 @@ function getPeriodRange(periodRaw: string) {
            JOIN drm.tasks t ON t.id = h.task_id
            JOIN drm.projects p ON p.id = t.project_id
            JOIN drm.users u ON u.id = h.user_id
-           WHERE 1=1 ${deptFilter} ${stageFilter} ${dateFilter}
+           WHERE COALESCE(t.is_deleted, false) = false ${deptFilter} ${stageFilter} ${dateFilter}
            ORDER BY h.changed_at DESC
            LIMIT $${params.length}`,
           params,

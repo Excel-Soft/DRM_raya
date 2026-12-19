@@ -1,6 +1,6 @@
 import { db, pool } from "../db";
 import { taskStatusHistory, tasks, users, InsertTaskStatusHistory, TaskStatusHistory } from "@shared/schema";
-import { eq, desc, and, gte, lte, or } from "drizzle-orm";
+import { eq, desc, and, gte, lte, or, isNull } from "drizzle-orm";
 
 let statusSchemaEnsured = false;
 
@@ -80,6 +80,8 @@ export const taskStatusHistoryRepository = {
   }): Promise<Array<TaskStatusHistory & { task: { id: string; title: string; ownerUserId: string; assignedToUserId: string | null }; user: { id: string; name: string | null } }>> {
     await this.ensureSchema();
     const conditions = [];
+    // Soft-deleted tasks (e.g. removed test data) stay out of the history.
+    conditions.push(or(eq(tasks.isDeleted, false), isNull(tasks.isDeleted)));
 
     if (filters?.dateFrom) {
       conditions.push(gte(taskStatusHistory.changedAt, filters.dateFrom));
