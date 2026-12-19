@@ -50,10 +50,11 @@ const OFFICES = [
   "Lahore-GulBerg",
   "Sialkot-Welc",
   "Sialkot-Webexcels",
-  "Gujranwala branch"
+  "Gujranwala branch",
+  "Wazirabad Branch"
 ];
 // Filter also offers the office names used by old-DRM expenses ("Main" = head office).
-const FILTER_OFFICES = [...OFFICES, "Main", "Sialkot", "Lahore", "Wazirabad Branch"];
+const FILTER_OFFICES = [...OFFICES, "Main", "Sialkot", "Lahore"];
 const EXPENSE_HEADS = ["Rent", "Utilities", "Salaries", "Office Supplies", "Travel", "Marketing", "Maintenance", "Miscellaneous"];
 
 
@@ -454,7 +455,8 @@ export default function OfficeExpenses() {
       chequeNumber: formData.chequeNumber || undefined,
       detail: formData.detail || undefined,
       fileUrl: finalFileUrl,
-      expenseDate: formData.expenseDate ? new Date(formData.expenseDate).toISOString() : new Date().toISOString(),
+      // Send the calendar day as typed; toISOString() would shift a PKT midnight to the previous day.
+      expenseDate: formData.expenseDate ? formData.expenseDate.slice(0, 10) : format(new Date(), "yyyy-MM-dd"),
     };
 
     if (editingId) {
@@ -497,7 +499,9 @@ export default function OfficeExpenses() {
       fileName: "",
       fileUrl: "",
       files: parsedFiles,
-      expenseDate: expense.expenseDate ? format(new Date(expense.expenseDate), "yyyy-MM-dd'T'HH:mm") : format(new Date(), "yyyy-MM-dd'T'HH:mm"),
+      expenseDate: expense.expenseDate && /^\d{4}-\d{2}-\d{2}/.test(String(expense.expenseDate))
+        ? `${String(expense.expenseDate).slice(0, 10)}T00:00`
+        : format(new Date(), "yyyy-MM-dd'T'HH:mm"),
     });
     setDialogOpen(true);
   };
