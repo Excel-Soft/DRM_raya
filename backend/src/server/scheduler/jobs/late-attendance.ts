@@ -61,7 +61,7 @@ export async function loadLateEmployees(day: string, asOfMin?: number): Promise<
               trim(u.email) AS email, nullif(trim(u.branch), '') AS branch, nullif(trim(u.shift_time_in), '') AS shift
          FROM drm.users u
         WHERE coalesce(u.is_active, true)
-          AND NOT ('54' = ANY(string_to_array(regexp_replace(coalesce(u.role_id, ''), '\\s', '', 'g'), ',')))`,
+          AND NOT (string_to_array(lower(regexp_replace(coalesce(u.role_id, ''), '\\s', '', 'g')), ',') && ARRAY['54', 'deactive'])`,
     )).rows;
     const ids = users.map((u) => u.id);
     const rows = ids.length

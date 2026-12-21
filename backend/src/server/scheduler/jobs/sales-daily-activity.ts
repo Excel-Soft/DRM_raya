@@ -91,7 +91,7 @@ export const salesDailyActivityJob: JobType = {
               OR lower(coalesce(u.role_id, '')) = $3
               OR $3 = ANY(coalesce(u.roles, '{}'::text[]))
             )
-            AND NOT ('54' = ANY(string_to_array(regexp_replace(coalesce(u.role_id, ''), '\\s', '', 'g'), ',')))
+            AND NOT (string_to_array(lower(regexp_replace(coalesce(u.role_id, ''), '\\s', '', 'g')), ',') && ARRAY['54', 'deactive'])
             AND ($2 = 'All' OR u.branch ILIKE $2 || '%')
           ORDER BY 2`, [roleId, branch, TEAMS[team].key])).rows;
       const targets = (await client.query<{ method: string; target: string }>(
