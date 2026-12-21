@@ -242,7 +242,7 @@ const menuItems: MenuItem[] = [
       { title: "Admin Expenses Split", url: "/audit-reports/admin-expense-split", icon: Building2 },
       { title: "Admin Expenses Details", url: "/audit-reports/admin-expense-details", icon: Building2 },
       { title: "Sales Dept Report", url: "/audit-reports/sales-dept", icon: Building2 },
-      { title: "AB Service Dept Report", url: "/audit-reports/ab-service-dept", icon: Building2 },
+      { title: "Service Dept Report", url: "/audit-reports/ab-service-dept", icon: Building2 },
       { title: "CEO Home Staff Report", url: "/audit-reports/ceo-home-staff", icon: Building2 },
       ...DEPT_REPORTS.map((c) => ({ title: c.title, url: `/audit-reports/${c.slug}`, icon: Building2 })),
     ],

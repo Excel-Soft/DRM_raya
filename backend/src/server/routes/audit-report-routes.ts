@@ -23,6 +23,8 @@ import { ROLE_REGISTRY } from "./services/rbac.service";
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const UNASSIGNED = "Unassigned";
+/** Account is not a disabled profile: role 54 "Deactive", or the role key "deactive" (user form). */
+const NOT_DISABLED_SQL = "NOT (string_to_array(lower(regexp_replace(coalesce(u.role_id, ''), '\\s', '', 'g')), ',') && ARRAY['54', 'deactive'])";
 /** drm.audit_kpi_rebates row holding the VAS seller share (%), not a package. */
 const VAS_SELLER_KEY = "#vas_seller_share";
 const NUM = (col: string) =>
@@ -77,12 +79,52 @@ const round = (n: number) => Math.round(n * 100) / 100;
  * that receive a salary share are children). A person whose main account is deactivated
  * (role 54) is left out. Salary = every remaining account (the salary is split over them).
  */
+/**
+ * Report department from the user form (users.department, DRM Setting > Departments names),
+ * used when Audit Reports settings give the person no department. Verification Department has
+ * no report department and is shown under its own name. Generic names (Web Excels, Other, ...)
+ * fall back to a clear-cut role (office boy, reception, AI/software, IT, ...); a plain sales or
+ * service executive role does not move anyone (many accounts carry it by default).
+ */
+const USER_DEPT_SQL = `CASE
+    WHEN btrim(coalesce(u.department, '')) ~* '^sales' THEN 'Sales Dept.'
+    WHEN btrim(coalesce(u.department, '')) ~* '^service' THEN 'Service Department'
+    WHEN btrim(coalesce(u.department, '')) ~* 'posting' THEN 'Posting Dept.'
+    WHEN btrim(coalesce(u.department, '')) ~* '^d\\s*&\\s*d' THEN 'D & D Dept.'
+    WHEN btrim(coalesce(u.department, '')) ~* '^ai\\M' THEN 'AI Department'
+    WHEN btrim(coalesce(u.department, '')) ~* '^software' THEN 'Software Development'
+    WHEN btrim(coalesce(u.department, '')) ~* '^(seo|marketing|media)' THEN 'Marketing Dept.'
+    WHEN btrim(coalesce(u.department, '')) ~* '^it\\M' THEN 'IT Dept.'
+    WHEN btrim(coalesce(u.department, '')) ~* '^(welc|internship)' THEN 'WELC'
+    WHEN btrim(coalesce(u.department, '')) ~* '^(lead|complaint)' THEN 'Lead Department/Customer Care'
+    WHEN btrim(coalesce(u.department, '')) ~* '^qa\\M' THEN 'QA Department'
+    WHEN btrim(coalesce(u.department, '')) ~* '^account' THEN 'Accounts'
+    WHEN btrim(coalesce(u.department, '')) ~* '^hr\\M' THEN 'HR'
+    WHEN btrim(coalesce(u.department, '')) ~* '^trade assurance' THEN 'Trade Assurance Dept.'
+    WHEN btrim(coalesce(u.department, '')) ~* '^reception' THEN 'Office Receptionist'
+    WHEN btrim(coalesce(u.department, '')) ~* '^verification' THEN 'Verification Department'
+    WHEN coalesce(u.role, '') ~* '^office_(boy|support)' THEN 'Office Support'
+    WHEN coalesce(u.role, '') ~* '^reception' THEN 'Office Receptionist'
+    WHEN coalesce(u.role, '') ~* '^ai_' THEN 'AI Department'
+    WHEN coalesce(u.role, '') ~* '^(software|developer)' THEN 'Software Development'
+    WHEN coalesce(u.role, '') ~* '^it_' THEN 'IT Dept.'
+    WHEN coalesce(u.role, '') ~* '^dd_' THEN 'D & D Dept.'
+    WHEN coalesce(u.role, '') ~* '^(product_posting|posting)' THEN 'Posting Dept.'
+    WHEN coalesce(u.role, '') ~* '^(seo_smm|marketing)' THEN 'Marketing Dept.'
+    WHEN coalesce(u.role, '') ~* '^qa_' THEN 'QA Department'
+    WHEN coalesce(u.role, '') ~* '^(account|accountant)' THEN 'Accounts'
+    WHEN coalesce(u.role, '') ~* '^hr' THEN 'HR'
+    WHEN coalesce(u.role, '') ~* '^(lead_|complaint)' THEN 'Lead Department/Customer Care'
+    WHEN coalesce(u.role, '') ~* '^verification' THEN 'Verification Department'
+  END`;
+
 const PL_PEOPLE_SQL = `
   WITH acc AS (
     SELECT u.id, btrim(u.attendance_id) AS att, u.full_name, u.username, u.branch, u.join_date,
            ${NUM("u.basic_salary")} + ${NUM("u.daily_allowance")} + ${NUM("u.mobile_allowance")}
              + ${NUM("u.admin_allowance")} + ${NUM("u.conveyance_allowance")} AS gross,
-           '54' = ANY(string_to_array(regexp_replace(coalesce(u.role_id, ''), '\\s', '', 'g'), ',')) AS d54,
+           ${USER_DEPT_SQL} AS fd,
+           string_to_array(lower(regexp_replace(coalesce(u.role_id, ''), '\\s', '', 'g')), ',') && ARRAY['54', 'deactive'] AS d54,
            nullif(btrim(coalesce(u.salary_distribution, '')), '') IS NOT NULL AS has_sd,
            (coalesce(u.username, '') ~ '_uid' OR EXISTS (
               SELECT 1 FROM drm.users p
@@ -104,7 +146,7 @@ const PL_PEOPLE_SQL = `
          coalesce(sum(a.gross) FILTER (WHERE NOT a.d54), 0)::float8 AS gross,
          count(*) FILTER (WHERE NOT a.d54)::int AS accounts,
          string_agg(a.full_name, ', ' ORDER BY a.rk) FILTER (WHERE NOT a.d54) AS account_names,
-         coalesce(d.department, '${UNASSIGNED}') AS department
+         coalesce(d.department, (array_agg(a.fd ORDER BY a.rk) FILTER (WHERE a.fd IS NOT NULL AND NOT a.d54))[1], '${UNASSIGNED}') AS department
     FROM ranked a
     LEFT JOIN drm.audit_report_employee_departments d ON d.attendance_id = a.att
    GROUP BY a.att, d.department
@@ -132,6 +174,33 @@ function plLocation(v: unknown): string {
 }
 
 /** Dept. Wise Performance numbers for [start, end] (shared by the Sales Dept. report). */
+/** A person's cost split by head (amounts for the dates). Shared by Dept. Wise and P&L KPI. */
+function personCostHeads(o: {
+  salary: number; commission: number; reward: number; extraDiscount: number;
+  adminHeads: { name: string; amount: number }[]; adminDivisor: number;
+  deptHeads: { name: string; amount: number }[]; deptDivisor: number;
+}) {
+  const out: { group: string; name: string; amount: number }[] = [
+    { group: "Pay", name: "Salary", amount: round(o.salary) },
+  ];
+  if (o.commission) out.push({ group: "Pay", name: "Commission", amount: round(o.commission) });
+  if (o.reward) out.push({ group: "Pay", name: "Reward", amount: round(o.reward) });
+  if (o.adminDivisor > 0) {
+    for (const h of o.adminHeads) {
+      const v = h.amount / o.adminDivisor;
+      if (Math.abs(v) >= 0.5) out.push({ group: "Office expenses (shared)", name: h.name, amount: round(v) });
+    }
+  }
+  if (o.deptDivisor > 0) {
+    for (const h of o.deptHeads) {
+      const v = h.amount / o.deptDivisor;
+      if (Math.abs(v) >= 0.5) out.push({ group: "Department expenses", name: h.name, amount: round(v) });
+    }
+  }
+  if (o.extraDiscount) out.push({ group: "Sales", name: "Extra discount given", amount: round(o.extraDiscount) });
+  return out;
+}
+
 async function buildDeptWise(start: string, end: string, opts: { mainAccountOnly?: boolean } = {}) {
     const client = await pool.connect();
     try {
@@ -139,7 +208,7 @@ async function buildDeptWise(start: string, end: string, opts: { mainAccountOnly
       await client.query("SET LOCAL statement_timeout = '30s'");
       const range = [start, end];
 
-      const [deptRes, peopleRes, commRes, gmRes, vasRes, invRes, expRes] = await Promise.all([
+      const [deptRes, peopleRes, commRes, gmRes, vasRes, invRes, expRes, rewardRes] = await Promise.all([
         client.query(`SELECT name, sort_order, office_share, vas_revenue, sales_metrics, project_departments
                         FROM drm.audit_report_departments ORDER BY sort_order, name`),
         // One person = all active accounts sharing an attendance ID.
@@ -147,9 +216,10 @@ async function buildDeptWise(start: string, end: string, opts: { mainAccountOnly
           WITH acc AS (
             SELECT u.id, btrim(u.attendance_id) AS att, u.full_name, u.username, u.branch, u.join_date,
                    ${NUM("u.basic_salary")} + ${NUM("u.daily_allowance")} + ${NUM("u.mobile_allowance")}
-                     + ${NUM("u.admin_allowance")} + ${NUM("u.conveyance_allowance")} AS gross
+                     + ${NUM("u.admin_allowance")} + ${NUM("u.conveyance_allowance")} AS gross,
+                   ${USER_DEPT_SQL} AS fd
               FROM drm.users u
-             WHERE u.is_active = true
+             WHERE u.is_active = true AND ${NOT_DISABLED_SQL}
                AND nullif(btrim(u.attendance_id), '') IS NOT NULL AND btrim(u.attendance_id) NOT IN ('0', '-')
           )
           SELECT a.att,
@@ -159,7 +229,7 @@ async function buildDeptWise(start: string, end: string, opts: { mainAccountOnly
                  sum(a.gross)::float8 AS gross,
                  count(*)::int AS accounts,
                  NULL::text AS account_names,
-                 coalesce(d.department, '${UNASSIGNED}') AS department
+                 coalesce(d.department, (array_agg(a.fd ORDER BY (coalesce(a.username, '') ~ '_uid')) FILTER (WHERE a.fd IS NOT NULL))[1], '${UNASSIGNED}') AS department
             FROM acc a
             LEFT JOIN drm.audit_report_employee_departments d ON d.attendance_id = a.att
            GROUP BY a.att, d.department`),
@@ -179,7 +249,9 @@ async function buildDeptWise(start: string, end: string, opts: { mainAccountOnly
                  count(*)::int AS gms,
                  sum(coalesce(g.extra_discount_pkr, 0))::float8 AS extra_pkr,
                  sum(coalesce(g.alibaba_discount_usd, 0) + coalesce(g.extra_discount_usd, 0))::float8 AS disc_usd,
-                 sum(coalesce(g.package_price_usd, 0))::float8 AS package_usd
+                 sum(coalesce(g.package_price_usd, 0))::float8 AS package_usd,
+                 sum(coalesce(g.amount_pkr, 0))::float8 AS gm_pkr,
+                 sum(coalesce(g.customer_dollar, g.amount_usd, 0))::float8 AS gm_usd
             FROM drm.gm_entries g
             JOIN drm.users u ON u.id = g.sales_person_id
            WHERE coalesce(g.is_deleted, false) = false AND g.status IN ('Approved', 'Completed')
@@ -235,6 +307,16 @@ async function buildDeptWise(start: string, end: string, opts: { mainAccountOnly
             LEFT JOIN drm.audit_report_expense_heads h ON h.account_head_id = o.expense_head
            WHERE o.expense_date >= $1::date AND o.expense_date < $2::date + 1
            GROUP BY 1, 2, 3, 4`, range),
+        // Rewards paid on the old DRM salary sheet (sheet made early the next month).
+        client.query(`
+          SELECT btrim(lu.att_id::text) AS att,
+                 sum(coalesce(nullif(regexp_replace(s.reward::text, '[^0-9.]', '', 'g'), ''), '0')::numeric)::float8 AS amount
+            FROM legacy_archive.webxl_tem_salary_ship s
+            JOIN legacy_archive.webxl_user lu ON lu.user_id::text = s.user_id::text
+           WHERE s.create_date::text ~ '^\\d{4}-\\d{2}-\\d{2}'
+             AND date_trunc('month', left(s.create_date::text, 10)::date - 5) >= date_trunc('month', $1::date)
+             AND date_trunc('month', left(s.create_date::text, 10)::date - 5) <= $2::date
+           GROUP BY 1`, range),
       ]);
       await client.query("COMMIT");
 
@@ -244,17 +326,27 @@ async function buildDeptWise(start: string, end: string, opts: { mainAccountOnly
       const comm = new Map(commRes.rows.map((r: any) => [String(r.att), Number(r.amount) || 0]));
       const gm = new Map(gmRes.rows.map((r: any) => [String(r.att), r]));
       const vas = new Map(vasRes.rows.map((r: any) => [String(r.att), Number(r.amount) || 0]));
+      const rewards = new Map(rewardRes.rows.map((r: any) => [String(r.att), Number(r.amount) || 0]));
       const invByPd = new Map(invRes.rows.map((r: any) => [String(r.pd ?? ""), Number(r.amount) || 0]));
 
       // Expenses
       let adminTotal = 0;
       let notSetTotal = 0;
       const deptExp = new Map<string, number>();
+      const adminHeadMap = new Map<string, number>();
+      const deptHeadMap = new Map<string, Map<string, number>>();
       const expenseHeads = expRes.rows.map((r: any) => {
         const amount = Number(r.amount) || 0;
         // Heads outside the 3xxxx expense range (assets, liabilities, CEO / owner accounts)
         // are not office expenses unless the admin says otherwise.
         const cat = r.category ? String(r.category) : (/^3/.test(String(r.code || "")) ? null : "EXCLUDE");
+        const headName = r.name ? String(r.name) : String(r.code || "Other");
+        if (cat === "ADMIN") adminHeadMap.set(headName, (adminHeadMap.get(headName) || 0) + amount);
+        else if (cat && cat !== "EXCLUDE") {
+          const m = deptHeadMap.get(cat) || new Map<string, number>();
+          m.set(headName, (m.get(headName) || 0) + amount);
+          deptHeadMap.set(cat, m);
+        }
         if (cat === "ADMIN") adminTotal += amount;
         else if (!cat) notSetTotal += amount;
         else if (cat !== "EXCLUDE") deptExp.set(cat, (deptExp.get(cat) || 0) + amount);
@@ -280,6 +372,9 @@ async function buildDeptWise(start: string, end: string, opts: { mainAccountOnly
           months,
           salary: round((Number(r.gross) || 0) * months),
           commission: round(comm.get(String(r.att)) || 0),
+          reward: round(rewards.get(String(r.att)) || 0),
+          gmPkr: round(Number(g?.gm_pkr || 0)),
+          gmUsd: round(Number(g?.gm_usd || 0)),
           nc: Number(g?.nc || 0),
           gms: Number(g?.gms || 0),
           extraDiscountPkr: round(Number(g?.extra_pkr || 0)),
@@ -287,12 +382,23 @@ async function buildDeptWise(start: string, end: string, opts: { mainAccountOnly
           vas: round(vas.get(String(r.att)) || 0),
         };
       });
+      // A department from the user form with no Audit Reports department (e.g. Verification
+      // Department) is shown as its own department with the default settings.
+      const settingNames = new Set(deptRes.rows.map((d: any) => String(d.name)));
+      const extraDepts = Array.from(new Set(people.map((p) => p.department)))
+        .filter((n) => n !== UNASSIGNED && !settingNames.has(n)).sort();
       // Office share is split over people with a department (Unassigned are not counted).
-      const knownDepts = new Set(deptRes.rows.map((d: any) => String(d.name)));
+      const knownDepts = new Set([...Array.from(settingNames), ...extraDepts]);
       const headcount = people.filter((p) => knownDepts.has(p.department)).length;
       const perHead = headcount > 0 ? adminTotal / headcount : 0;
+      const adminHeadsList = Array.from(adminHeadMap, ([name, amount]) => ({ name, amount })).sort((a, b) => b.amount - a.amount);
+      const deptHeadsFor = (name: string) => Array.from(deptHeadMap.get(name) || new Map<string, number>(), ([n, amount]) => ({ name: n, amount }))
+        .sort((a, b) => b.amount - a.amount);
 
       const deptRows: any[] = deptRes.rows.map((d: any) => ({ ...d }));
+      for (const name of extraDepts) {
+        deptRows.push({ name, sort_order: 500, office_share: true, vas_revenue: false, sales_metrics: false, project_departments: [] });
+      }
       const known = new Set(deptRows.map((d) => d.name));
       if (people.some((p) => !known.has(p.department))) {
         deptRows.push({ name: UNASSIGNED, sort_order: 999, office_share: false, vas_revenue: false, sales_metrics: false, project_departments: [] });
@@ -304,13 +410,29 @@ async function buildDeptWise(start: string, end: string, opts: { mainAccountOnly
         const sum = (k: keyof (typeof team)[number]) => round(team.reduce((s, p) => s + (Number(p[k]) || 0), 0));
         const salaries = sum("salary");
         const commission = sum("commission");
+        const reward = sum("reward");
         const ownExpenses = round(deptExp.get(d.name) || 0);
         const officeShare = d.office_share ? round(perHead * team.length) : 0;
         const invoiceEarned = round((d.project_departments || []).reduce((s: number, pd: string) => s + (invByPd.get(pd) || 0), 0));
         const vasEarned = d.vas_revenue ? sum("vas") : 0;
         const extraDiscount = d.sales_metrics ? sum("extraDiscountPkr") : 0;
         const revenue = round(invoiceEarned + vasEarned);
-        const cost = round(salaries + commission + ownExpenses + officeShare + extraDiscount);
+        const cost = round(salaries + commission + reward + ownExpenses + officeShare + extraDiscount);
+        // Each person's cost by head: salary, commission, reward, every admin head ÷ headcount,
+        // every department head ÷ team, extra discount.
+        const size = team.length || 1;
+        const withHeads = team.map((p) => {
+          const heads = personCostHeads({
+            salary: p.salary, commission: p.commission, reward: p.reward,
+            extraDiscount: d.sales_metrics ? Number(p.extraDiscountPkr || 0) : 0,
+            adminHeads: d.office_share ? adminHeadsList : [], adminDivisor: headcount,
+            deptHeads: deptHeadsFor(d.name), deptDivisor: size,
+          });
+          const costTotal = round(heads.reduce((t: number, h: any) => t + h.amount, 0));
+          // Money the person brought in: what customers paid on their GMs + their paid VAS invoices.
+          const broughtIn = round(Number(p.gmPkr || 0) + Number(p.vas || 0));
+          return { ...p, costHeads: heads, costTotal, broughtIn, difference: round(broughtIn - costTotal) };
+        });
         const discUsd = team.reduce((s, p) => s + Number((gm.get(p.attendanceId) as any)?.disc_usd || 0), 0);
         const pkgUsd = team.reduce((s, p) => s + Number((gm.get(p.attendanceId) as any)?.package_usd || 0), 0);
         return {
@@ -321,16 +443,17 @@ async function buildDeptWise(start: string, end: string, opts: { mainAccountOnly
           projectDepartments: d.project_departments || [],
           teamSize: team.length,
           grossMonthly: sum("grossSalary"),
-          salaries, commission, ownExpenses, officeShare, invoiceEarned, vasEarned, extraDiscount,
+          salaries, commission, reward, ownExpenses, officeShare, invoiceEarned, vasEarned, extraDiscount,
+          broughtIn: round(withHeads.reduce((t, p) => t + p.broughtIn, 0)),
           nc: team.reduce((s, p) => s + p.nc, 0),
           avgDiscount: pkgUsd > 0 ? Math.round((discUsd / pkgUsd) * 1000) / 1000 : null,
           revenue, cost, net: round(revenue - cost),
-          team: d.sales_metrics ? team : team.map(({ nc, gms, extraDiscountPkr, avgDiscount, ...rest }) => rest),
+          team: d.sales_metrics ? withHeads : withHeads.map(({ nc, gms, extraDiscountPkr, avgDiscount, ...rest }) => rest),
         };
       }).filter((d) => d.teamSize > 0 || d.revenue > 0 || d.ownExpenses > 0);
 
       const totals = departments.reduce((t: any, d) => {
-        for (const k of ["teamSize", "grossMonthly", "salaries", "commission", "ownExpenses", "officeShare", "invoiceEarned", "vasEarned", "extraDiscount", "revenue", "cost", "net"]) {
+        for (const k of ["teamSize", "grossMonthly", "salaries", "commission", "reward", "ownExpenses", "officeShare", "invoiceEarned", "vasEarned", "extraDiscount", "broughtIn", "revenue", "cost", "net"]) {
           t[k] = round((t[k] || 0) + (d as any)[k]);
         }
         return t;
@@ -338,6 +461,8 @@ async function buildDeptWise(start: string, end: string, opts: { mainAccountOnly
 
       return {
         range: { start, end, months: rangeMonths },
+        adminHeads: adminHeadsList.map((h) => ({ name: h.name, amount: round(h.amount) })),
+        deptHeads: Object.fromEntries(Array.from(deptHeadMap.keys()).map((k) => [k, deptHeadsFor(k).map((h) => ({ name: h.name, amount: round(h.amount) }))])),
         adminExpenses: round(adminTotal),
         notSetExpenses: round(notSetTotal),
         headcount,
@@ -395,9 +520,10 @@ export function registerAuditReportRoutes(app: Express) {
             SELECT btrim(u.attendance_id) AS att, u.full_name, u.username, u.branch,
                    CASE WHEN u.join_date ~ '^\\d{4}-\\d{2}-\\d{2}' THEN left(u.join_date, 10) END AS jd,
                    ${NUM("u.basic_salary")} + ${NUM("u.daily_allowance")} + ${NUM("u.mobile_allowance")}
-                     + ${NUM("u.admin_allowance")} + ${NUM("u.conveyance_allowance")} AS gross
+                     + ${NUM("u.admin_allowance")} + ${NUM("u.conveyance_allowance")} AS gross,
+                   ${USER_DEPT_SQL} AS fd
               FROM drm.users u
-             WHERE u.is_active = true
+             WHERE u.is_active = true AND ${NOT_DISABLED_SQL}
                AND nullif(btrim(u.attendance_id), '') IS NOT NULL AND btrim(u.attendance_id) NOT IN ('0', '-')
           )
           SELECT a.att,
@@ -405,7 +531,7 @@ export function registerAuditReportRoutes(app: Express) {
                  (array_agg(a.branch ORDER BY (coalesce(a.username, '') ~ '_uid')))[1] AS branch,
                  sum(a.gross)::float8 AS gross,
                  min(a.jd) AS join_date,
-                 coalesce(d.department, '${UNASSIGNED}') AS department,
+                 coalesce(d.department, (array_agg(a.fd ORDER BY (coalesce(a.username, '') ~ '_uid')) FILTER (WHERE a.fd IS NOT NULL))[1], '${UNASSIGNED}') AS department,
                  l.location
             FROM acc a
             LEFT JOIN drm.audit_report_employee_departments d ON d.attendance_id = a.att
@@ -512,7 +638,8 @@ export function registerAuditReportRoutes(app: Express) {
            FROM drm.audit_report_excel_employees WHERE period = $1 ORDER BY row_no`, [period]);
       const sys = await client.query(`
         WITH acc AS (
-          SELECT btrim(u.attendance_id) AS att, u.id, u.full_name, u.username, u.branch, u.is_active,
+          SELECT btrim(u.attendance_id) AS att, u.id, u.full_name, u.username, u.branch,
+                 (u.is_active AND ${NOT_DISABLED_SQL}) AS is_active,
                  CASE WHEN u.join_date ~ '^\\d{4}-\\d{2}-\\d{2}' THEN left(u.join_date, 10) END AS jd,
                  ${NUM("u.basic_salary")} + ${NUM("u.daily_allowance")} + ${NUM("u.mobile_allowance")}
                    + ${NUM("u.admin_allowance")} + ${NUM("u.conveyance_allowance")} AS gross
@@ -866,8 +993,10 @@ export function registerAuditReportRoutes(app: Express) {
       try {
         await client.query("BEGIN READ ONLY");
         await client.query("SET LOCAL statement_timeout = '30s'");
-        const [ca, accRes, roleRes, gmRes, rebRes, tsRes, xlRes, legHrs, newHrs, locRes, legRole] = await Promise.all([
-          client.query(`SELECT coalesce(sum(o.amount), 0)::float8 AS amount ${EXP_FROM_SQL} AND ${EXP_TYPE_SQL} = 'Combine Admin Exp.'`, range),
+        const [ca, accRes, roleRes, gmRes, rebRes, tsRes, xlRes, legHrs, newHrs, locRes, legRole, dealRes, rcDueRes, linkRes, dayTgtRes] = await Promise.all([
+          // Commission heads (30501…) are left out: each person's commission comes from the
+          // commission sheet (webxl_vas_comm_final), so the bulk payment would count it twice.
+          client.query(`SELECT coalesce(sum(o.amount), 0)::float8 AS amount ${EXP_FROM_SQL} AND ${EXP_TYPE_SQL} = 'Combine Admin Exp.' AND a.code NOT LIKE '30501%'`, range),
           client.query(`
             SELECT btrim(u.attendance_id) AS att, u.id::text AS id, u.full_name, u.username, u.role,
                    coalesce(array_length(u.roles, 1), 0) AS nroles
@@ -898,24 +1027,43 @@ export function registerAuditReportRoutes(app: Express) {
                    rc1_target::float8 AS rc1, rcn_target::float8 AS rcn
               FROM drm.audit_kpi_targets
              WHERE period_start <= $2::date AND period_start + interval '3 months' > $1::date`, range),
-          // Work hours: old DRM assigned task hours (to 8 Dec 2026) ...
+          // Work time: old DRM tasks (to 8 Dec 2026). Assigned = task hours + minutes; spent =
+          // the timer ("0d 07:05:17" or "2:33:26"). Done = status End.
           client.query(`
-            SELECT btrim(lu.att_id::text) AS att,
-                   sum(CASE WHEN a.hours::text ~ '^[0-9]+(\\.[0-9]+)?$' THEN a.hours::text::numeric ELSE 0 END
-                     + CASE WHEN a.min::text ~ '^[0-9]+(\\.[0-9]+)?$' THEN a.min::text::numeric / 60 ELSE 0 END)::float8 AS hours
-              FROM legacy_archive.webxl_task_assign a
-              JOIN legacy_archive.webxl_user lu ON lu.user_id::text = a.user_id::text
-             WHERE a.assign_date::text ~ '^\\d{4}-\\d{2}-\\d{2}'
-               AND left(a.assign_date::text, 10)::date BETWEEN $1::date AND $2::date
-             GROUP BY 1`, range),
-          // ... plus time logged in the new app.
+            WITH t AS (
+              SELECT btrim(lu.att_id::text) AS att, a.stauts = 'End' AS done,
+                     (CASE WHEN a.hours::text ~ '^[0-9]+(\\.[0-9]+)?$' THEN a.hours::text::numeric ELSE 0 END
+                      + CASE WHEN a.min::text ~ '^[0-9]+(\\.[0-9]+)?$' THEN a.min::text::numeric / 60 ELSE 0 END) AS assigned_h,
+                     greatest(
+                       coalesce((SELECT coalesce(m[1], '0')::numeric * 24 + m[2]::numeric + m[3]::numeric / 60 + m[4]::numeric / 3600
+                                   FROM regexp_match(coalesce(a."totalTimespent"::text, ''), '^(?:(\\d+)d\\s*)?(\\d+):(\\d+):(\\d+)$') m), 0),
+                       coalesce((SELECT m[1]::numeric + m[2]::numeric / 60 + m[3]::numeric / 3600
+                                   FROM regexp_match(coalesce(a.timespent::text, ''), '^(\\d+):(\\d+):(\\d+)$') m), 0)) AS spent_h
+                FROM legacy_archive.webxl_task_assign a
+                JOIN legacy_archive.webxl_user lu ON lu.user_id::text = a.user_id::text
+               WHERE a.assign_date::text ~ '^\\d{4}-\\d{2}-\\d{2}'
+                 AND left(a.assign_date::text, 10) >= $1::text AND left(a.assign_date::text, 10) <= least($2::text, '2026-12-08')
+            )
+            SELECT att, sum(spent_h)::float8 AS hours, count(*)::int AS tasks, count(*) FILTER (WHERE done)::int AS done,
+                   coalesce(sum(assigned_h) FILTER (WHERE done), 0)::float8 AS assigned_done_h,
+                   coalesce(sum(spent_h) FILTER (WHERE done), 0)::float8 AS spent_done_h
+              FROM t GROUP BY 1`, range),
+          // ... plus the new app: time logged, tasks assigned in the dates and completed.
           client.query(`
-            SELECT btrim(u.attendance_id) AS att, sum(coalesce(l.duration_minutes, 0))::float8 / 60 AS hours
-              FROM drm.task_time_logs l
-              JOIN drm.tasks t ON t.id = l.task_id
-              JOIN drm.users u ON u.id = coalesce(l.user_id, t.assigned_to_user_id)
-             WHERE coalesce(l.start_at, l.created_at) >= $1::date AND coalesce(l.start_at, l.created_at) < $2::date + 1
-             GROUP BY 1`, range),
+            SELECT att, sum(hours)::float8 AS hours, sum(tasks)::int AS tasks, sum(done)::int AS done FROM (
+              SELECT btrim(u.attendance_id) AS att, sum(coalesce(l.duration_minutes, 0))::float8 / 60 AS hours, 0 AS tasks, 0 AS done
+                FROM drm.task_time_logs l
+                JOIN drm.tasks t ON t.id = l.task_id
+                JOIN drm.users u ON u.id = coalesce(l.user_id, t.assigned_to_user_id)
+               WHERE coalesce(l.start_at, l.created_at) >= $1::date AND coalesce(l.start_at, l.created_at) < $2::date + 1
+               GROUP BY 1
+              UNION ALL
+              SELECT btrim(u.attendance_id), 0, count(*), count(*) FILTER (WHERE t.status::text = 'Completed')
+                FROM drm.tasks t JOIN drm.users u ON u.id = t.assigned_to_user_id
+               WHERE coalesce(t.is_deleted, false) = false
+                 AND t.created_at >= greatest($1::date, '2026-12-09'::date) AND t.created_at < $2::date + 1
+               GROUP BY 1
+            ) x GROUP BY 1`, range),
           client.query(`SELECT attendance_id, location FROM drm.audit_report_employee_locations`),
           // Old DRM role of each account: a person's own work account is the one with the fewest
           // roles ("Full Salary" / "Deactive" are not job roles).
@@ -927,9 +1075,74 @@ export function registerAuditReportRoutes(app: Express) {
               JOIN legacy_archive.webxl_role r ON r.id::text = t.rid
              WHERE nullif(btrim(lu.att_id::text), '') IS NOT NULL
                AND r.name NOT IN ('Full Salary', 'Deactive')`),
+          // Each GM (account) a person sold in the dates: what the customer paid and the discounts.
+          client.query(`
+            SELECT btrim(u.attendance_id) AS att, g.id::text AS id, g.created_at::date::text AS date,
+                   g.company_name AS company, coalesce(nullif(g.order_id, ''), g.drm_id) AS order_id,
+                   g.entry_type, g.package_type,
+                   coalesce(g.customer_dollar, g.amount_usd, 0)::float8 AS customer_usd,
+                   coalesce(g.package_price_usd, 0)::float8 AS package_usd,
+                   coalesce(g.alibaba_discount_usd, 0)::float8 AS alibaba_disc_usd,
+                   coalesce(g.extra_discount_usd, 0)::float8 AS extra_usd,
+                   coalesce(g.extra_discount_pkr, 0)::float8 AS extra_pkr,
+                   coalesce(nullif(g.dollar_rate, 0), 0)::float8 AS rate,
+                   coalesce(g.amount_pkr, 0)::float8 AS amount_pkr,
+                   (coalesce(g.is_partial_payment, 0) <> 0) AS partial, (coalesce(g.is_loan, 0) <> 0) AS loan
+              FROM drm.gm_entries g
+              JOIN drm.users u ON u.id = g.sales_person_id
+             WHERE coalesce(g.is_deleted, false) = false AND g.status IN ('Approved', 'Completed')
+               AND g.created_at >= $1::date AND g.created_at < $2::date + 1
+             ORDER BY g.created_at`, range),
+          // Service clients due for renewal in the dates (package GM + 1 year), renewed or dropped.
+          client.query(`
+            WITH mine AS (
+              SELECT DISTINCT btrim(u.attendance_id) AS att, p.customer_id
+                FROM drm.service_pool_entries p JOIN drm.users u ON u.id = p.service_person_id
+               WHERE nullif(btrim(u.attendance_id), '') IS NOT NULL
+            ), pkg AS (
+              SELECT g.customer_id, g.company_name, lower(btrim(g.company_name)) AS cname, g.created_at, g.package_type,
+                     g.created_at + interval '1 year' AS exp
+                FROM drm.gm_entries g
+               WHERE coalesce(g.is_deleted, false) = false AND g.status IN ('Approved', 'Completed')
+                 AND coalesce(g.package_type, '') !~* 'kwa'
+            ), due AS (
+              SELECT DISTINCT ON (m.att, k.customer_id) m.att, k.customer_id, k.company_name, k.cname, k.created_at, k.exp, k.package_type
+                FROM mine m JOIN pkg k ON k.customer_id = m.customer_id
+               WHERE k.exp >= $1::date AND k.exp < $2::date + 1
+               ORDER BY m.att, k.customer_id, k.exp DESC
+            )
+            SELECT d.att, d.company_name AS company, d.package_type, d.exp::date::text AS due_date,
+                   (SELECT min(n.created_at)::date::text FROM pkg n
+                     WHERE (n.customer_id = d.customer_id OR n.cname = d.cname)
+                       AND n.created_at > d.created_at AND n.exp > d.exp + interval '30 days') AS renewed_on,
+                   d.exp < now() AS passed
+              FROM due d
+             ORDER BY d.att, d.exp`, range),
+          // Work output: task links (old DRM to 8 Dec 2026, then links added to tasks in the new app).
+          client.query(`
+            SELECT att, sum(n)::int AS links FROM (
+              SELECT btrim(lu.att_id::text) AS att, count(*) AS n
+                FROM legacy_archive.webxl_task_links l
+                JOIN legacy_archive.webxl_user lu ON lu.user_id::text = l.user_id::text
+               WHERE left(l.create_at::text, 10) >= $1::text AND left(l.create_at::text, 10) <= least($2::text, '2026-12-08')
+               GROUP BY 1
+              UNION ALL
+              SELECT btrim(u.attendance_id), count(*)
+                FROM drm.task_files f JOIN drm.users u ON u.id = f.uploaded_by_user_id
+               WHERE f.description ~* '^\\s*https?://'
+                 AND f.created_at >= greatest($1::date, '2026-12-09'::date) AND f.created_at < $2::date + 1
+               GROUP BY 1
+            ) x WHERE nullif(att, '') IS NOT NULL GROUP BY 1`, range),
+          // Old DRM daily work targets per role (Posting Executive: copy + new products).
+          client.query(`
+            SELECT r.name AS role, sum(CASE WHEN t.target::text ~ '^[0-9]+$' THEN t.target::text::int ELSE 0 END)::int AS per_day
+              FROM legacy_archive.webxl_day_target t
+              JOIN legacy_archive.webxl_role r ON r.id::text = t.role::text
+             WHERE r.name ILIKE 'Posting%'
+             GROUP BY 1`),
         ]);
         await client.query("COMMIT");
-        q = { ca, accRes, roleRes, gmRes, rebRes, tsRes, xlRes, legHrs, newHrs, locRes, legRole };
+        q = { ca, accRes, roleRes, gmRes, rebRes, tsRes, xlRes, legHrs, newHrs, locRes, legRole, dealRes, rcDueRes, linkRes, dayTgtRes };
       } catch (e) {
         await client.query("ROLLBACK").catch(() => {});
         throw e;
@@ -937,7 +1150,9 @@ export function registerAuditReportRoutes(app: Express) {
         client.release();
       }
 
-      const combineAdmin = Number(q.ca.rows[0]?.amount || 0);
+      // Shared office expenses: the same heads (Admin Expense in Settings) as Dept. Wise Performance,
+      // so a department's own heads are never counted twice and both reports agree.
+      const combineAdmin = Number(dw.adminExpenses || 0);
       const headcount = Number(dw.headcount || 0);
       const perHead = headcount > 0 ? combineAdmin / headcount : 0;
       const from = new Date(`${r.start}T00:00:00Z`);
@@ -985,9 +1200,9 @@ export function registerAuditReportRoutes(app: Express) {
       };
       const NOT_SET = "Department not set";
       const ROLE_DEPT: Array<[RegExp, string]> = [
-        [/^sales_|^vas_/, "Sales Dept."], [/^service_/, "Customer Service - AB"],
+        [/^sales_|^vas_/, "Sales Dept."], [/^service_/, "Service Department"],
         [/^product_posting|^posting/, "Posting Dept."], [/^dd_/, "D & D Dept."],
-        [/^software|^developer|^ai_/, "Software Development"], [/^seo_smm|^marketing/, "Marketing Dept."],
+        [/^ai_/, "AI Department"], [/^software|^developer/, "Software Development"], [/^seo_smm|^marketing/, "Marketing Dept."],
         [/^it_/, "IT Dept."], [/^qa_/, "QA Department"], [/^account|^accountant/, "Accounts"],
         [/^hr/, "HR"], [/^lead_|^complaint/, "Lead Department/Customer Care"], [/^ta_/, "Trade Assurance Dept."],
         [/^reception/, "Office Receptionist"], [/^welc|^internship/, "WELC"],
@@ -1025,6 +1240,42 @@ export function registerAuditReportRoutes(app: Express) {
         gm.set(att, s);
       }
 
+      // Each account (GM) sold, with what the customer paid, discounts and our rebate.
+      const typeLabel = (t: string, pkg: string) => {
+        if (isTopUp(pkg) || t === "4" || /^kwa/i.test(t)) return "KWA";
+        if (isNew(t)) return isVm(pkg) ? "NC (VM)" : "NC";
+        if (t === "3" || /rc-?up/i.test(t)) return "Rc-Up";
+        if (t === "2" || /^ec/i.test(t)) return "Ec";
+        return "RC";
+      };
+      const dealsByAtt = new Map<string, any[]>();
+      for (const g of q.dealRes.rows) {
+        const att = String(g.att);
+        const pkg = String(g.package_type || "");
+        const pct = isTopUp(pkg) ? null : rebateFor(pkg);
+        const list = dealsByAtt.get(att) || [];
+        list.push({
+          date: g.date, company: g.company, orderId: g.order_id, type: typeLabel(String(g.entry_type || ""), pkg), package: pkg,
+          customerUsd: round(Number(g.customer_usd)), packageUsd: round(Number(g.package_usd)),
+          alibabaDiscountUsd: round(Number(g.alibaba_disc_usd)), extraDiscountUsd: round(Number(g.extra_usd)),
+          extraDiscountPkr: round(Number(g.extra_pkr)), rate: Number(g.rate) || null, amountPkr: round(Number(g.amount_pkr)),
+          rebatePkr: pct == null ? null : round(Math.max(0, Number(g.package_usd) - Number(g.alibaba_disc_usd)) * (pct / 100) * (Number(g.rate) || 280)),
+          payment: g.loan ? "Loan" : g.partial ? "Partial" : "Full",
+        });
+        dealsByAtt.set(att, list);
+      }
+      const rcDueByAtt = new Map<string, any[]>();
+      for (const x of q.rcDueRes.rows) {
+        const list = rcDueByAtt.get(String(x.att)) || [];
+        list.push({
+          company: x.company, package: x.package_type, dueDate: x.due_date, renewedOn: x.renewed_on || null,
+          status: x.renewed_on ? "Renewed" : x.passed ? "Dropout" : "Due",
+        });
+        rcDueByAtt.set(String(x.att), list);
+      }
+      const linksByAtt = new Map<string, number>(q.linkRes.rows.map((x: any) => [String(x.att), Number(x.links) || 0]));
+      const postingPerDay = Number(q.dayTgtRes.rows.reduce((t: number, x: any) => t + Number(x.per_day || 0), 0)) || 0;
+
       // Targets, pro rata to the part of each target period inside the dates.
       const overlap = (s: Date, e: Date) => {
         const a = Math.max(s.getTime(), from.getTime());
@@ -1053,8 +1304,20 @@ export function registerAuditReportRoutes(app: Express) {
         else { s.rc += (Number(t.rc1 || 0) + Number(t.rcn || 0)) * f; if (!s.hasSales) s.vas += Number(t.vas || 0) * f; s.hasService = true; s.team = s.team || t.team; }
         xl.set(String(t.attendance_id), s);
       }
+      // Work hours = time actually spent (old DRM timer + new app time logs).
       const hours = new Map<string, number>();
       for (const h of [...q.legHrs.rows, ...q.newHrs.rows]) hours.set(String(h.att), (hours.get(String(h.att)) || 0) + Number(h.hours || 0));
+      const taskStats = new Map<string, { tasks: number; done: number; assignedDoneH: number; spentDoneH: number }>();
+      for (const h of [...q.legHrs.rows, ...q.newHrs.rows]) {
+        const k = String(h.att);
+        const t0 = taskStats.get(k) || { tasks: 0, done: 0, assignedDoneH: 0, spentDoneH: 0 };
+        t0.tasks += Number(h.tasks || 0); t0.done += Number(h.done || 0);
+        t0.assignedDoneH += Number(h.assigned_done_h || 0); t0.spentDoneH += Number(h.spent_done_h || 0);
+        taskStats.set(k, t0);
+      }
+      const isPostingDept = (name: string) => /posting/i.test(name);
+      // Basis for splitting a department's income: links for Posting, time spent for the rest.
+      const workUnits = (att: string, department: string) => isPostingDept(department) ? (linksByAtt.get(att) || 0) : (hours.get(att) || 0);
 
       // Departments
       const deptInfo = new Map<string, any>((dw.departments as any[]).map((d) => [d.name, d]));
@@ -1076,7 +1339,7 @@ export function registerAuditReportRoutes(app: Express) {
       const teamHours = new Map<string, number>();
       for (const x of rows) {
         teamSize.set(x.department, (teamSize.get(x.department) || 0) + 1);
-        teamHours.set(x.department, (teamHours.get(x.department) || 0) + (hours.get(x.att) || 0));
+        teamHours.set(x.department, (teamHours.get(x.department) || 0) + workUnits(x.att, x.department));
       }
 
       // Company averages for the improvement estimates.
@@ -1098,6 +1361,11 @@ export function registerAuditReportRoutes(app: Express) {
       const totalDays = Math.round((to.getTime() - from.getTime()) / 86_400_000) + 1;
       const passedDays = today < from ? 0 : Math.min(totalDays, Math.round((today.getTime() - from.getTime()) / 86_400_000) + 1);
       const passed = totalDays > 0 ? passedDays / totalDays : 1;
+      // Working days (Mon–Sat) from the start to today or the end, whichever is first.
+      let workDays = 0;
+      for (let t = from.getTime(), last = Math.min(to.getTime(), today.getTime()); t <= last; t += 86_400_000) {
+        if (new Date(t).getUTCDay() !== 0) workDays += 1;
+      }
 
       const people = rows.map(({ p, att, role, roleSource, department, deptAuto }) => {
         const d = deptInfo.get(department) || {};
@@ -1111,16 +1379,66 @@ export function registerAuditReportRoutes(app: Express) {
         const expensesShare = shareApplies ? perHead : 0;
         const deptExpenseShare = Number(d.ownExpenses || 0) / size;
         const extraDiscount = kind === "sales" ? Number(p.extraDiscountPkr || 0) : 0;
-        const cost = p.salary + p.commission + expensesShare + deptExpenseShare + extraDiscount;
+        const reward = Number(p.reward || 0);
+        const cost = p.salary + p.commission + reward + expensesShare + deptExpenseShare + extraDiscount;
         const h = hours.get(att) || 0;
+        const units = workUnits(att, department);
         const th = teamHours.get(department) || 0;
-        const workShare = kind === "production" ? (th > 0 ? h / th : 1 / size) : 0;
+        const workShare = kind === "production" ? (th > 0 ? units / th : 1 / size) : 0;
         const vasSold = kind === "sales" || kind === "vats" ? Number(p.vas || 0) : 0;
         const vasIncome = vasSold * (vasSellerPct / 100);
         const rebateIncome = kind === "sales" ? g.rebateIncome : 0;
         const workIncome = kind === "production" ? Number(d.invoiceEarned || 0) * (1 - vasSellerPct / 100) * workShare : 0;
         const income = rebateIncome + vasIncome + workIncome;
         const profit = income - cost;
+        // Money the person brought in: what customers paid on their GMs + their paid VAS invoices.
+        const deals = dealsByAtt.get(att) || [];
+        const gmPkr = deals.reduce((t2, x) => t2 + Number(x.amountPkr || 0), 0);
+        const gmUsd = deals.reduce((t2, x) => t2 + Number(x.customerUsd || 0), 0);
+        const business = {
+          gmPkr: round(gmPkr), gmUsd: round(gmUsd), vasPkr: round(Number(p.vas || 0)), total: round(gmPkr + Number(p.vas || 0)), accounts: deals.length,
+          difference: round(gmPkr + Number(p.vas || 0) - cost),
+        };
+        // Cost by head (same split as Dept. Wise; the admin heads scaled to the Combine Admin Exp. total).
+        const adminScale = 1;
+        const costHeads = personCostHeads({
+          salary: p.salary, commission: p.commission, reward, extraDiscount,
+          adminHeads: shareApplies ? (dw.adminHeads || []).map((x: any) => ({ name: x.name, amount: x.amount * adminScale })) : [],
+          adminDivisor: headcount,
+          deptHeads: (dw.deptHeads || {})[department] || [], deptDivisor: size,
+        });
+        // Renewals: RC types sold, and the person's service clients due in the dates.
+        const due = rcDueByAtt.get(att) || [];
+        const rcDetail = {
+          rc: deals.filter((x) => x.type === "RC").length, rcUp: deals.filter((x) => x.type === "Rc-Up").length,
+          ec: deals.filter((x) => x.type === "Ec").length, kwa: deals.filter((x) => x.type === "KWA").length,
+          due: due.length, renewed: due.filter((x) => x.status === "Renewed").length,
+          dropout: due.filter((x) => x.status === "Dropout").length, pending: due.filter((x) => x.status === "Due").length,
+          list: due,
+        };
+        // Work output (production): task links posted, per working day, against the daily target.
+        const links = linksByAtt.get(att) || 0;
+        const isPosting = /posting/i.test(department);
+        const targetPerDay = isPosting && postingPerDay > 0 ? postingPerDay : null;
+        const perDay = workDays > 0 ? links / workDays : 0;
+        const ts = taskStats.get(att) || { tasks: 0, done: 0, assignedDoneH: 0, spentDoneH: 0 };
+        const tasks = {
+          assigned: ts.tasks, done: ts.done, assignedDoneHours: round(ts.assignedDoneH), spentDoneHours: round(ts.spentDoneH),
+          spentHours: round(h),
+          // Efficiency: hours given for the finished tasks ÷ hours they took (above 1 = faster than planned).
+          efficiency: !isPostingDept(department) && ts.spentDoneH > 0 && ts.assignedDoneH > 0 ? round((ts.assignedDoneH / ts.spentDoneH) * 100) / 100 : null,
+          salaryPerDone: ts.done > 0 ? round((p.salary * passed) / ts.done) : null,
+        };
+        const output = links > 0 || kind === "production" ? {
+          tasks,
+          links, workDays, perDay: round(perDay * 10) / 10, targetPerDay,
+          target: targetPerDay ? targetPerDay * workDays : null,
+          achievement: targetPerDay ? round((perDay / targetPerDay) * 100) / 100 : null,
+          // Cost so far (salary is counted for the whole range) per link.
+          costPerLink: links > 0 ? round((cost * passed) / links) : null,
+          salaryPerLink: links > 0 ? round((p.salary * passed) / links) : null,
+          incomePerLink: links > 0 ? round(income / links) : null,
+        } : null;
         const t = xl.get(att);
         const useTs = kind === "sales" && tsNc.has(att);
         const ncTarget = useTs ? tsNc.get(att)! : (t?.hasSales ? t.nc + t.vm : 0);
@@ -1152,6 +1470,8 @@ export function registerAuditReportRoutes(app: Express) {
           if (targets.vas > 0) review.push(`VAS ${pctTxt(ach.vas)} of target (Rs ${Math.round(vasSold).toLocaleString()} / ${Math.round(targets.vas).toLocaleString()}).`);
           if (p.avgDiscount != null && p.avgDiscount > 0.2) review.push(`High average discount (${Math.round(p.avgDiscount * 100)}%): cuts the company share of each sale.`);
           if (extraDiscount > 0 && income > 0 && extraDiscount / income > 0.25) review.push(`Extra discount is ${Math.round((extraDiscount / income) * 100)}% of income.`);
+          if (rcDetail.due > 0) review.push(`Renewals due: ${rcDetail.due} client(s); renewed ${rcDetail.renewed}, dropout ${rcDetail.dropout}, still due ${rcDetail.pending}.`);
+          review.push(`Brought in Rs ${Math.round(business.total).toLocaleString()} (GM Rs ${Math.round(business.gmPkr).toLocaleString()} + VAS Rs ${Math.round(business.vasPkr).toLocaleString()}) against a cost of Rs ${Math.round(cost).toLocaleString()}.`);
           if (g.rebateMissing > 0) review.push(`${g.rebateMissing} sale(s) without a rebate % (set it in Settings): income is understated.`);
           const perSale = g.nc + g.rc > 0 ? rebateIncome / (g.nc + g.rc) : 0;
           if (profit < 0 && perSale > 0) review.push(`To break even: about ${Math.ceil(-profit / perSale)} more sale(s) at the current average, or Rs ${Math.round(-profit).toLocaleString()} more VAS.`);
@@ -1160,8 +1480,11 @@ export function registerAuditReportRoutes(app: Express) {
           if (targets.vas > 0) review.push(`VAS ${pctTxt(ach.vas)} of target.`);
           if (profit < 0) review.push(`To break even: about Rs ${Math.round(-profit / (vasSellerPct / 100 || 1)).toLocaleString()} more VAS sold.`);
         } else if (kind === "production") {
-          if (h > 0) review.push(`Work: ${Math.round(h)} task hours, ${Math.round(workShare * 100)}% of the team's work.`);
-          else review.push(`No task hours for the dates: income split equally (${Math.round(workShare * 100)}% of the team).`);
+          if (output && output.links > 0) review.push(`Output: ${output.links.toLocaleString()} links in ${output.workDays} working day(s), ${output.perDay}/day${output.targetPerDay ? ` vs target ${output.targetPerDay}/day (${Math.round((output.achievement || 0) * 100)}%)` : ""}; salary cost Rs ${output.salaryPerLink?.toLocaleString()} per link.`);
+          else review.push("No task links posted in these dates.");
+          if (tasks.assigned > 0) review.push(`Tasks: ${tasks.done} of ${tasks.assigned} done; ${Math.round(tasks.assignedDoneHours)} h given for them, ${Math.round(tasks.spentDoneHours)} h taken${tasks.efficiency != null ? ` (efficiency ${Math.round(tasks.efficiency * 100)}%)` : ""}.`);
+          if (units > 0) review.push(`Share of the department's work: ${Math.round(workShare * 100)}% (by ${isPostingDept(department) ? "links" : "time spent"}).`);
+          else review.push(`No ${isPostingDept(department) ? "links" : "time spent"} recorded for the dates: income split equally (${Math.round(workShare * 100)}% of the team).`);
           if (Number(d.invoiceEarned || 0) <= 0) review.push("The department had no paid invoices in these dates.");
           if (profit < 0) review.push(`Cost is Rs ${Math.round(-profit).toLocaleString()} above the share of department income.`);
         } else if (department === NOT_SET) {
@@ -1212,10 +1535,14 @@ export function registerAuditReportRoutes(app: Express) {
           }
         } else if (kind === "production") {
           const pool = Number(d.invoiceEarned || 0) * (1 - vasSellerPct / 100);
-          const perHour = th > 0 ? pool / th : 0;
-          const avgHours = th / size;
-          if (perHour > 0 && h < avgHours * 0.9) {
-            improvements.push({ action: `Raise task hours to the team average (${Math.round(avgHours)} h)`, detail: `${Math.round(h)} h so far; the department earns ${fmtRs(perHour)} per task hour.`, impact: (avgHours - h) * perHour });
+          const perUnit = th > 0 ? pool / th : 0;
+          const avgUnits = th / size;
+          const unitName = isPostingDept(department) ? "links" : "work hours";
+          if (perUnit > 0 && units < avgUnits * 0.9) {
+            improvements.push({ action: `Raise ${unitName} to the team average (${Math.round(avgUnits).toLocaleString()})`, detail: `${Math.round(units).toLocaleString()} so far; the department earns ${fmtRs(perUnit)} per ${isPostingDept(department) ? "link" : "work hour"}.`, impact: (avgUnits - units) * perUnit });
+          }
+          if (output?.targetPerDay && output.perDay < output.targetPerDay) {
+            improvements.push({ action: `Reach the daily target: ${output.targetPerDay} links/day`, detail: `${output.perDay}/day now, ${Math.round(output.targetPerDay - output.perDay)} more per day.`, impact: 0 });
           }
           if (pool <= 0) improvements.push({ action: "Department has no paid invoices in these dates", detail: "Income depends on sales of this department's services; follow up unpaid invoices.", impact: 0 });
           else if (profit < 0) improvements.push({ action: "Department needs more paid work", detail: `Each Rs 100,000 of department invoices adds about ${fmtRs(100000 * (1 - vasSellerPct / 100) * (workShare || 1 / size))} to this person's share.`, impact: 0 });
@@ -1240,8 +1567,8 @@ export function registerAuditReportRoutes(app: Express) {
           primaryRole: role, primaryRoleLabel: roleLabel.get(role) || legacyLabel(att, role), roleSource,
           department, departmentAuto: deptAuto, kind, months: p.months, grossSalary: p.grossSalary,
           cost: {
-            salary: round(p.salary), commission: round(p.commission), expensesShare: round(expensesShare),
-            deptExpenses: round(deptExpenseShare), extraDiscount: round(extraDiscount), total: round(cost),
+            salary: round(p.salary), commission: round(p.commission), reward: round(reward), expensesShare: round(expensesShare),
+            deptExpenses: round(deptExpenseShare), extraDiscount: round(extraDiscount), total: round(cost), heads: costHeads,
           },
           income: { rebate: round(rebateIncome), vas: round(vasIncome), vasSold: round(vasSold), work: round(workIncome), total: round(income) },
           sales: { nc: g.nc, vm: g.vm, rc: g.rc, topUps: g.topUps, avgDiscount: p.avgDiscount ?? null },
@@ -1249,6 +1576,7 @@ export function registerAuditReportRoutes(app: Express) {
           targets, achievement: ach,
           profit: round(profit), roi: cost > 0 ? round(income / cost) : null, verdict, review,
           accountNames: p.accountNames || null,
+          business, deals, rcDetail, output,
           prediction, improvements: improvements.map((x) => ({ ...x, impact: round(x.impact) })),
         };
       }).sort((a: any, b: any) => a.department.localeCompare(b.department) || b.profit - a.profit);
@@ -1390,7 +1718,8 @@ export function registerAuditReportRoutes(app: Express) {
                  d.department
             FROM drm.users u
             LEFT JOIN drm.audit_report_employee_departments d ON d.attendance_id = btrim(u.attendance_id)
-           WHERE u.is_active = true AND nullif(btrim(u.attendance_id), '') IS NOT NULL AND btrim(u.attendance_id) NOT IN ('0', '-')
+           WHERE u.is_active = true AND ${NOT_DISABLED_SQL}
+             AND nullif(btrim(u.attendance_id), '') IS NOT NULL AND btrim(u.attendance_id) NOT IN ('0', '-')
            GROUP BY 1, d.department
            ORDER BY (d.department IS NULL) DESC, 2`),
         pool.query(`

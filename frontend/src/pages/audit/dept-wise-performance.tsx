@@ -12,17 +12,20 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { StatCardsSkeleton, TableSkeleton, TableRowsSkeleton } from "@/components/skeletons";
 import { AlertTriangle, ChevronDown, ChevronRight, Download, Info, Settings } from "lucide-react";
+import { PlPersonDialog, type Person as PlPerson } from "./profit-loss-kpi";
 
 type Person = {
   attendanceId: string; name: string; department: string; branch: string | null; joinDate: string | null;
   accounts: number; grossSalary: number; months: number; salary: number; commission: number; vas: number;
   nc?: number; gms?: number; extraDiscountPkr?: number; avgDiscount?: number | null;
+  reward?: number; gmPkr?: number; costTotal?: number; broughtIn?: number; difference?: number;
+  costHeads?: { group: string; name: string; amount: number }[];
 };
 type Dept = {
   name: string; officeShareApplies: boolean; vasRevenue: boolean; salesMetrics: boolean; projectDepartments: string[];
   teamSize: number; grossMonthly: number; salaries: number; commission: number; ownExpenses: number; officeShare: number;
   invoiceEarned: number; vasEarned: number; extraDiscount: number; nc: number; avgDiscount: number | null;
-  revenue: number; cost: number; net: number; team: Person[];
+  revenue: number; cost: number; net: number; team: Person[]; reward?: number; broughtIn?: number;
 };
 type Report = {
   range: { start: string; end: string; months: number };
@@ -61,18 +64,23 @@ function NetCell({ v }: { v: number }) {
 function downloadCsv(report: Report) {
   const rows: (string | number)[][] = [];
   rows.push([`Dept. Wise Performance ${report.range.start} to ${report.range.end}`]);
-  rows.push(["Department", "Team", "Gross / Month", "Salaries", "Commission", "Own Expenses", "Office Share", "Extra Disc. Used", "Invoice Earned", "VAS Earned", "Revenue", "Cost", "Net Inflow/Outflow"]);
+  rows.push(["Department", "Team", "Gross / Month", "Salaries", "Commission", "Reward", "Own Expenses", "Office Share", "Extra Disc. Used", "Invoice Earned", "VAS Earned", "Revenue", "Cost", "Net Inflow/Outflow", "Brought In"]);
   for (const d of report.departments) {
-    rows.push([d.name, d.teamSize, d.grossMonthly, d.salaries, d.commission, d.ownExpenses, d.officeShare, d.extraDiscount, d.invoiceEarned, d.vasEarned, d.revenue, d.cost, d.net]);
+    rows.push([d.name, d.teamSize, d.grossMonthly, d.salaries, d.commission, d.reward ?? 0, d.ownExpenses, d.officeShare, d.extraDiscount, d.invoiceEarned, d.vasEarned, d.revenue, d.cost, d.net, d.broughtIn ?? 0]);
   }
   const t = report.totals;
-  rows.push(["Total", t.teamSize, t.grossMonthly, t.salaries, t.commission, t.ownExpenses, t.officeShare, t.extraDiscount, t.invoiceEarned, t.vasEarned, t.revenue, t.cost, t.net]);
+  rows.push(["Total", t.teamSize, t.grossMonthly, t.salaries, t.commission, t.reward ?? 0, t.ownExpenses, t.officeShare, t.extraDiscount, t.invoiceEarned, t.vasEarned, t.revenue, t.cost, t.net, t.broughtIn ?? 0]);
   rows.push([]);
-  rows.push(["Department", "Att ID", "Name", "Location", "Gross Salary", "Months", "Salary", "Commission", "NC", "Avg Disc", "Extra Disc PKR", "VAS"]);
+  rows.push(["Department", "Att ID", "Name", "Location", "Gross Salary", "Months", "Salary", "Commission", "Reward", "NC", "Avg Disc", "Extra Disc PKR", "VAS", "Total Cost", "Brought In", "Difference"]);
   for (const d of report.departments) {
     for (const p of d.team) {
-      rows.push([d.name, p.attendanceId, p.name, p.branch || "", p.grossSalary, p.months, p.salary, p.commission, p.nc ?? "", p.avgDiscount ?? "", p.extraDiscountPkr ?? "", p.vas]);
+      rows.push([d.name, p.attendanceId, p.name, p.branch || "", p.grossSalary, p.months, p.salary, p.commission, p.reward ?? 0, p.nc ?? "", p.avgDiscount ?? "", p.extraDiscountPkr ?? "", p.vas, p.costTotal ?? "", p.broughtIn ?? "", p.difference ?? ""]);
     }
+  }
+  rows.push([]);
+  rows.push(["Department", "Att ID", "Name", "Cost Group", "Expense Head", "Amount"]);
+  for (const d of report.departments) {
+    for (const p of d.team) for (const h of p.costHeads || []) rows.push([d.name, p.attendanceId, p.name, h.group, h.name, h.amount]);
   }
   const csv = rows.map((r) => r.map((c) => `"${String(c ?? "").replace(/"/g, '""')}"`).join(",")).join("\n");
   const a = document.createElement("a");
@@ -184,6 +192,14 @@ export default function DeptWisePerformancePage() {
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [showFormula, setShowFormula] = useState(false);
+  const [selAtt, setSelAtt] = useState<string | null>(null);
+  // Person detail = the Profit & Loss KPI person for the same dates (one source for both reports).
+  const pl = useQuery<{ people: PlPerson[] }>({
+    queryKey: ["/api/audit-reports/pl-kpi", applied.start, applied.end],
+    enabled: !!selAtt,
+    queryFn: async () => (await apiRequest("GET", `/api/audit-reports/pl-kpi?start=${applied.start}&end=${applied.end}`)).json(),
+  });
+  const selPerson = selAtt ? pl.data?.people.find((x) => x.attendanceId === selAtt) || null : null;
 
   const { data, isLoading, error } = useQuery<Report>({
     queryKey: ["/api/audit-reports/dept-wise", applied.start, applied.end],
@@ -259,7 +275,8 @@ export default function DeptWisePerformancePage() {
           {showFormula && (
             <div className="mb-4 rounded-md bg-muted p-3 text-xs space-y-1">
               <div><b>Salaries</b> = gross salary × months worked in the dates (from joining date). Gross = basic + all allowances of every account with the same Attendance ID.</div>
-              <div><b>Commission</b> = commission final pay of the months in the dates.</div>
+              <div><b>Comm. + Reward</b> = commission final pay of the months in the dates + rewards on the salary sheet.</div>
+              <div><b>Brought In</b> = what customers paid on the team's GMs (PKR) + the team's paid VAS invoices. Click a person to see the full detail (cost by expense head, accounts sold, targets).</div>
               <div><b>Own Expenses</b> = office expenses on heads set to this department (e.g. Software Subscription → Software Development).</div>
               <div><b>Office Share</b> = Admin expenses ÷ people with a department × team size (Home staff not charged).</div>
               <div><b>Extra Disc. Used</b> = extra discount (PKR) of the team's approved GMs (Sales / AB).</div>
@@ -276,13 +293,14 @@ export default function DeptWisePerformancePage() {
                   <TableHead className="text-right">Team</TableHead>
                   <TableHead className="text-right">Gross / Month</TableHead>
                   <TableHead className="text-right">Salaries</TableHead>
-                  <TableHead className="text-right">Commission</TableHead>
+                  <TableHead className="text-right" title="Commission + reward">Comm. + Reward</TableHead>
                   <TableHead className="text-right">Own Exp.</TableHead>
                   <TableHead className="text-right">Office Share</TableHead>
                   <TableHead className="text-right">Extra Disc.</TableHead>
                   <TableHead className="text-right">Invoice Earned</TableHead>
                   <TableHead className="text-right">VAS Earned</TableHead>
                   <TableHead className="text-right">Net</TableHead>
+                  <TableHead className="text-right" title="What customers paid on the team's GMs + their paid VAS invoices">Brought In</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -296,17 +314,18 @@ export default function DeptWisePerformancePage() {
                       <TableCell className="text-right">{d.teamSize}</TableCell>
                       <TableCell className="text-right">{fmt(d.grossMonthly)}</TableCell>
                       <TableCell className="text-right">{fmt(d.salaries)}</TableCell>
-                      <TableCell className="text-right">{fmt(d.commission)}</TableCell>
+                      <TableCell className="text-right">{fmt(d.commission + (d.reward || 0))}</TableCell>
                       <TableCell className="text-right">{fmt(d.ownExpenses)}</TableCell>
                       <TableCell className="text-right">{d.officeShareApplies ? fmt(d.officeShare) : "—"}</TableCell>
                       <TableCell className="text-right">{d.salesMetrics ? fmt(d.extraDiscount) : "—"}</TableCell>
                       <TableCell className="text-right">{d.projectDepartments.length ? fmt(d.invoiceEarned) : "—"}</TableCell>
                       <TableCell className="text-right">{d.vasRevenue ? fmt(d.vasEarned) : "—"}</TableCell>
                       <TableCell className="text-right"><NetCell v={d.net} /></TableCell>
+                      <TableCell className="text-right">{d.broughtIn ? fmt(d.broughtIn) : "—"}</TableCell>
                     </TableRow>
                     {open[d.name] && (
                       <TableRow>
-                        <TableCell colSpan={11} className="bg-muted/30 p-3">
+                        <TableCell colSpan={12} className="bg-muted/30 p-3">
                           {d.salesMetrics && (
                             <div className="text-xs mb-2 flex gap-4">
                               <span>NC Ach.: <b>{d.nc}</b></span>
@@ -321,20 +340,25 @@ export default function DeptWisePerformancePage() {
                                 <TableHead className="text-right">Salary</TableHead><TableHead className="text-right">Commission</TableHead>
                                 {d.salesMetrics && <><TableHead className="text-right">NC</TableHead><TableHead className="text-right">Avg Disc.</TableHead><TableHead className="text-right">Extra Disc. PKR</TableHead></>}
                                 <TableHead className="text-right">VAS</TableHead>
+                                <TableHead className="text-right">Total Cost</TableHead><TableHead className="text-right">Brought In</TableHead>
+                                <TableHead className="text-right">Difference</TableHead>
                               </TableRow>
                             </TableHeader>
                             <TableBody>
                               {d.team.map((p) => (
-                                <TableRow key={p.attendanceId}>
+                                <TableRow key={p.attendanceId} className="cursor-pointer hover:bg-muted/60" title="Open details" onClick={() => setSelAtt(p.attendanceId)}>
                                   <TableCell>{p.attendanceId}</TableCell>
                                   <TableCell className="font-medium">{p.name}{p.accounts > 1 && <span className="text-xs text-muted-foreground"> ({p.accounts} accounts)</span>}</TableCell>
                                   <TableCell>{p.branch || "—"}</TableCell>
                                   <TableCell className="text-right">{fmt(p.grossSalary)}</TableCell>
                                   <TableCell className="text-right">{p.months}</TableCell>
                                   <TableCell className="text-right">{fmt(p.salary)}</TableCell>
-                                  <TableCell className="text-right">{fmt(p.commission)}</TableCell>
+                                  <TableCell className="text-right">{fmt(p.commission + (p.reward || 0))}</TableCell>
                                   {d.salesMetrics && <><TableCell className="text-right">{p.nc}</TableCell><TableCell className="text-right">{pct(p.avgDiscount)}</TableCell><TableCell className="text-right">{fmt(p.extraDiscountPkr)}</TableCell></>}
                                   <TableCell className="text-right">{fmt(p.vas)}</TableCell>
+                                  <TableCell className="text-right">{fmt(p.costTotal)}</TableCell>
+                                  <TableCell className="text-right">{p.broughtIn ? fmt(p.broughtIn) : "—"}</TableCell>
+                                  <TableCell className="text-right">{p.broughtIn ? <NetCell v={p.difference || 0} /> : "—"}</TableCell>
                                 </TableRow>
                               ))}
                             </TableBody>
@@ -349,13 +373,14 @@ export default function DeptWisePerformancePage() {
                   <TableCell className="text-right">{t.teamSize}</TableCell>
                   <TableCell className="text-right">{fmt(t.grossMonthly)}</TableCell>
                   <TableCell className="text-right">{fmt(t.salaries)}</TableCell>
-                  <TableCell className="text-right">{fmt(t.commission)}</TableCell>
+                  <TableCell className="text-right">{fmt((t.commission || 0) + (t.reward || 0))}</TableCell>
                   <TableCell className="text-right">{fmt(t.ownExpenses)}</TableCell>
                   <TableCell className="text-right">{fmt(t.officeShare)}</TableCell>
                   <TableCell className="text-right">{fmt(t.extraDiscount)}</TableCell>
                   <TableCell className="text-right">{fmt(t.invoiceEarned)}</TableCell>
                   <TableCell className="text-right">{fmt(t.vasEarned)}</TableCell>
                   <TableCell className="text-right"><NetCell v={t.net || 0} /></TableCell>
+                  <TableCell className="text-right">{fmt(t.broughtIn)}</TableCell>
                 </TableRow>
               </TableBody>
             </Table>
@@ -364,6 +389,17 @@ export default function DeptWisePerformancePage() {
       </Card>
 
       <SettingsDialog open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      {selAtt && !selPerson && (
+        <Dialog open onOpenChange={(o) => !o && setSelAtt(null)}>
+          <DialogContent className="w-[96vw] max-w-[1400px]">
+            <DialogHeader><DialogTitle>Loading person detail…</DialogTitle></DialogHeader>
+            {pl.isError ? <p className="text-sm text-red-600">Could not load the detail.</p>
+              : pl.data ? <p className="text-sm text-muted-foreground">This person is not in the Profit &amp; Loss KPI report for these dates.</p>
+              : <StatCardsSkeleton count={4} />}
+          </DialogContent>
+        </Dialog>
+      )}
+      <PlPersonDialog selected={selPerson} onClose={() => setSelAtt(null)} />
     </div>
   );
 }

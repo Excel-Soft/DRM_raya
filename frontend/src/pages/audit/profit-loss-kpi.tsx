@@ -12,12 +12,20 @@ import { useToast } from "@/hooks/use-toast";
 import { AlertTriangle, Download, Settings } from "lucide-react";
 import { PlCharts } from "./profit-loss-kpi-charts";
 
-type Person = {
+export type Person = {
   attendanceId: string; name: string; accounts: number; branch: string | null; location: string;
   primaryRole: string; primaryRoleLabel: string; roleSource: "admin" | "auto";
   department: string; departmentAuto: boolean; kind: "sales" | "vats" | "production" | "support";
   months: number; grossSalary: number;
-  cost: { salary: number; commission: number; expensesShare: number; deptExpenses: number; extraDiscount: number; total: number };
+  cost: { salary: number; commission: number; reward?: number; expensesShare: number; deptExpenses: number; extraDiscount: number; total: number;
+    heads?: { group: string; name: string; amount: number }[] };
+  business?: { gmPkr: number; gmUsd: number; vasPkr: number; total: number; accounts: number; difference?: number };
+  deals?: Deal[];
+  rcDetail?: { rc: number; rcUp: number; ec: number; kwa: number; due: number; renewed: number; dropout: number; pending: number;
+    list: { company: string; package: string; dueDate: string; renewedOn: string | null; status: "Renewed" | "Dropout" | "Due" }[] };
+  output?: { tasks?: { assigned: number; done: number; assignedDoneHours: number; spentDoneHours: number; spentHours: number; efficiency: number | null; salaryPerDone: number | null };
+    links: number; workDays: number; perDay: number; targetPerDay: number | null; target: number | null; achievement: number | null;
+    costPerLink: number | null; salaryPerLink: number | null; incomePerLink: number | null } | null;
   income: { rebate: number; vas: number; vasSold: number; work: number; total: number };
   sales: { nc: number; vm: number; rc: number; topUps: number; avgDiscount: number | null };
   workHours: number; workShare: number;
@@ -27,6 +35,11 @@ type Person = {
   accountNames: string | null;
   prediction: { passed: number; projectedIncome: number; projectedProfit: number; projectedVerdict: Person["verdict"]; withImprovements: number; note: string };
   improvements: { action: string; detail: string; impact: number }[];
+};
+type Deal = {
+  date: string; company: string; orderId: string | null; type: string; package: string; customerUsd: number; packageUsd: number;
+  alibabaDiscountUsd: number; extraDiscountUsd: number; extraDiscountPkr: number; rate: number | null; amountPkr: number;
+  rebatePkr: number | null; payment: string;
 };
 type Summary = { people: number; cost: number; income: number; profit: number; profitCount: number; lossCount: number };
 type Report = {
@@ -45,7 +58,7 @@ type SettingsData = {
 const fmt = (n: number) => Math.round(n).toLocaleString("en-US");
 const pct = (v: number | null | undefined) => (v == null ? "—" : `${Math.round(v * 100)}%`);
 const iso = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-const KIND_LABEL: Record<Person["kind"], string> = { sales: "Sales / AB Service", vats: "VATs", production: "Production", support: "Support" };
+const KIND_LABEL: Record<Person["kind"], string> = { sales: "Sales / Service", vats: "VATs", production: "Production", support: "Support" };
 
 /** Fiscal quarters (Q1 = Apr–Jun ... Q4 = Jan–Mar) of the fiscal year containing today, plus months. */
 function presets() {
@@ -75,14 +88,17 @@ const money = (n: number) => <span className={n < 0 ? "text-red-600" : n > 0 ? "
 function downloadCsv(rows: Person[], start: string, end: string) {
   const out: (string | number)[][] = [[
     "Att. ID", "Name", "Office", "Primary Role", "Department", "Type", "Salary", "Commission", "Expenses Share", "Dept. Expenses",
-    "Extra Discount", "Total Cost", "AB Rebate", "VAS Share", "Work Share", "Total Income", "Profit / Loss", "Return per Rs 1",
-    "NC Target", "NC Achieved", "NC %", "VM Target", "VM Achieved", "RC Target", "RC Done", "VAS Target", "VAS Sold", "VAS %", "Verdict", "System Review",
+    "Extra Discount", "Reward", "Total Cost", "AB Rebate", "VAS Share", "Work Share", "Total Income", "Profit / Loss", "Return per Rs 1",
+    "NC Target", "NC Achieved", "NC %", "VM Target", "VM Achieved", "RC Target", "RC Done", "VAS Target", "VAS Sold", "VAS %", "Money Brought In (PKR)", "Accounts Sold", "Customer USD",
+    "Renewals Due", "Renewed", "Dropout", "Links", "Links / Day", "Target / Day", "Verdict", "System Review",
   ]];
   for (const p of rows) out.push([
     p.attendanceId, p.name, p.location, p.primaryRoleLabel, p.department, KIND_LABEL[p.kind], p.cost.salary, p.cost.commission, p.cost.expensesShare,
-    p.cost.deptExpenses, p.cost.extraDiscount, p.cost.total, p.income.rebate, p.income.vas, p.income.work, p.income.total, p.profit,
+    p.cost.deptExpenses, p.cost.extraDiscount, p.cost.reward ?? 0, p.cost.total, p.income.rebate, p.income.vas, p.income.work, p.income.total, p.profit,
     p.roi ?? "", p.targets.nc, p.sales.nc, pct(p.achievement.nc), p.targets.vm, p.sales.vm, p.targets.rc, p.sales.rc,
-    p.targets.vas, p.income.vasSold, pct(p.achievement.vas), p.verdict, p.review.join(" | "),
+    p.targets.vas, p.income.vasSold, pct(p.achievement.vas), p.business?.total ?? 0, p.business?.accounts ?? 0, p.business?.gmUsd ?? 0,
+    p.rcDetail?.due ?? 0, p.rcDetail?.renewed ?? 0, p.rcDetail?.dropout ?? 0, p.output?.links ?? "", p.output?.perDay ?? "", p.output?.targetPerDay ?? "",
+    p.verdict, p.review.join(" | "),
   ]);
   const csv = out.map((x) => x.map((c) => `"${String(c ?? "").replace(/"/g, '""')}"`).join(",")).join("\n");
   const a = document.createElement("a");
@@ -157,15 +173,12 @@ export default function ProfitLossKpiPage() {
   }, [officePeople, dept, verdict, search]);
   const sum = useMemo(() => ({
     cost: rows.reduce((s, p) => s + p.cost.total, 0),
+    adminExp: rows.reduce((s, p) => s + p.cost.expensesShare, 0),
+    deptExp: rows.reduce((s, p) => s + p.cost.deptExpenses, 0),
     income: rows.reduce((s, p) => s + p.income.total, 0),
     profit: rows.reduce((s, p) => s + p.profit, 0),
   }), [rows]);
 
-  const roleMut = useMutation({
-    mutationFn: async (v: { attendanceId: string; role: string }) => (await apiRequest("PUT", "/api/audit-reports/pl-kpi/primary-role", v)).json(),
-    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ["/api/audit-reports/pl-kpi"] }); setSelected(null); toast({ title: "Primary role saved" }); },
-    onError: (e: any) => toast({ title: "Could not save", description: e?.message, variant: "destructive" }),
-  });
 
   return (
     <div className="flex-1 overflow-y-auto p-4 md:p-6 pb-24 space-y-5">
@@ -205,12 +218,15 @@ export default function ProfitLossKpiPage() {
         </div>
       )}
 
-      {isLoading ? <StatCardsSkeleton count={5} /> : error ? (
+      {isLoading ? <StatCardsSkeleton count={6} /> : error ? (
         <div className="text-red-600 text-sm">{(error as any)?.message || "Failed to load the report"}</div>
       ) : data && (
-        <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
+        <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4">
           <Card><CardContent className="p-4"><p className="text-xs text-muted-foreground">People</p><p className="text-2xl font-bold mt-1">{rows.length}</p></CardContent></Card>
           <Card><CardContent className="p-4"><p className="text-xs text-muted-foreground">Total Cost</p><p className="text-2xl font-bold mt-1">{fmt(sum.cost)}</p></CardContent></Card>
+          <Card><CardContent className="p-4"><p className="text-xs text-muted-foreground">Expenses (in cost)</p>
+            <p className="text-2xl font-bold mt-1">{fmt(sum.adminExp + sum.deptExp)}</p>
+            <p className="text-xs text-muted-foreground mt-1">Admin share {fmt(sum.adminExp)} · Dept {fmt(sum.deptExp)}</p></CardContent></Card>
           <Card><CardContent className="p-4"><p className="text-xs text-muted-foreground">Total Income</p><p className="text-2xl font-bold mt-1">{fmt(sum.income)}</p></CardContent></Card>
           <Card><CardContent className="p-4"><p className="text-xs text-muted-foreground">Net Profit / Loss</p><p className="text-2xl font-bold mt-1">{money(sum.profit)}</p></CardContent></Card>
           <Card><CardContent className="p-4"><p className="text-xs text-muted-foreground">Profit / Break-even / Loss</p>
@@ -269,13 +285,14 @@ export default function ProfitLossKpiPage() {
           <Table>
             <TableHeader><TableRow>
               <TableHead>Person</TableHead><TableHead>Department</TableHead>
-              <TableHead className="text-right">Cost</TableHead><TableHead className="text-right">Income</TableHead>
+              <TableHead className="text-right">Cost</TableHead><TableHead className="text-right">Brought In</TableHead>
+              <TableHead className="text-right">Difference</TableHead><TableHead className="text-right">Income</TableHead>
               <TableHead className="text-right">Profit / Loss</TableHead><TableHead className="text-right">Return</TableHead>
               <TableHead className="min-w-[110px]">NC</TableHead><TableHead className="min-w-[130px]">VAS</TableHead><TableHead>Verdict</TableHead>
             </TableRow></TableHeader>
             <TableBody>
-              {isLoading ? <TableRowsSkeleton rows={12} cols={9} /> : rows.length === 0 ? (
-                <TableRow><TableCell colSpan={9} className="text-center text-muted-foreground py-8">No people found</TableCell></TableRow>
+              {isLoading ? <TableRowsSkeleton rows={12} cols={11} /> : rows.length === 0 ? (
+                <TableRow><TableCell colSpan={11} className="text-center text-muted-foreground py-8">No people found</TableCell></TableRow>
               ) : rows.map((p) => (
                 <TableRow key={p.attendanceId} className="text-sm cursor-pointer align-top" onClick={() => setSelected(p)}>
                   <TableCell className="min-w-[200px]">
@@ -284,6 +301,8 @@ export default function ProfitLossKpiPage() {
                   </TableCell>
                   <TableCell className="whitespace-nowrap">{p.department}<div className="text-xs text-muted-foreground">{KIND_LABEL[p.kind]}</div></TableCell>
                   <TableCell className="text-right whitespace-nowrap">{fmt(p.cost.total)}</TableCell>
+                  <TableCell className="text-right whitespace-nowrap">{p.business && p.business.total > 0 ? fmt(p.business.total) : "—"}</TableCell>
+                  <TableCell className="text-right whitespace-nowrap">{p.business && p.business.total > 0 ? money(p.business.difference ?? p.business.total - p.cost.total) : "—"}</TableCell>
                   <TableCell className="text-right whitespace-nowrap">{fmt(p.income.total)}</TableCell>
                   <TableCell className="text-right whitespace-nowrap font-semibold">{money(p.profit)}</TableCell>
                   <TableCell className="text-right">{p.roi == null ? "—" : p.roi.toFixed(2)}</TableCell>
@@ -300,111 +319,272 @@ export default function ProfitLossKpiPage() {
       <Card>
         <CardHeader><CardTitle className="text-base">How it is calculated</CardTitle></CardHeader>
         <CardContent className="text-sm text-muted-foreground space-y-1">
-          <p><b>Cost</b> = salary for the dates (all accounts of the person) + commission + expenses share (Combine Admin Exp. ÷ headcount) + own department expenses ÷ team + extra discount given on AB sales.</p>
+          <p><b>Cost</b> = salary for the dates (all accounts of the person) + commission (commission sheet: AB, VAS, service, PP link, department) + reward + expenses share (heads set to Admin Expense ÷ headcount; commission heads left out so commission is not counted twice) + own department expenses ÷ team + extra discount given on AB sales. Same numbers as Dept. Wise Performance.</p>
+          <p><b>Brought In</b> = what customers paid on the person's GMs + the person's paid VAS invoices; <b>Difference</b> = Brought In − Cost.</p>
           <p><b>Income (sales / AB service)</b> = Alibaba rebate % × (package price − Alibaba discount) × dollar rate, KWA top-ups not counted, + {data?.vasSellerPct ?? 30}% of the person's paid VAS invoices.</p>
-          <p><b>Income (production: P&amp;P, D&amp;D, Software, Marketing, IT, WELC)</b> = the department's paid invoices ({100 - (data?.vasSellerPct ?? 30)}% after the seller's share), split by each person's share of task hours.</p>
+          <p><b>Income (production: P&amp;P, D&amp;D, Software, AI, Marketing, IT, WELC)</b> = the department's paid invoices ({100 - (data?.vasSellerPct ?? 30)}% after the seller's share), split by each person's share of the work: links for Posting, time actually spent on tasks for the rest. Efficiency = time given for finished tasks ÷ time they took.</p>
           <p><b>Targets</b>: NC from the DRM Target System (else the quarter sheet); VM, VAS and RC from the quarter sheet; pro rata to the dates. <b>Verdict</b>: income ≥ 110% of cost = Profit, 90–110% = Break-even, below = Loss; support roles are cost centres.</p>
         </CardContent>
       </Card>
 
-      <Dialog open={!!selected} onOpenChange={(o) => !o && setSelected(null)}>
-        <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
-          {selected && (
-            <>
-              <DialogHeader>
-                <DialogTitle className="flex items-center gap-2 flex-wrap">
-                  {selected.name} <span className="text-sm font-normal text-muted-foreground">#{selected.attendanceId}</span>
-                  <Badge variant="outline" className={verdictClass(selected.verdict)}>{selected.verdict}</Badge>
-                </DialogTitle>
-              </DialogHeader>
-              <div className="text-sm text-muted-foreground">
-                {selected.department} · {KIND_LABEL[selected.kind]} · {selected.location} · gross {fmt(selected.grossSalary)}/month × {selected.months} month(s)
-              </div>
-              {selected.accounts > 1 && (
-                <div className="text-xs text-muted-foreground">Salary of {selected.accounts} accounts: {selected.accountNames}</div>
-              )}
-              <div className="grid md:grid-cols-2 gap-4 mt-2">
-                <div className="rounded-md border p-3 text-sm space-y-1">
-                  <p className="font-semibold mb-1">Cost</p>
-                  {([["Salary", selected.cost.salary], ["Commission", selected.cost.commission], ["Expenses share", selected.cost.expensesShare],
-                    ["Department expenses", selected.cost.deptExpenses], ["Extra discount given", selected.cost.extraDiscount]] as [string, number][]).map(([k, v]) => (
-                    <div key={k} className="flex justify-between"><span>{k}</span><span>{fmt(v)}</span></div>
-                  ))}
-                  <div className="flex justify-between font-bold border-t pt-1"><span>Total</span><span>{fmt(selected.cost.total)}</span></div>
-                </div>
-                <div className="rounded-md border p-3 text-sm space-y-1">
-                  <p className="font-semibold mb-1">Income</p>
-                  {([["AB rebate", selected.income.rebate], [`VAS share (of ${fmt(selected.income.vasSold)})`, selected.income.vas], ["Share of department income", selected.income.work]] as [string, number][]).map(([k, v]) => (
-                    <div key={k} className="flex justify-between"><span>{k}</span><span>{fmt(v)}</span></div>
-                  ))}
-                  <div className="flex justify-between font-bold border-t pt-1"><span>Total</span><span>{fmt(selected.income.total)}</span></div>
-                  <div className="flex justify-between font-bold"><span>Profit / Loss</span><span>{money(selected.profit)}</span></div>
-                </div>
-              </div>
-              {(selected.kind === "sales" || selected.targets.vas > 0) && (
-                <div className="rounded-md border p-3 text-sm mt-2">
-                  <p className="font-semibold mb-2">Targets {selected.targets.team && <span className="font-normal text-muted-foreground">· team {selected.targets.team}</span>}</p>
-                  <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                    <div>NC: {selected.sales.nc} / {fmt(selected.targets.nc)} ({pct(selected.achievement.nc)})<Bar value={selected.achievement.nc} />
-                      <div className="text-xs text-muted-foreground">{selected.targets.ncSource || "no target"}{selected.targets.ncSheet != null && selected.targets.ncSource === "Target System" && Math.round(selected.targets.ncSheet) !== Math.round(selected.targets.nc) ? ` · sheet ${fmt(selected.targets.ncSheet)}` : ""}</div></div>
-                    <div>VM: {selected.sales.vm} / {fmt(selected.targets.vm)}<Bar value={selected.achievement.vm} /></div>
-                    <div>RC: {selected.sales.rc}{selected.targets.rc > 0 ? ` / ${fmt(selected.targets.rc)}` : ""}<Bar value={selected.achievement.rc} /></div>
-                    <div>VAS: {fmt(selected.income.vasSold)} / {fmt(selected.targets.vas)}<Bar value={selected.achievement.vas} /></div>
-                  </div>
-                  <div className="text-xs text-muted-foreground mt-2">KWA top-ups: {selected.sales.topUps} · average discount {selected.sales.avgDiscount == null ? "—" : `${Math.round(selected.sales.avgDiscount * 100)}%`}</div>
-                </div>
-              )}
-              {selected.kind === "production" && (
-                <div className="text-sm mt-2">Task hours: {fmt(selected.workHours)} ({Math.round(selected.workShare * 100)}% of the department)</div>
-              )}
-              <div className="rounded-md border border-blue-200 bg-blue-50/60 p-3 text-sm mt-2">
-                <p className="font-semibold mb-1">Prediction &amp; how to improve</p>
-                <div className="grid grid-cols-2 md:grid-cols-3 gap-2 mb-2">
-                  <div><div className="text-xs text-muted-foreground">Projected income</div><div className="font-semibold">{fmt(selected.prediction.projectedIncome)}</div></div>
-                  <div><div className="text-xs text-muted-foreground">Projected profit / loss</div><div className="font-semibold">{money(selected.prediction.projectedProfit)} <Badge variant="outline" className={verdictClass(selected.prediction.projectedVerdict)}>{selected.prediction.projectedVerdict}</Badge></div></div>
-                  <div><div className="text-xs text-muted-foreground">With the steps below</div><div className="font-semibold">{money(selected.prediction.withImprovements)}</div></div>
-                </div>
-                <p className="text-xs text-muted-foreground mb-2">{selected.prediction.note}</p>
-                {selected.improvements.length === 0 ? <p className="text-muted-foreground">No improvement step found from the data.</p> : (
-                  <ol className="list-decimal pl-5 space-y-1">
-                    {selected.improvements.map((x, i) => (
-                      <li key={i}>
-                        <span className="font-medium">{x.action}</span>
-                        {x.impact > 0 && <span className="text-emerald-700"> · +{fmt(x.impact)}</span>}
-                        <div className="text-xs text-muted-foreground">{x.detail}</div>
-                      </li>
-                    ))}
-                  </ol>
-                )}
-                {selected.kind === "sales" && selected.income.rebate === 0 && (
-                  <p className="text-xs text-amber-700 mt-2">Sales gains show once the Alibaba rebate % is set in Settings.</p>
-                )}
-              </div>
-              <div className="rounded-md border p-3 text-sm mt-2 bg-muted/40">
-                <p className="font-semibold mb-1">System review</p>
-                <ul className="list-disc pl-5 space-y-0.5">{selected.review.map((r, i) => <li key={i}>{r}</li>)}</ul>
-              </div>
-              <div className="flex flex-wrap items-end gap-2 mt-2 text-sm">
-                <div>
-                  <label className="text-xs text-muted-foreground">Primary role ({selected.roleSource === "admin" ? "set by admin" : "auto"})</label>
-                  <select id="pl-role" className="h-9 rounded-md border bg-background px-2 text-sm block" defaultValue={selected.roleSource === "admin" ? selected.primaryRole : ""}>
-                    <option value="">Auto ({selected.roleSource === "auto" ? selected.primaryRoleLabel : "from old DRM"})</option>
-                    <RoleOptions />
-                  </select>
-                </div>
-                <Button size="sm" disabled={roleMut.isPending} onClick={() => {
-                  const v = (document.getElementById("pl-role") as HTMLSelectElement)?.value || "";
-                  roleMut.mutate({ attendanceId: selected.attendanceId, role: v });
-                }}>Save role</Button>
-                <span className="text-xs text-muted-foreground">Setting a role moves the person to that role's department.</span>
-              </div>
-            </>
-          )}
-        </DialogContent>
-      </Dialog>
+      <PlPersonDialog selected={selected} onClose={() => setSelected(null)} />
 
       <SettingsDialog open={settingsOpen} onClose={() => setSettingsOpen(false)} people={data?.people || []} />
     </div>
+  );
+}
+
+/** Cost of one person by expense head, grouped (pay, shared office expenses, department expenses, sales). */
+export function CostHeads({ heads, total }: { heads: { group: string; name: string; amount: number }[]; total: number }) {
+  const [open, setOpen] = useState(false);
+  const groups = Array.from(new Set(heads.map((h) => h.group)));
+  return (
+    <div className="rounded-md border p-3 text-sm mt-2">
+      <button type="button" className="font-semibold w-full flex justify-between" onClick={() => setOpen((v) => !v)}>
+        <span>Cost by expense head ({heads.length})</span><span className="text-xs text-muted-foreground">{open ? "Hide" : "Show"}</span>
+      </button>
+      {open && (
+        <div className="mt-2 space-y-2">
+          {groups.map((g) => {
+            const list = heads.filter((h) => h.group === g);
+            const sub = list.reduce((t, h) => t + h.amount, 0);
+            return (
+              <div key={g}>
+                <div className="flex justify-between text-xs font-semibold text-muted-foreground uppercase"><span>{g}</span><span>{fmt(sub)}</span></div>
+                {list.map((h) => (
+                  <div key={h.name} className="flex justify-between pl-3"><span>{h.name}</span><span>{fmt(h.amount)}</span></div>
+                ))}
+              </div>
+            );
+          })}
+          <div className="flex justify-between font-bold border-t pt-1"><span>Total</span><span>{fmt(total)}</span></div>
+          <p className="text-xs text-muted-foreground">Shared office expenses = each admin head ÷ all people with a department; department expenses = each head of the department ÷ its team.</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Person detail (P&L KPI): also opened from the Dept. Wise Performance report. */
+export function PlPersonDialog({ selected, onClose }: { selected: Person | null; onClose: () => void }) {
+  const { toast } = useToast();
+  const setSelected = (_: null) => onClose();
+  const roleMut = useMutation({
+    mutationFn: async (v: { attendanceId: string; role: string }) => (await apiRequest("PUT", "/api/audit-reports/pl-kpi/primary-role", v)).json(),
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ["/api/audit-reports/pl-kpi"] }); queryClient.invalidateQueries({ queryKey: ["/api/audit-reports/dept-wise"] }); setSelected(null); toast({ title: "Primary role saved" }); },
+    onError: (e: any) => toast({ title: "Could not save", description: e?.message, variant: "destructive" }),
+  });
+  return (
+    <Dialog open={!!selected} onOpenChange={(o) => !o && setSelected(null)}>
+      <DialogContent className="w-[96vw] max-w-[1400px] max-h-[94vh] overflow-y-auto overflow-x-hidden">
+        {selected && (
+          <>
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2 flex-wrap">
+                {selected.name} <span className="text-sm font-normal text-muted-foreground">#{selected.attendanceId}</span>
+                <Badge variant="outline" className={verdictClass(selected.verdict)}>{selected.verdict}</Badge>
+              </DialogTitle>
+            </DialogHeader>
+            <div className="text-sm text-muted-foreground">
+              {selected.department} · {KIND_LABEL[selected.kind]} · {selected.location} · gross {fmt(selected.grossSalary)}/month × {selected.months} month(s)
+            </div>
+            {selected.accounts > 1 && (
+              <div className="text-xs text-muted-foreground">Salary of {selected.accounts} accounts: {selected.accountNames}</div>
+            )}
+            <div className="grid md:grid-cols-2 gap-4 mt-2">
+              <div className="rounded-md border p-3 text-sm space-y-1">
+                <p className="font-semibold mb-1">Cost</p>
+                {([["Salary", selected.cost.salary], ["Commission", selected.cost.commission], ["Reward", selected.cost.reward ?? 0], ["Expenses share", selected.cost.expensesShare],
+                  ["Department expenses", selected.cost.deptExpenses], ["Extra discount given", selected.cost.extraDiscount]] as [string, number][]).map(([k, v]) => (
+                  <div key={k} className="flex justify-between"><span>{k}</span><span>{fmt(v)}</span></div>
+                ))}
+                <div className="flex justify-between font-bold border-t pt-1"><span>Total</span><span>{fmt(selected.cost.total)}</span></div>
+              </div>
+              <div className="rounded-md border p-3 text-sm space-y-1">
+                <p className="font-semibold mb-1">Income</p>
+                {([["AB rebate", selected.income.rebate], [`VAS share (of ${fmt(selected.income.vasSold)})`, selected.income.vas], ["Share of department income", selected.income.work]] as [string, number][]).map(([k, v]) => (
+                  <div key={k} className="flex justify-between"><span>{k}</span><span>{fmt(v)}</span></div>
+                ))}
+                <div className="flex justify-between font-bold border-t pt-1"><span>Total</span><span>{fmt(selected.income.total)}</span></div>
+                <div className="flex justify-between font-bold"><span>Profit / Loss</span><span>{money(selected.profit)}</span></div>
+              </div>
+            </div>
+            {selected.cost.heads && selected.cost.heads.length > 0 && <CostHeads heads={selected.cost.heads} total={selected.cost.total} />}
+            {selected.business && (selected.kind === "sales" || selected.business.total > 0) && (
+              <div className="rounded-md border border-emerald-200 bg-emerald-50/50 p-3 text-sm mt-2">
+                <p className="font-semibold mb-2">Money brought in vs cost</p>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  <div><div className="text-xs text-muted-foreground">Customers paid on GMs</div><div className="font-semibold">Rs {fmt(selected.business.gmPkr)}</div>
+                    <div className="text-xs text-muted-foreground">${fmt(selected.business.gmUsd)} · {selected.business.accounts} account(s)</div></div>
+                  <div><div className="text-xs text-muted-foreground">VAS paid invoices</div><div className="font-semibold">Rs {fmt(selected.business.vasPkr)}</div></div>
+                  <div><div className="text-xs text-muted-foreground">Total brought in</div><div className="font-semibold text-emerald-700">Rs {fmt(selected.business.total)}</div></div>
+                  <div><div className="text-xs text-muted-foreground">Our cost on this person</div><div className="font-semibold text-red-600">Rs {fmt(selected.cost.total)}</div>
+                    <div className="text-xs text-muted-foreground">{selected.cost.total > 0 ? `Rs ${(selected.business.total / selected.cost.total).toFixed(2)} brought per Rs 1 cost` : ""}</div></div>
+                </div>
+                <div className="flex justify-between items-center border-t mt-2 pt-2 font-semibold">
+                  <span>Difference (brought in − cost)</span>
+                  <span>{money(selected.business.difference ?? selected.business.total - selected.cost.total)}</span>
+                </div>
+                <p className="text-xs text-muted-foreground mt-1">Money brought in is what customers paid (most of the GM amount goes to Alibaba, and the Alibaba rebate is not in the system yet); the company's own income is under Income above.</p>
+              </div>
+            )}
+            {(selected.kind === "sales" || selected.targets.vas > 0) && (
+              <div className="rounded-md border p-3 text-sm mt-2">
+                <p className="font-semibold mb-2">Targets {selected.targets.team && <span className="font-normal text-muted-foreground">· team {selected.targets.team}</span>}</p>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  <div>NC (incl. VM): {selected.sales.nc} / {fmt(selected.targets.nc)} ({pct(selected.achievement.nc)})<Bar value={selected.achievement.nc} />
+                    <div className="text-xs text-muted-foreground">{selected.targets.ncSource || "no target"}{selected.targets.ncSheet != null && selected.targets.ncSource === "Target System" && Math.round(selected.targets.ncSheet) !== Math.round(selected.targets.nc) ? ` · sheet ${fmt(selected.targets.ncSheet)}` : ""}</div></div>
+                  <div>VM (part of NC): {selected.sales.vm} / {fmt(selected.targets.vm)}<Bar value={selected.achievement.vm} /></div>
+                  <div>RC: {selected.sales.rc}{selected.targets.rc > 0 ? ` / ${fmt(selected.targets.rc)}` : ""}<Bar value={selected.achievement.rc} /></div>
+                  <div>VAS: {fmt(selected.income.vasSold)} / {fmt(selected.targets.vas)}<Bar value={selected.achievement.vas} /></div>
+                </div>
+                <div className="text-xs text-muted-foreground mt-2">KWA top-ups: {selected.sales.topUps} · average discount {selected.sales.avgDiscount == null ? "—" : `${Math.round(selected.sales.avgDiscount * 100)}%`}</div>
+              </div>
+            )}
+            {selected.rcDetail && (selected.rcDetail.due > 0 || selected.rcDetail.rc + selected.rcDetail.rcUp + selected.rcDetail.ec > 0) && (
+              <div className="rounded-md border p-3 text-sm mt-2">
+                <p className="font-semibold mb-2">Renewals</p>
+                <div className="grid grid-cols-3 md:grid-cols-7 gap-2 text-center">
+                  {([["RC", selected.rcDetail.rc], ["Rc-Up", selected.rcDetail.rcUp], ["Ec", selected.rcDetail.ec], ["Due", selected.rcDetail.due],
+                    ["Renewed", selected.rcDetail.renewed], ["Dropout", selected.rcDetail.dropout], ["Still due", selected.rcDetail.pending]] as [string, number][]).map(([k, v]) => (
+                    <div key={k} className="rounded border p-1.5"><div className="text-xs text-muted-foreground">{k}</div>
+                      <div className={`font-semibold ${k === "Dropout" && v > 0 ? "text-red-600" : k === "Renewed" && v > 0 ? "text-emerald-700" : ""}`}>{v}</div></div>
+                  ))}
+                </div>
+                {selected.targets.rc > 0 && (
+                  <div className="text-xs text-muted-foreground mt-2">RC target {fmt(selected.targets.rc)}: done {selected.rcDetail.rc + selected.rcDetail.rcUp + selected.rcDetail.ec} (RC {selected.rcDetail.rc} + Up {selected.rcDetail.rcUp} + Ec {selected.rcDetail.ec}), dropout {selected.rcDetail.dropout}.</div>
+                )}
+                {selected.rcDetail.list.length > 0 && (
+                  <div className="mt-2 max-h-80 overflow-auto">
+                    <Table>
+                      <TableHeader><TableRow><TableHead>Client (service pool)</TableHead><TableHead>Package</TableHead><TableHead>Due</TableHead><TableHead>Status</TableHead></TableRow></TableHeader>
+                      <TableBody>
+                        {selected.rcDetail.list.map((x, i) => (
+                          <TableRow key={i}>
+                            <TableCell>{x.company}</TableCell><TableCell>{x.package}</TableCell><TableCell>{x.dueDate}</TableCell>
+                            <TableCell><Badge variant="outline" className={x.status === "Renewed" ? "bg-emerald-100 text-emerald-700 border-emerald-200" : x.status === "Dropout" ? "bg-red-100 text-red-700 border-red-200" : "bg-amber-100 text-amber-700 border-amber-200"}>
+                              {x.status}{x.renewedOn ? ` ${x.renewedOn}` : ""}</Badge></TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                    <p className="text-xs text-muted-foreground mt-1">Due = package GM date + 1 year inside these dates. Dropout = due date passed and no newer package GM.</p>
+                  </div>
+                )}
+              </div>
+            )}
+            {selected.deals && selected.deals.length > 0 && (
+              <div className="rounded-md border p-3 text-sm mt-2">
+                <p className="font-semibold mb-2">Accounts sold ({selected.deals.length})</p>
+                <div className="max-h-[28rem] overflow-auto">
+                  <Table>
+                    <TableHeader><TableRow>
+                      <TableHead>Date</TableHead><TableHead>Company</TableHead><TableHead>Type</TableHead><TableHead>Package</TableHead>
+                      <TableHead className="text-right">Customer $</TableHead><TableHead className="text-right">Alibaba disc. $</TableHead>
+                      <TableHead className="text-right">Extra disc. $ (Rs)</TableHead><TableHead className="text-right">Paid Rs</TableHead><TableHead>Payment</TableHead>
+                    </TableRow></TableHeader>
+                    <TableBody>
+                      {selected.deals.map((d, i) => (
+                        <TableRow key={i}>
+                          <TableCell className="whitespace-nowrap">{d.date}</TableCell>
+                          <TableCell>{d.company}<div className="text-xs text-muted-foreground">{d.orderId}</div></TableCell>
+                          <TableCell><Badge variant="outline">{d.type}</Badge></TableCell>
+                          <TableCell>{d.package}</TableCell>
+                          <TableCell className="text-right">{fmt(d.customerUsd)}</TableCell>
+                          <TableCell className="text-right">{fmt(d.alibabaDiscountUsd)}</TableCell>
+                          <TableCell className="text-right">{fmt(d.extraDiscountUsd)} <span className="text-xs text-muted-foreground">({fmt(d.extraDiscountPkr)})</span></TableCell>
+                          <TableCell className="text-right">{fmt(d.amountPkr)}</TableCell>
+                          <TableCell>{d.payment}</TableCell>
+                        </TableRow>
+                      ))}
+                      <TableRow className="font-semibold">
+                        <TableCell colSpan={4}>Total</TableCell>
+                        <TableCell className="text-right">{fmt(selected.deals.reduce((t, d) => t + d.customerUsd, 0))}</TableCell>
+                        <TableCell className="text-right">{fmt(selected.deals.reduce((t, d) => t + d.alibabaDiscountUsd, 0))}</TableCell>
+                        <TableCell className="text-right">{fmt(selected.deals.reduce((t, d) => t + d.extraDiscountUsd, 0))} <span className="text-xs">({fmt(selected.deals.reduce((t, d) => t + d.extraDiscountPkr, 0))})</span></TableCell>
+                        <TableCell className="text-right">{fmt(selected.deals.reduce((t, d) => t + d.amountPkr, 0))}</TableCell>
+                        <TableCell />
+                      </TableRow>
+                    </TableBody>
+                  </Table>
+                </div>
+              </div>
+            )}
+            {selected.output && (
+              <div className="rounded-md border p-3 text-sm mt-2">
+                <p className="font-semibold mb-2">Work output</p>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  <div><div className="text-xs text-muted-foreground">Links / products posted</div><div className="font-semibold">{fmt(selected.output.links)}</div>
+                    <div className="text-xs text-muted-foreground">{selected.output.workDays} working day(s)</div></div>
+                  <div><div className="text-xs text-muted-foreground">Per day</div><div className="font-semibold">{selected.output.perDay}{selected.output.targetPerDay ? ` / ${selected.output.targetPerDay}` : ""}</div>
+                    {selected.output.achievement != null && <Bar value={selected.output.achievement} />}</div>
+                  <div><div className="text-xs text-muted-foreground">Salary per link</div><div className="font-semibold">{selected.output.salaryPerLink == null ? "—" : `Rs ${selected.output.salaryPerLink}`}</div>
+                    <div className="text-xs text-muted-foreground">Total cost {selected.output.costPerLink == null ? "—" : `Rs ${selected.output.costPerLink}`}/link</div></div>
+                  <div><div className="text-xs text-muted-foreground">Income per link</div><div className="font-semibold">{selected.output.incomePerLink == null ? "—" : `Rs ${selected.output.incomePerLink}`}</div></div>
+                </div>
+                {selected.output.tasks && selected.output.tasks.assigned > 0 && (
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mt-3 pt-3 border-t">
+                    <div><div className="text-xs text-muted-foreground">Tasks done</div><div className="font-semibold">{selected.output.tasks.done} / {selected.output.tasks.assigned}</div></div>
+                    <div><div className="text-xs text-muted-foreground">Time given → taken (done tasks)</div>
+                      <div className="font-semibold">{fmt(selected.output.tasks.assignedDoneHours)} h → {fmt(selected.output.tasks.spentDoneHours)} h</div></div>
+                    <div><div className="text-xs text-muted-foreground">Efficiency</div>
+                      <div className={`font-semibold ${selected.output.tasks.efficiency == null ? "" : selected.output.tasks.efficiency >= 1 ? "text-emerald-700" : "text-red-600"}`}>
+                        {selected.output.tasks.efficiency == null ? "—" : `${Math.round(selected.output.tasks.efficiency * 100)}%`}</div>
+                      <div className="text-xs text-muted-foreground">above 100% = faster than the time given</div></div>
+                    <div><div className="text-xs text-muted-foreground">Salary per task done</div><div className="font-semibold">{selected.output.tasks.salaryPerDone == null ? "—" : `Rs ${fmt(selected.output.tasks.salaryPerDone)}`}</div></div>
+                  </div>
+                )}
+                <div className="text-xs text-muted-foreground mt-2">
+                  Time spent: {fmt(selected.workHours)} h · share of the department's work {Math.round(selected.workShare * 100)}% ({/posting/i.test(selected.department) ? "by links" : "by time spent"}).
+                  {selected.output.targetPerDay ? ` Daily target from the old DRM (Posting Executive).` : " No daily target set for this department."}
+                </div>
+              </div>
+            )}
+            <div className="rounded-md border border-blue-200 bg-blue-50/60 p-3 text-sm mt-2">
+              <p className="font-semibold mb-1">Prediction &amp; how to improve</p>
+              <div className="grid grid-cols-2 md:grid-cols-3 gap-2 mb-2">
+                <div><div className="text-xs text-muted-foreground">Projected income</div><div className="font-semibold">{fmt(selected.prediction.projectedIncome)}</div></div>
+                <div><div className="text-xs text-muted-foreground">Projected profit / loss</div><div className="font-semibold">{money(selected.prediction.projectedProfit)} <Badge variant="outline" className={verdictClass(selected.prediction.projectedVerdict)}>{selected.prediction.projectedVerdict}</Badge></div></div>
+                <div><div className="text-xs text-muted-foreground">With the steps below</div><div className="font-semibold">{money(selected.prediction.withImprovements)}</div></div>
+              </div>
+              <p className="text-xs text-muted-foreground mb-2">{selected.prediction.note}</p>
+              {selected.improvements.length === 0 ? <p className="text-muted-foreground">No improvement step found from the data.</p> : (
+                <ol className="list-decimal pl-5 space-y-1">
+                  {selected.improvements.map((x, i) => (
+                    <li key={i}>
+                      <span className="font-medium">{x.action}</span>
+                      {x.impact > 0 && <span className="text-emerald-700"> · +{fmt(x.impact)}</span>}
+                      <div className="text-xs text-muted-foreground">{x.detail}</div>
+                    </li>
+                  ))}
+                </ol>
+              )}
+              {selected.kind === "sales" && selected.income.rebate === 0 && (
+                <p className="text-xs text-amber-700 mt-2">Sales gains show once the Alibaba rebate % is set in Settings.</p>
+              )}
+            </div>
+            <div className="rounded-md border p-3 text-sm mt-2 bg-muted/40">
+              <p className="font-semibold mb-1">System review</p>
+              <ul className="list-disc pl-5 space-y-0.5">{selected.review.map((r, i) => <li key={i}>{r}</li>)}</ul>
+            </div>
+            <div className="flex flex-wrap items-end gap-2 mt-2 text-sm">
+              <div>
+                <label className="text-xs text-muted-foreground">Primary role ({selected.roleSource === "admin" ? "set by admin" : "auto"})</label>
+                <select id="pl-role" className="h-9 rounded-md border bg-background px-2 text-sm block" defaultValue={selected.roleSource === "admin" ? selected.primaryRole : ""}>
+                  <option value="">Auto ({selected.roleSource === "auto" ? selected.primaryRoleLabel : "from old DRM"})</option>
+                  <RoleOptions />
+                </select>
+              </div>
+              <Button size="sm" disabled={roleMut.isPending} onClick={() => {
+                const v = (document.getElementById("pl-role") as HTMLSelectElement)?.value || "";
+                roleMut.mutate({ attendanceId: selected.attendanceId, role: v });
+              }}>Save role</Button>
+              <span className="text-xs text-muted-foreground">Setting a role moves the person to that role's department.</span>
+            </div>
+          </>
+        )}
+      </DialogContent>
+    </Dialog>
   );
 }
 
