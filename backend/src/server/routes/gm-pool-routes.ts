@@ -1,3 +1,4 @@
+import { GM_ACTIVE_SQL, lastPackageGmInfo, type LastGmInfo } from "../utils/gm-active";
 import { Router, type Express, type Request } from "express";
 import { pool, isDbAvailable, isNetworkOrDnsError, markDbUnavailable } from "../db";
 import { allocateInstallmentPaid, countCollectedInstallments, loadInstallmentReceiptsByGm } from "../utils/gm-installment-allocation";
@@ -651,6 +652,7 @@ export function registerGmPoolRoutes(app: Express) {
       let memberIdExists = false;
       let orderIdExists = false;
       let companyExists = false;
+      let lastGm: LastGmInfo | null = null;
 
       // Status values are stored capitalized ("Approved", "Rejected", ...), so the
       // exclusion list must be compared case-insensitively — otherwise it silently
@@ -667,7 +669,7 @@ export function registerGmPoolRoutes(app: Express) {
         const check = await pool.query(
           `SELECT id FROM drm.gm_entries
             WHERE lower(trim(member_id)) = lower(trim($1))
-              AND ${activeStatusClause}${excludeIdClause}
+              AND ${GM_ACTIVE_SQL}${excludeIdClause}
             LIMIT 1`,
           params
         );
@@ -707,11 +709,12 @@ export function registerGmPoolRoutes(app: Express) {
         const check = await pool.query(
           `SELECT id FROM drm.gm_entries
             WHERE lower(trim(split_part(split_part(company_name, '•', 1), '·', 1))) = lower(trim($1))
-              AND ${activeStatusClause}${excludeIdClause}
+              AND ${GM_ACTIVE_SQL}${excludeIdClause}
             LIMIT 1`,
           params
         );
         companyExists = check.rows.length > 0;
+        if (!companyExists) lastGm = await lastPackageGmInfo(pool, cleanCompany, customerId);
         if (
           companyExists &&
           customerId &&
@@ -721,7 +724,8 @@ export function registerGmPoolRoutes(app: Express) {
         }
       }
 
-      return res.json({ memberIdExists, orderIdExists, companyExists });
+      // lastGm: last package GM's expiry — within 1 year = Drop-out (Renewal only), over 1 year = NC allowed.
+      return res.json({ memberIdExists, orderIdExists, companyExists, ...(lastGm || {}) });
     } catch (err) {
       console.error("Error in check-gm-duplicates:", err);
       return res.status(500).json({ error: "Failed to check GM duplicates" });
@@ -1134,8 +1138,9 @@ export function registerGmPoolRoutes(app: Express) {
         }
         const existingGmCheck = await pool.query(
           `SELECT id FROM drm.gm_entries 
-            WHERE lower(trim(company_name)) = lower(trim($1)) 
-              AND lower(coalesce(status::text, '')) NOT IN ('rejected', 'cancelled', 'withdrawn')
+            WHERE lower(trim(split_part(split_part(company_name, '•', 1), '·', 1)))
+                  = lower(trim(split_part(split_part($1, '•', 1), '·', 1)))
+              AND ${GM_ACTIVE_SQL}
             LIMIT 1`,
           [parsed.companyName]
         );
@@ -1147,6 +1152,14 @@ export function registerGmPoolRoutes(app: Express) {
         if (existingGmCheck.rows.length > 0 && !isPrivileged && !renewalBypass) {
           throw new ApiError(400, "DUPLICATE_COMPANY", "Company already exists. Duplicate GM entries are not allowed.");
         }
+        // Expired less than 1 year ago = Drop-out: must be added as Renewal, not New (NC).
+        if (existingGmCheck.rows.length === 0 && String(parsed.type || "").trim().toLowerCase() === "new") {
+          const last = await lastPackageGmInfo(pool, parsed.companyName, parsed.companyId || "");
+          if (last.dropoutOnly) {
+            throw new ApiError(400, "DROPOUT_NOT_NC",
+              `This company's last GM expired on ${last.lastExpiry} (less than 1 year ago): add it as Renewal (Drop-out), not New.`);
+          }
+        }
       }
 
       const renewalReuseBypass =
@@ -1157,7 +1170,7 @@ export function registerGmPoolRoutes(app: Express) {
         const existingMemberCheck = await pool.query(
           `SELECT id FROM drm.gm_entries 
             WHERE lower(trim(member_id)) = lower(trim($1)) 
-              AND lower(coalesce(status::text, '')) NOT IN ('rejected', 'cancelled', 'withdrawn')
+              AND ${GM_ACTIVE_SQL}
             LIMIT 1`,
           [parsed.memberId]
         );
