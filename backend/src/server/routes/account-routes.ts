@@ -1,3 +1,4 @@
+import { GM_ACTIVE_SQL } from "../utils/gm-active";
 import { Express, Request } from "express";
 import { generateDrmId, resolveOrCreateCanonicalDrmId } from "../utils/drm-id-utils";
 import crypto from "crypto";
@@ -1773,7 +1774,7 @@ export function registerAccountRoutes(app: Express) {
         const existingMemberCheck = await pool.query(
           `SELECT id FROM drm.gm_entries 
             WHERE lower(trim(member_id)) = lower(trim($1)) 
-              AND coalesce(status::text, '') NOT IN ('rejected', 'cancelled', 'withdrawn')
+              AND ${GM_ACTIVE_SQL}
             LIMIT 1`,
           [validated.memberId]
         );
@@ -4550,14 +4551,20 @@ export function registerAccountRoutes(app: Express) {
           if (approving) {
             // Same gate as /api/product-posting-invoices/:id/account-approve:
             // an invoice linked to a GM entry can't be approved here until
-            // that GM entry itself has been approved.
+            // that GM entry itself has been approved (a Partial/Loan GM: HOD-approved is enough).
             if (invoice.gm_id) {
               const gmRes = await pool.query(
-                  `SELECT approval_status FROM drm.gm_entries WHERE id::text = $1`,
+                  `SELECT CASE WHEN gm.approval_status = 'approved' THEN true
+                         -- Partial / Loan GM: Accounts approves the GM only after all installments,
+                         -- but its invoices may be approved once the HOD has approved the GM.
+                         WHEN (coalesce(gm.is_partial_payment, 0) <> 0 OR coalesce(gm.is_loan, 0) <> 0)
+                          AND gm.approval_status = 'pending_managers'
+                          AND lower(coalesce(gm.hod_status, '')) = 'approved' THEN true
+                         ELSE false END AS ok
+                     FROM drm.gm_entries gm WHERE gm.id::text = $1`,
                   [invoice.gm_id]
               );
-              const gmApprovalStatus = gmRes.rows[0]?.approval_status;
-              if (gmApprovalStatus !== 'approved') {
+              if (gmRes.rows[0]?.ok !== true) {
                 return res.status(400).json({
                     error: "This invoice's GM entry has not been approved yet. Approve the GM itself before approving this invoice."
                 });
@@ -5583,6 +5590,12 @@ export function registerAccountRoutes(app: Express) {
     const str = String(v);
     return /^\d{4}-\d{2}-\d{2}$/.test(str) ? new Date(`${str}T23:59:59.999`) : new Date(str);
   };
+  // ...and a plain YYYY-MM-DD "from" means the start of that day in server time. new Date("2026-12-10")
+  // is UTC midnight = 01:00 here, which left out that day's cheques (dated 00:00) and early rows.
+  const abRangeStart = (v: unknown) => {
+    const str = String(v);
+    return /^\d{4}-\d{2}-\d{2}$/.test(str) ? new Date(`${str}T00:00:00`) : new Date(str);
+  };
 
   app.get("/api/account/ab-report/stats", requireFinancialPermission(FINANCIAL_ACTIONS.abReportView, { roles: FINANCIAL_VIEW_ROLES }), async (req, res) => {
     try {
@@ -5595,7 +5608,7 @@ export function registerAccountRoutes(app: Express) {
       let chequeDateWhere = "";
 
       if (dateFrom && dateTo) {
-        params.push(new Date(String(dateFrom)));
+        params.push(abRangeStart(dateFrom));
         params.push(abRangeEnd(dateTo));
         dateWhere = ` AND created_at >= $1 AND created_at <= $2`;
         dateWhereG = ` AND g.created_at >= $1 AND g.created_at <= $2`;
@@ -5711,24 +5724,43 @@ export function registerAccountRoutes(app: Express) {
         -- (or, for older rows, its id). "Un-Paid" is everything else; "Full" is both combined.
         cheque_stats AS (
           SELECT
-            COUNT(*) FILTER (WHERE COALESCE(oe.used_amount, 0) > 0) as cheque_used_count,
-            COALESCE(SUM(c.amount) FILTER (WHERE COALESCE(oe.used_amount, 0) > 0), 0) as cheque_used_amount,
-            COUNT(*) FILTER (WHERE COALESCE(oe.used_amount, 0) = 0) as cheque_unused_count,
-            COALESCE(SUM(c.amount) FILTER (WHERE COALESCE(oe.used_amount, 0) = 0), 0) as cheque_unused_amount,
-            -- "Last Closing" cheque breakdown — same used/un-used logic, scoped to cheques
-            -- tagged cheque_type='Closing' (quarter-end carry-forward cheques).
-            COUNT(*) FILTER (WHERE c.cheque_type = 'Closing' AND COALESCE(oe.used_amount, 0) > 0) as closing_cheque_used_count,
-            COALESCE(SUM(c.amount) FILTER (WHERE c.cheque_type = 'Closing' AND COALESCE(oe.used_amount, 0) > 0), 0) as closing_cheque_used_amount,
-            COUNT(*) FILTER (WHERE c.cheque_type = 'Closing' AND COALESCE(oe.used_amount, 0) = 0) as closing_cheque_unused_count,
-            COALESCE(SUM(c.amount) FILTER (WHERE c.cheque_type = 'Closing' AND COALESCE(oe.used_amount, 0) = 0), 0) as closing_cheque_unused_amount
-          FROM drm.cheques c
-          LEFT JOIN (
-            SELECT cheque_number, SUM(amount) as used_amount
+            -- Cheques received (For Dollar / For Expense / ...; not Recovery): "used" = Cleared, or already
+            -- referenced by an office expense; "un-used" = still Pending. Bounced/Cancelled
+            -- cheques brought no money. Closing cheques are counted under Last Closing only.
+            COUNT(*) FILTER (WHERE NOT c.is_closing AND c.is_used) as cheque_used_count,
+            COALESCE(SUM(c.amount) FILTER (WHERE NOT c.is_closing AND c.is_used), 0) as cheque_used_amount,
+            COUNT(*) FILTER (WHERE NOT c.is_closing AND NOT c.is_used) as cheque_unused_count,
+            COALESCE(SUM(c.amount) FILTER (WHERE NOT c.is_closing AND NOT c.is_used), 0) as cheque_unused_amount,
+            -- "Last Closing" cheques: month/quarter closing balance carried forward.
+            COUNT(*) FILTER (WHERE c.is_closing AND c.is_used) as closing_cheque_used_count,
+            COALESCE(SUM(c.amount) FILTER (WHERE c.is_closing AND c.is_used), 0) as closing_cheque_used_amount,
+            COUNT(*) FILTER (WHERE c.is_closing AND NOT c.is_used) as closing_cheque_unused_count,
+            COALESCE(SUM(c.amount) FILTER (WHERE c.is_closing AND NOT c.is_used), 0) as closing_cheque_unused_amount
+          FROM (
+            SELECT c.id, c.amount,
+                   coalesce(c.cheque_type, '') IN ('Closing', 'Last Closing') AS is_closing,
+                   (c.status::text = 'Cleared' OR COALESCE(oe.used_amount, 0) > 0) AS is_used
+              FROM drm.cheques c
+              LEFT JOIN (
+                SELECT cheque_number, SUM(amount) as used_amount
+                FROM drm.office_expenses
+                WHERE nullif(btrim(cheque_number), '') IS NOT NULL
+                GROUP BY cheque_number
+              ) oe ON oe.cheque_number = c.cheque_number OR oe.cheque_number = c.id::text
+             WHERE c.status::text NOT IN ('Bounced', 'Cancelled')
+               -- Recovery cheques are already counted under Loan Recovered.
+               AND coalesce(c.cheque_type, '') <> 'Recovery'
+               ${chequeDateWhere.replace(/cheque_date/g, "c.cheque_date")} ${NOT_LEGACY('cheques', 'c.id')}
+          ) c
+        ),
+        -- "Other Admin Payments": office expenses paid from AB cash (Paid from = AB Cash, and not
+        -- paid by a cheque). Accounts' daily closing sheet subtracts these from Funds In Hand.
+        admin_exp_stats AS (
+          SELECT COUNT(*) as admin_exp_count, COALESCE(SUM(amount), 0) as admin_exp_amount
             FROM drm.office_expenses
-            WHERE cheque_number IS NOT NULL
-            GROUP BY cheque_number
-          ) oe ON oe.cheque_number = c.cheque_number OR oe.cheque_number = c.id::text
-          WHERE 1=1 ${chequeDateWhere.replace(/cheque_date/g, "c.cheque_date")} ${NOT_LEGACY('cheques', 'c.id')}
+           WHERE coalesce(paid_from, 'AB Cash') = 'AB Cash'
+             AND nullif(btrim(cheque_number), '') IS NULL
+             ${dateWhere.replace(/created_at/g, "expense_date")}
         ),
         buy_stats AS (
           SELECT
@@ -5743,10 +5775,20 @@ export function registerAccountRoutes(app: Express) {
             COUNT(*) FILTER (WHERE COALESCE(remaining_usd, dollar_amount) < dollar_amount) as buy_account_paid_count,
             COALESCE(SUM(dollar_amount) FILTER (WHERE COALESCE(remaining_usd, dollar_amount) < dollar_amount), 0) as buy_account_paid_amount,
             COUNT(*) FILTER (WHERE martini = 'Not Show') as martini_not_show_count,
-            COALESCE(SUM(dollar_amount) FILTER (WHERE martini = 'Not Show'), 0) as martini_not_show_amount,
-            COALESCE(SUM(paid_pkr), 0) as buy_paid_pkr
+            COALESCE(SUM(dollar_amount) FILTER (WHERE martini = 'Not Show'), 0) as martini_not_show_amount
           FROM drm.dollar_buying
           WHERE ${DB_NOT_LEGACY("dollar_buying.id")} ${buyingDateWhere}
+        ),
+        -- "Total Dollar" (PKR paid to the dollar vendors): by the day Accounts paid, i.e. each
+        -- installment's payDate (installments add up to paid_pkr), not the buy date — Accounts'
+        -- daily closing records the vendor payment on the day it is paid.
+        buy_pay_stats AS (
+          SELECT COALESCE(SUM(CASE WHEN (i->>'amountPkr') ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN (i->>'amountPkr')::numeric ELSE 0 END), 0) as buy_paid_pkr
+          FROM drm.dollar_buying db
+          CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(db.installments) = 'array' THEN db.installments ELSE '[]'::jsonb END) i
+          WHERE ${DB_NOT_LEGACY("db.id")}
+            AND (i->>'payDate') ~ '^\\d{4}-\\d{2}-\\d{2}'
+            ${dateFrom && dateTo ? "AND left(i->>'payDate', 10)::date >= $1::date AND left(i->>'payDate', 10)::date <= $2::date" : ""}
         ),
         -- "Martini Status": the real buyer-dollar PKR liability — how much of a dollar
         -- buy's pkr_amount hasn't yet been repaid to the buyer (paid_pkr/installments).
@@ -5801,7 +5843,7 @@ export function registerAccountRoutes(app: Express) {
           LEFT JOIN drm.ab_payments ap ON ap.gm_drm_id = g.drm_id AND coalesce(ap.is_deleted, false) = false
           WHERE coalesce(g.is_deleted, false) = false AND coalesce(g.extra_discount_usd, 0) > 0 ${dateWhereG} ${NOT_LEGACY('gm_entries', 'g.id')}
         )
-        SELECT * FROM gm_stats, client_stats, recovery_stats, partial_rcpt_stats, cheque_stats, buy_stats, martini_status_stats, balance_stats, temp_stats, refund_stats, advance_stats, extra_disc_paid;
+        SELECT * FROM gm_stats, client_stats, recovery_stats, partial_rcpt_stats, cheque_stats, admin_exp_stats, buy_stats, buy_pay_stats, martini_status_stats, balance_stats, temp_stats, refund_stats, advance_stats, extra_disc_paid;
       `, params);
 
       const stats = rows[0] || {};
@@ -5913,16 +5955,18 @@ export function registerAccountRoutes(app: Express) {
       // Old AB report formulas (old ab-report page):
       //   Last Closing = closing cheques (+ the new app's last confirmed closing)
       //   SUM = client payment + cheque + loan recovered + last closing
-      //   Cash In Hand = SUM - (Total Dollar PKR paid to buyers + refund)
+      //   Cash In Hand = SUM - (Total Dollar PKR paid to buyers + refund + other admin payments)
       //   Get Funds ($) = max(0, SUM - Total Dollar PKR) / dollar rate
       //   Gap ($) = balance + martini not show + get funds - required
-      const lastClosingCount = Number(stats.closing_cheque_used_count || 0) + (lastClosingRow ? 1 : 0);
-      const lastClosingAmount = Number(stats.closing_cheque_used_amount || 0) + lastClosingCashInHand;
+      // Every (not bounced/cancelled) closing cheque is a balance carried forward.
+      const lastClosingCount = Number(stats.closing_cheque_used_count || 0) + Number(stats.closing_cheque_unused_count || 0) + (lastClosingRow ? 1 : 0);
+      const lastClosingAmount = Number(stats.closing_cheque_used_amount || 0) + Number(stats.closing_cheque_unused_amount || 0) + lastClosingCashInHand;
       const sum_pkr = Number(stats.client_amount) + chequeAmount + recoveryPkr + lastClosingAmount;
       const total_dollar_usd = Number(stats.total_dollar_buy);
       const totalDollarPkr = Number(stats.buy_paid_pkr || 0);
       const dollarPkrRate: number | null = L.dollarRate > 0 ? L.dollarRate : null;
-      const cash_in_hand = sum_pkr - totalDollarPkr - Number(stats.refund_amount);
+      const adminExpAmount = Number(stats.admin_exp_amount || 0);
+      const cash_in_hand = sum_pkr - totalDollarPkr - Number(stats.refund_amount) - adminExpAmount;
 
       const requiredUsd = Number(stats.required_full_amount || 0) + Number(stats.required_partial_amount || 0);
       const requiredCount = Number(stats.required_full_count || 0) + Number(stats.required_partial_count || 0);
@@ -6063,8 +6107,9 @@ export function registerAccountRoutes(app: Express) {
           { label: "Last Closing", type: "P", val: Math.round(lastClosingAmount).toLocaleString(), tooltip: "Last Quarter Closing Only Not Add Current Months" },
           { label: "Sum", type: "P", val: Math.round(sum_pkr).toLocaleString(), color: "text-sky-600 dark:text-sky-400", bold: true, tooltip: "Sum Of All Above Payment" },
           { label: "Refund Amount", type: "P", val: Math.round(Number(stats.refund_amount)).toLocaleString(), tooltip: "All Refund Payment" },
-          { label: "Total Dollar", type: "P", val: Math.round(totalDollarPkr).toLocaleString(), color: "text-rose-500 dark:text-rose-400", tooltip: "Total Dollar PKR by Account Pay Date" },
-          { label: "Cash In Hand", type: "P", val: Math.round(cash_in_hand).toLocaleString(), color: "text-emerald-600 dark:text-emerald-400", bold: true, tooltip: "SUM - (Total Dollar + Refund) = Cash In Hand" },
+          { label: "Total Dollar", type: "P", val: Math.round(totalDollarPkr).toLocaleString(), color: "text-rose-500 dark:text-rose-400", tooltip: "Total Dollar PKR by the day Accounts paid the vendor" },
+          { label: "Other Admin Payments", type: "P", val: Math.round(adminExpAmount).toLocaleString(), tooltip: "Office expenses paid from AB Cash (Paid from = AB Cash, no cheque)" },
+          { label: "Cash In Hand", type: "P", val: Math.round(cash_in_hand).toLocaleString(), color: "text-emerald-600 dark:text-emerald-400", bold: true, tooltip: "SUM - (Total Dollar + Refund + Other Admin Payments) = Cash In Hand" },
           { label: "Buy Dollar", type: "D", val: Math.round(buyUsdOnly).toLocaleString(), tooltip: "Total Buy Dollars" },
           { label: "Balance Dollar", type: "D", val: Math.round(balanceUsdOnly).toLocaleString(), tooltip: "Both Last & Current quarter" },
           { label: "Required To Pay", type: "D", val: Math.round(requiredUsd).toLocaleString(), tooltip: "Required To Pay Full Amount" },
@@ -6089,6 +6134,7 @@ export function registerAccountRoutes(app: Express) {
             chequePaymentPkr: chequeAmount,
             loanRecoveredPkr: recoveryPkr,
             refundPkr: Number(stats.refund_amount),
+            otherAdminPkr: adminExpAmount,
             totalDollarUsd: total_dollar_usd,
             requiredUsd,
             cashInHand: cash_in_hand,
@@ -6241,7 +6287,7 @@ export function registerAccountRoutes(app: Express) {
       const params: any[] = [];
       let dateWhere = "";
       if (dateFrom && dateTo) {
-        params.push(new Date(String(dateFrom)));
+        params.push(abRangeStart(dateFrom));
         params.push(abRangeEnd(dateTo));
       }
       const range = (col: string) => dateFrom && dateTo ? ` AND ${col} >= $1 AND ${col} <= $2` : "";
@@ -6513,7 +6559,7 @@ export function registerAccountRoutes(app: Express) {
       const params: any[] = [];
       let dateWhere = "";
       if (dateFrom && dateTo) {
-        params.push(new Date(String(dateFrom)));
+        params.push(abRangeStart(dateFrom));
         params.push(abRangeEnd(dateTo));
         dateWhere = ` AND c.cheque_date >= $${params.length - 1} AND c.cheque_date <= $${params.length}`;
       }
@@ -6556,7 +6602,7 @@ export function registerAccountRoutes(app: Express) {
       const where: string[] = ["1=1"];
       if (type) { params.push(String(type)); where.push(`type = $${params.length}`); }
       if (status) { params.push(String(status)); where.push(`status = $${params.length}`); }
-      if (dateFrom) { params.push(new Date(String(dateFrom))); where.push(`cheque_date >= $${params.length}`); }
+      if (dateFrom) { params.push(abRangeStart(dateFrom)); where.push(`cheque_date >= $${params.length}`); }
       if (dateTo) { params.push(abRangeEnd(dateTo)); where.push(`cheque_date <= $${params.length}`); }
 
       const { rows } = await pool.query(`

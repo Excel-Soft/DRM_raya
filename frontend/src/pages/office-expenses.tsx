@@ -264,6 +264,7 @@ export default function OfficeExpenses() {
     currency: "PKR",
     voucherNumber: "",
     chequeNumber: "",
+    paidFrom: "AB Cash",
     detail: "",
     fileName: "",
     fileUrl: "",
@@ -426,6 +427,7 @@ export default function OfficeExpenses() {
       currency: "PKR",
       voucherNumber: "",
       chequeNumber: "",
+      paidFrom: "AB Cash",
       detail: "",
       fileName: "",
       fileUrl: "",
@@ -453,6 +455,7 @@ export default function OfficeExpenses() {
       currency: formData.currency || "PKR",
       voucherNumber: formData.voucherNumber || undefined,
       chequeNumber: formData.chequeNumber || undefined,
+      paidFrom: formData.paidFrom || "AB Cash",
       detail: formData.detail || undefined,
       fileUrl: finalFileUrl,
       // Send the calendar day as typed; toISOString() would shift a PKT midnight to the previous day.
@@ -495,6 +498,7 @@ export default function OfficeExpenses() {
       currency: expense.currency || "PKR",
       voucherNumber: expense.voucherNumber || "",
       chequeNumber: expense.chequeNumber || "",
+      paidFrom: (expense as any).paidFrom || "AB Cash",
       detail: expense.detail || "",
       fileName: "",
       fileUrl: "",
@@ -846,6 +850,11 @@ export default function OfficeExpenses() {
                       </TableCell>
                       <TableCell className="text-[13px] text-gray-700 py-2.5">
                         {formatCurrency(expense.amount, expense.currency)}
+                        {(expense as any).paidFrom === "CEO / Bank" && (
+                          <span className="ml-1.5 inline-block rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 border border-amber-200" title="Paid from CEO / Bank, not from AB cash">
+                            CEO / Bank
+                          </span>
+                        )}
                       </TableCell>
                       <TableCell className="text-[13px] text-gray-700 py-2.5">
                         {expense.createdByName || "System"}
@@ -1073,6 +1082,27 @@ export default function OfficeExpenses() {
                       )}
                     </SelectContent>
                   </Select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                <div className="space-y-1.5">
+                  <Label className="text-[13px] font-medium text-gray-700">Paid From:</Label>
+                  <Select
+                    value={formData.paidFrom || "AB Cash"}
+                    onValueChange={(v) => setFormData({ ...formData, paidFrom: v })}
+                  >
+                    <SelectTrigger className="h-10 border-gray-300 text-gray-600 rounded-[4px]">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="AB Cash">AB Cash</SelectItem>
+                      <SelectItem value="CEO / Bank">CEO / Bank</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <p className="text-[11px] text-gray-500">
+                    AB Cash expenses are deducted in the AB Report (Other Admin Payments). Choose CEO / Bank when it was not paid from AB cash.
+                  </p>
                 </div>
               </div>
 

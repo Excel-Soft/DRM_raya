@@ -641,6 +641,7 @@ db.execute(sql`
   ALTER TABLE "drm"."office_expenses" ADD COLUMN IF NOT EXISTS "file_url" text;
   ALTER TABLE "drm"."office_expenses" ADD COLUMN IF NOT EXISTS "detail" text;
   ALTER TABLE "drm"."office_expenses" ADD COLUMN IF NOT EXISTS "expense_date" timestamp DEFAULT now();
+  ALTER TABLE "drm"."office_expenses" ADD COLUMN IF NOT EXISTS "paid_from" text NOT NULL DEFAULT 'AB Cash';
 `).catch(() => {});
 
 /**
@@ -731,6 +732,10 @@ async function buildExpenseConditions(q: Record<string, any>) {
   }
   return conditions;
 }
+
+/** "Paid from" of an office expense: only 'AB Cash' or 'CEO / Bank'. */
+const normalizePaidFrom = (v: unknown): string =>
+  /ceo|bank/i.test(String(v ?? "")) ? "CEO / Bank" : "AB Cash";
 
 router.get("/expenses", async (req: Request, res: Response) => {
   try {
@@ -855,6 +860,7 @@ router.get(
           { header: "Currency", value: (r) => r.currency },
           { header: "Voucher Number", value: (r) => r.voucherNumber },
           { header: "Cheque Number", value: (r) => r.chequeNumber },
+          { header: "Paid From", value: (r) => r.paidFrom },
           { header: "Detail", value: (r) => r.detail },
           { header: "Expense Date", value: (r) => r.expenseDate },
         ],
@@ -910,7 +916,8 @@ router.post(
       const chequeNumber = body.chequeNumber ? String(body.chequeNumber).trim() : null;
       const fileUrl = body.fileUrl ? String(body.fileUrl) : null;
       const detail = body.detail ? String(body.detail).trim() : null;
-      
+      const paidFrom = normalizePaidFrom(body.paidFrom);
+
       const expenseDay_ = body.expenseDate
         ? expenseDay(body.expenseDate)
         : new Date(Date.now() + 5 * 3600 * 1000).toISOString().slice(0, 10); // today in PKT
@@ -944,6 +951,7 @@ router.post(
         chequeNumber,
         fileUrl,
         detail,
+        paidFrom,
         expenseDate: expenseDay_,
         createdByUserId: userId || undefined,
       }).returning();
@@ -992,7 +1000,7 @@ router.post(
 /** Columns an expense PATCH may modify. System/audit fields are excluded. */
 const EXPENSE_WRITABLE_FIELDS = [
   "expenseHead", "office", "amount", "currency",
-  "voucherNumber", "chequeNumber", "fileUrl", "detail", "expenseDate",
+  "voucherNumber", "chequeNumber", "fileUrl", "detail", "expenseDate", "paidFrom",
 ];
 
 // Edit an expense — RBAC-gated, mass-assignment guarded, validated, audited
@@ -1012,6 +1020,7 @@ router.patch(
       if (updates.expenseDate !== undefined) {
         updates.expenseDate = expenseDay(updates.expenseDate);
       }
+      if (updates.paidFrom !== undefined) updates.paidFrom = normalizePaidFrom(updates.paidFrom);
 
       const [before] = await db.select().from(officeExpenses).where(eq(officeExpenses.id, id)).limit(1);
       if (!before) {

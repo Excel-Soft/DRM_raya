@@ -1990,6 +1990,8 @@ export const officeExpenses = drmSchema.table("office_expenses", {
   chequeNumber: text("cheque_number"),
   fileUrl: text("file_url"),
   detail: text("detail"),
+  // 'AB Cash' (paid from AB funds, counted in AB Report "Other Admin Payments") or 'CEO / Bank'.
+  paidFrom: text("paid_from").notNull().default("AB Cash"),
   expenseDate: date("expense_date", { mode: 'string' }).notNull().defaultNow(),
   createdByUserId: varchar("created_by_user_id").notNull().references(() => users.id),
   createdAt: timestamp("created_at").notNull().defaultNow(),
