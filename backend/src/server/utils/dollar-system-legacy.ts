@@ -836,13 +836,18 @@ export async function computeLegacyPartialPaymentReceivedTotals(
   };
 }
 
+// Installments of an old-DRM GM. When the GM was migrated and every installment was received
+// in the new app (view column app_installments_received), all of them count as paid: the old
+// rows stay Pending because the old DRM is closed.
 const LEGACY_PARTIAL_INST = `
   SELECT
     count(*) FILTER (WHERE coalesce(d.delay_dollar_status, '') = 'Installment')::int AS inst_total,
-    count(*) FILTER (
-      WHERE coalesce(d.delay_dollar_status, '') = 'Installment'
-        AND coalesce(d.acc_status, '') IN ('Paid', 'Recoverd')
-    )::int AS inst_paid
+    CASE WHEN coalesce(v.app_installments_received, false)
+         THEN count(*) FILTER (WHERE coalesce(d.delay_dollar_status, '') = 'Installment')
+         ELSE count(*) FILTER (
+                WHERE coalesce(d.delay_dollar_status, '') = 'Installment'
+                  AND coalesce(d.acc_status, '') IN ('Paid', 'Recoverd'))
+    END::int AS inst_paid
   FROM legacy_archive.webxl_verify_gm_delay_amount d
   WHERE d.gmid::text = v.id::text
 `;
@@ -1662,6 +1667,7 @@ export async function computeLegacyDollarAbLiabilities(poolIn: Pool): Promise<Le
           )
           AND coalesce(g.alibaba, '') = 'Pending'
           AND coalesce(g.webxl_behalf, '') = 'Installment'
+          AND NOT coalesce(g.app_installments_received, false)
           AND coalesce(g.ceo_disc_status, '') <> 'Rejected'
           AND coalesce(g.acc_disc_status, '') NOT IN ('Rejected', 'Refund')
           AND coalesce(d2.cash_status, '') = 'Online Paid'`,
@@ -1681,6 +1687,7 @@ export async function computeLegacyDollarAbLiabilities(poolIn: Pool): Promise<Le
           )
           AND coalesce(g.alibaba, '') = 'Pending'
           AND coalesce(g.webxl_behalf, '') = 'Installment'
+          AND NOT coalesce(g.app_installments_received, false)
           AND coalesce(g.ceo_disc_status, '') <> 'Rejected'
           AND coalesce(g.acc_disc_status, '') NOT IN ('Rejected', 'Refund')
           AND coalesce(d2.cash_status, '') = 'Cash Received'`,
@@ -1700,6 +1707,7 @@ export async function computeLegacyDollarAbLiabilities(poolIn: Pool): Promise<Le
           )
           AND coalesce(g.alibaba, '') = 'Pending'
           AND coalesce(g.webxl_behalf, '') = 'Installment'
+          AND NOT coalesce(g.app_installments_received, false)
           AND coalesce(g.ceo_disc_status, '') <> 'Rejected'
           AND coalesce(g.acc_disc_status, '') NOT IN ('Rejected', 'Refund')
           AND (coalesce(d2.cash_status, '') IN ('Extra Discount Paid', 'Extra Discount'))`,
