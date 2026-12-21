@@ -38,7 +38,9 @@ function incompleteReasons(inv: any, role?: "HOD" | "Account Manager"): string[]
     if (!inv?.customerId) missing.push("customer");
     if (!isMarkedFree(inv) && !(Number(inv?.amount) > 0)) missing.push("amount (or mark Free)");
     if (!inv?.invoiceType && !inv?.serviceType && !inv?.projectName) missing.push("type");
-    if (role === "Account Manager" && inv?.gmId && inv?.gmApprovalStatus !== "approved") {
+    // gmOk: GM approved, or a Partial/Loan GM already approved by the HOD.
+    const gmOk = inv?.gmOk ?? inv?.gmApprovalStatus === "approved";
+    if (role === "Account Manager" && inv?.gmId && !gmOk) {
         missing.push("GM not yet approved");
     }
     return missing;

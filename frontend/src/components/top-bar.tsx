@@ -235,6 +235,7 @@ export function TopBar({
                   { key: "product_posting_manager", label: "Product Posting Manager" },
                   { key: "product_posting_executive", label: "Product Posting Executive" },
                   { key: "dd_manager", label: "D&D Manager" },
+                  { key: "dd_assistant_manager", label: "D&D Assistant Manager" },
                   { key: "dd_executive", label: "D&D Executive" },
                   { key: "it_manager", label: "IT Manager" },
                   { key: "reception_manager", label: "Reception Manager" },
@@ -337,7 +338,7 @@ export function TopBar({
               const dashboards = [
                 { label: "HOD Dashboard", path: "/dashboard/hod", roles: ['hod'] },
                 { label: "Super HOD Dashboard", path: "/dashboard/super-hod", roles: ['super_hod'] },
-                { label: "D&D Manager", path: "/dashboard/dd-manager", roles: ['manager', 'dd_manager'] },
+                { label: "D&D Manager", path: "/dashboard/dd-manager", roles: ['manager', 'dd_manager', 'dd_assistant_manager'] },
                 { label: "D&D Executive", path: "/dashboard/dd-executive", roles: ['executive', 'dd_executive'] },
                 { label: "Account Manager", path: "/dashboard/account-manager", roles: ['account_manager'] },
                 { label: "Sales Manager", path: "/dashboard/sales-manager", roles: ['manager', 'sales_manager'] },

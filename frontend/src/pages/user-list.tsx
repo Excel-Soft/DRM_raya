@@ -221,6 +221,9 @@ export default function UserList() {
     const [editUwOpen, setEditUwOpen] = useState(false);
     const [editUwSearch, setEditUwSearch] = useState("");
     const editUwRef = useRef<HTMLDivElement>(null);
+    const [editDeptOpen, setEditDeptOpen] = useState(false);
+    const [editDeptSearch, setEditDeptSearch] = useState("");
+    const editDeptRef = useRef<HTMLDivElement>(null);
 
     // Close edit role dropdown and UW dropdown when clicking outside
     useEffect(() => {
@@ -230,6 +233,9 @@ export default function UserList() {
             }
             if (editUwRef.current && !editUwRef.current.contains(event.target as Node)) {
                 setEditUwOpen(false);
+            }
+            if (editDeptRef.current && !editDeptRef.current.contains(event.target as Node)) {
+                setEditDeptOpen(false);
             }
         };
         document.addEventListener('mousedown', handleClickOutside);
@@ -267,6 +273,12 @@ export default function UserList() {
     })();
 
     // Fetch users
+    // Department list for the edit form (Settings > Departments).
+    const { data: departmentsRes } = useQuery<{ data: { id: string; name: string }[] }>({
+        queryKey: ["/api/drm/departments"],
+    });
+    const departmentNames = (departmentsRes?.data ?? []).map((d) => d.name).sort((a, b) => a.localeCompare(b));
+
     const { data: users, isLoading } = useQuery<User[]>({
         queryKey: ["/api/users", search, roleFilter],
         queryFn: async () => {
@@ -1114,7 +1126,66 @@ export default function UserList() {
                                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                     <div className="space-y-2">
                                         <label className="text-sm font-medium">Department</label>
-                                        <Input value={editForm.department} onChange={(e) => setEditForm({ ...editForm, department: e.target.value })} placeholder="Department" />
+                                        <div ref={editDeptRef} className="relative">
+                                            {/* Trigger */}
+                                            <div
+                                                className="flex items-center justify-between min-h-[40px] border rounded-md px-3 py-2 cursor-pointer bg-background hover:border-primary/50 transition-colors"
+                                                onClick={() => { setEditDeptOpen(!editDeptOpen); setEditDeptSearch(""); }}
+                                            >
+                                                <span className={editForm.department ? "text-sm" : "text-sm text-muted-foreground"}>
+                                                    {editForm.department || "Select department"}
+                                                </span>
+                                                <ChevronDown className={`w-4 h-4 text-muted-foreground shrink-0 transition-transform ${editDeptOpen ? 'rotate-180' : ''}`} />
+                                            </div>
+
+                                            {/* Dropdown with search */}
+                                            {editDeptOpen && (() => {
+                                                // keep an old free-text value that is not in the list
+                                                const names = editForm.department && !departmentNames.includes(editForm.department)
+                                                    ? [editForm.department, ...departmentNames]
+                                                    : departmentNames;
+                                                const q = editDeptSearch.trim().toLowerCase();
+                                                const options = [
+                                                    ...(q ? [] : [{ value: "", name: "No department" }]),
+                                                    ...names.filter((n) => !q || n.toLowerCase().includes(q)).map((n) => ({ value: n, name: n })),
+                                                ];
+                                                return (
+                                                    <div className="absolute z-50 w-full mt-1 bg-popover border rounded-md shadow-lg">
+                                                        <div className="p-2 border-b">
+                                                            <Input
+                                                                placeholder="Search department..."
+                                                                value={editDeptSearch}
+                                                                onChange={(e) => setEditDeptSearch(e.target.value)}
+                                                                className="h-8 text-sm"
+                                                                autoFocus
+                                                                onClick={(e) => e.stopPropagation()}
+                                                            />
+                                                        </div>
+                                                        <div className="max-h-[220px] overflow-y-auto">
+                                                            {options.length === 0 ? (
+                                                                <div className="px-3 py-2 text-sm text-muted-foreground">No department found</div>
+                                                            ) : (
+                                                                options.map((item) => (
+                                                                    <div
+                                                                        key={item.value || "__none"}
+                                                                        className={`px-4 py-2 text-sm cursor-pointer transition-colors ${(editForm.department || "") === item.value
+                                                                            ? 'bg-emerald-600 text-white'
+                                                                            : item.value ? 'hover:bg-accent' : 'text-muted-foreground hover:bg-accent'
+                                                                            }`}
+                                                                        onClick={() => {
+                                                                            setEditForm({ ...editForm, department: item.value });
+                                                                            setEditDeptOpen(false);
+                                                                        }}
+                                                                    >
+                                                                        {item.name}
+                                                                    </div>
+                                                                ))
+                                                            )}
+                                                        </div>
+                                                    </div>
+                                                );
+                                            })()}
+                                        </div>
                                     </div>
                                     <div className="space-y-2">
                                         <label className="text-sm font-medium">Designation</label>

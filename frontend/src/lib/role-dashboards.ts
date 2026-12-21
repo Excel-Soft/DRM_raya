@@ -16,6 +16,7 @@ export const ROLE_HOME_PATH: Record<string, string> = {
   service_executive: "/dashboard/service-executive",
   developer: "/dashboard/developer",
   dd_manager: "/dashboard/dd-manager",
+  dd_assistant_manager: "/dashboard/dd-manager",
   dd_executive: "/dashboard/dd-executive",
   product_posting_manager: "/product-posting",
   product_posting_executive: "/product-posting",

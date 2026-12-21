@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { apiRequest } from "@/lib/queryClient";
+import { resolveNotificationLink } from "@/lib/notification-link";
 import { cn } from "@/lib/utils";
 
 /**
@@ -93,7 +94,7 @@ export default function NotificationsPage() {
 
   const open = (n: Notif) => {
     if (n.readStatus === "UNREAD") markRead.mutate(n.id);
-    const link = n.link || n.targetUrl;
+    const link = resolveNotificationLink(n);
     if (!link) return;
     if (link.startsWith("http")) window.location.href = link;
     else setLocation(link);

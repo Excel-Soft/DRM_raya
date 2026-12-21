@@ -13,6 +13,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
+import { resolveNotificationLink } from "@/lib/notification-link";
 
 export function NotificationDropdown() {
     const queryClient = useQueryClient();
@@ -112,7 +113,7 @@ export function NotificationDropdown() {
                                         markAsReadMutation.mutate(notif.id);
                                     }
                                     
-                                    const link = notif.link || notif.targetUrl || notif.target_url;
+                                    const link = resolveNotificationLink(notif);
                                     if (link) {
                                         console.log(`[Notifications] Actionable click, navigating to: ${link}`);
                                         if (link.startsWith('http')) {

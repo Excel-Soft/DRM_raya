@@ -20,6 +20,7 @@ const ROLE_LABELS: Record<string, string> = {
   [ROLES.QA_MANAGER]: "QA Manager",
   [ROLES.VERIFICATION_MANAGER]: "Verification Manager",
   [ROLES.DD_MANAGER]: "D&D Manager",
+  [ROLES.DD_ASSISTANT_MANAGER]: "D&D Assistant Manager",
   [ROLES.DD_EXECUTIVE]: "D&D Executive",
   [ROLES.IT_MANAGER]: "IT Manager",
   [ROLES.RECEPTION_MANAGER]: "Reception Manager",

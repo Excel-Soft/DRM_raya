@@ -208,7 +208,7 @@ export function registerDdManagerRoutes(app: Express) {
             const stats = statsResult.rows[0];
             const phaseCounts = phaseCountsResult.rows[0];
 
-            const ddTeamRoles = new Set(["dd_executive", "dd_manager", "designer", "developer"]);
+            const ddTeamRoles = new Set(["dd_executive", "dd_manager", "dd_assistant_manager", "designer", "developer"]);
             const pendingLeaves = leaveRowsResult.rows.filter((r: any) => {
               const role = normalizeRole(r.role_id || r.role);
               return ddTeamRoles.has(role) || role.includes("dd_");
@@ -489,6 +489,7 @@ export function registerDdManagerRoutes(app: Express) {
             );
             const deptWideQueue =
               actingRole === "dd_manager" ||
+              actingRole === "dd_assistant_manager" ||
               actingRole === "admin" ||
               actingRole === "super_hod" ||
               actingRole === "hod";
@@ -552,7 +553,9 @@ export function registerDdManagerRoutes(app: Express) {
             if (wfTabs) {
                 const hasTaskSql = `EXISTS (SELECT 1 FROM drm.tasks tx WHERE tx.project_id = p.id AND coalesce(tx.is_deleted, false) = false)`;
                 taskSplitSql =
-                  statusType === "waiting" ? `AND NOT ${hasTaskSql}` : statusType === "assigned" ? `AND ${hasTaskSql}` : "";
+                  // "approved" = approved by the D&D Manager and still waiting to be assigned to an
+                  // executive (the Assistant Manager's assign list); once a task exists it is in "assigned".
+                  statusType === "waiting" || statusType === "approved" ? `AND NOT ${hasTaskSql}` : statusType === "assigned" ? `AND ${hasTaskSql}` : "";
                 phaseFilter = isQueue
                   ? ["DATA_VERIFY", "RUNNING_PROJECT"]
                   : statusType === "delay"
@@ -643,8 +646,23 @@ export function registerDdManagerRoutes(app: Express) {
               String(row.projectNumber || row.projectId || "");
 
             const seen = new Set(combinedList.map(legacyKey).filter(Boolean));
+            // Old-DRM pending projects stay "verify" in the frozen old data. Once the manager
+            // approves / rejects one here, its workflow row moves on, so drop it from Waiting.
+            const decided = new Set<string>();
+            if (statusType === "waiting") {
+              const modernIds = legacyRows.map((r) => String(r.projectId || "")).filter((x) => /^[0-9a-f-]{36}$/i.test(x));
+              if (modernIds.length) {
+                const wf = await pool.query(
+                  `SELECT project_id::text AS id FROM drm.product_posting_workflows
+                    WHERE project_id = ANY($1::uuid[]) AND coalesce(current_phase, 'PENDING_PROJECT') <> 'PENDING_PROJECT'`,
+                  [modernIds],
+                );
+                for (const r of wf.rows) decided.add(String(r.id));
+              }
+            }
             for (const row of legacyRows) {
               const key = legacyKey(row);
+              if (decided.has(String(row.projectId || ""))) continue;
               if (key && seen.has(key)) continue;
               if (key) seen.add(key);
               combinedList.push({
@@ -660,7 +678,27 @@ export function registerDdManagerRoutes(app: Express) {
             });
 
             await fillLegacyInvoices(combinedList.filter((r) => r.itemType !== "LEGACY_DD"));
-            res.json(combinedList.slice(0, 200));
+            const out = combinedList.slice(0, 200);
+            // Sales person of each project, shown to the D&D Manager while approving:
+            // invoice sales executive -> invoice creator -> project owner -> project creator.
+            const salesIds = Array.from(new Set(out.map((r: any) => String(r.projectId || "")).filter((x) => /^[0-9a-f-]{36}$/i.test(x))));
+            if (salesIds.length) {
+              const sp = await pool.query(
+                `SELECT p.id::text AS id,
+                        coalesce((SELECT u.full_name FROM drm.users u WHERE u.id = inv.sales_exec_id),
+                                 (SELECT u.full_name FROM drm.users u WHERE u.id::text = rinv.created_by_user_id::text),
+                                 (SELECT u.full_name FROM drm.users u WHERE u.id::text = p.owner_user_id::text),
+                                 (SELECT u.full_name FROM drm.users u WHERE u.id::text = p.created_by::text)) AS sales_person
+                   FROM drm.projects p
+                   LEFT JOIN drm.product_posting_invoices inv ON inv.id = p.invoice_id
+                   LEFT JOIN drm.invoices rinv ON rinv.id::text = p.legacy_source_id
+                  WHERE p.id = ANY($1::uuid[])`,
+                [salesIds],
+              );
+              const byId = new Map(sp.rows.map((r: any) => [String(r.id), r.sales_person]));
+              for (const r of out as any[]) r.salesPerson = byId.get(String(r.projectId || "")) || null;
+            }
+            res.json(out);
         } catch (error) {
             console.error("Error fetching tasks by status:", error);
             res.status(500).json({ error: "Failed to fetch tasks" });

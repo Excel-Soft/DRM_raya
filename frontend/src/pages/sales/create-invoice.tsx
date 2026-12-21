@@ -257,6 +257,21 @@ export default function CreateInvoice() {
         });
     }, [products]);
 
+    // Item title for the invoice. productId is a (sub)service id, but invoices made from a
+    // follow-up/quotation can carry the product name itself (e.g. "Platinum Hosting Plan"):
+    // match it by name too instead of falling back to the placeholder "Service".
+    const productNameFor = (productId: any): string => {
+        const id = String(productId ?? "").trim();
+        if (!id) return "Service";
+        const byId = flatProducts.find((p: any) => p.id === id)?.name || products.find((p: any) => p.id === id)?.name;
+        if (byId) return byId;
+        const key = id.toLowerCase().replace(/\s+/g, " ");
+        const byName = flatProducts.find((p: any) => String(p.name || "").trim().toLowerCase().replace(/\s+/g, " ") === key)?.name
+            || products.find((p: any) => String(p.name || "").trim().toLowerCase().replace(/\s+/g, " ") === key)?.name;
+        if (byName) return byName;
+        return /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(id) ? "Service" : id;
+    };
+
     useEffect(() => {
         if (!quotationId || prefilledFromQuotation) return;
         const quotationItems = quotationData?.data?.items;
@@ -447,9 +462,7 @@ export default function CreateInvoice() {
             items: JSON.stringify(items.map(item => ({
                 ...item,
                 // productId is often a subservice id — resolve via flatProducts, not top-level only
-                name: flatProducts.find((p: any) => p.id === item.productId)?.name
-                    || products.find((p: any) => p.id === item.productId)?.name
-                    || "Service",
+                name: productNameFor(item.productId),
             }))),
             subtotal: (subAmount / dollarRate).toString(),
             tax: (((subAmount / dollarRate) * gstPercent) / 100).toString(),
@@ -637,7 +650,7 @@ export default function CreateInvoice() {
                                 <div className="col-span-3">
                                     {isLockedFromQuotation ? (
                                         <div className="h-11 flex items-center px-3 rounded-md border border-slate-200 bg-slate-50 text-sm text-slate-700 truncate dark:bg-zinc-800 dark:border-zinc-800 dark:text-zinc-300">
-                                            {flatProducts.find((p: any) => p.id === item.productId)?.name || "Service"}
+                                            {productNameFor(item.productId)}
                                         </div>
                                     ) : (
                                         <ProductCombobox
@@ -896,9 +909,7 @@ export default function CreateInvoice() {
                             address: customerAddress
                         },
                         items: items.map(item => ({
-                            name: flatProducts.find((p: any) => p.id === item.productId)?.name
-                                || products.find((p: any) => p.id === item.productId)?.name
-                                || "Service",
+                            name: productNameFor(item.productId),
                             detail: item.detail,
                             price: item.unitPrice,
                             quantity: item.quantity,
@@ -939,9 +950,7 @@ export default function CreateInvoice() {
                                         address: customerAddress
                                     },
                                     items: items.map(item => ({
-                                        name: flatProducts.find((p: any) => p.id === item.productId)?.name
-                                            || products.find((p: any) => p.id === item.productId)?.name
-                                            || "Service",
+                                        name: productNameFor(item.productId),
                                         detail: item.detail,
                                         price: item.unitPrice,
                                         quantity: item.quantity,

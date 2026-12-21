@@ -23,6 +23,8 @@ import { useToast } from "@/hooks/use-toast";
 
 const AMOUNT_MATCH_EPSILON = 0.01;
 
+const PAYMENT_OPTIONS = ["Cash Received", "Online Paid", "Customer Paid"];
+
 function resolveGmKind(gmEntry: any): "FULL" | "PARTIAL" | "LOAN" {
   const type = String(gmEntry?.gmType || "").toUpperCase();
   if (type === "LOAN" || gmEntry?.isLoan) return "LOAN";
@@ -55,10 +57,15 @@ export function AccountApprovalModal({
 
   useEffect(() => {
     if (open) {
-      setPaymentStatus("Cash Received");
+      // Keep what Sales chose / uploaded: approving used to reset these, so the
+      // Sales screenshot was ignored (Account had to upload it again, overwriting
+      // the original) and Online / Customer Paid GMs were saved as "Cash Received".
+      const salesStatus = String(gmEntry?.paymentStatus || "");
+      setPaymentStatus(PAYMENT_OPTIONS.includes(salesStatus) ? salesStatus : "Cash Received");
       setAlibabaStatus("Approved");
-      setScreenshotUrl(null);
-      setScreenshotName(null);
+      const existingProof = gmEntry?.paymentProofUrl || gmEntry?.payment_proof_url || null;
+      setScreenshotUrl(existingProof);
+      setScreenshotName(existingProof ? "Screenshot attached by Sales" : null);
       setUploadingScreenshot(false);
       setEnteredAmount("");
     }
@@ -263,7 +270,17 @@ export function AccountApprovalModal({
                   <p className="text-xs text-muted-foreground mt-1">Uploading…</p>
                 )}
                 {!uploadingScreenshot && screenshotName && (
-                  <p className="text-xs text-emerald-600 mt-1 truncate">✓ {screenshotName}</p>
+                  <p className="text-xs text-emerald-600 mt-1 truncate">
+                    ✓ {screenshotName}
+                    {screenshotUrl && (
+                      <a href={screenshotUrl} target="_blank" rel="noopener noreferrer" className="ml-2 text-blue-600 underline">
+                        View
+                      </a>
+                    )}
+                  </p>
+                )}
+                {!uploadingScreenshot && screenshotUrl && (
+                  <p className="text-[11px] text-muted-foreground mt-0.5">Upload a new file only if you want to replace it.</p>
                 )}
                 {screenshotRequired && !screenshotUrl && !uploadingScreenshot && (
                   <p className="text-xs text-red-600 mt-1">Payment screenshot is required for Full GM.</p>

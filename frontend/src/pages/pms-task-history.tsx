@@ -1022,8 +1022,9 @@ export default function PmsTaskHistory() {
                                             const linkApproved = Number(row.linkApprovedQty) || 0;
                                             const linkSent = Number(row.linkSentQty) || 0;
                                             const linkUnsent = Math.max(0, linkTotal - linkSent);
-                                            // Send to QA unlocks only once every submitted link has been sent to QA.
-                                            const linksReady = !isProductPosting || (linkTotal > 0 && linkUnsent === 0);
+                                            // Executive completed the task: Send to QA is open as soon as links exist;
+                                            // it also sends any link not yet sent to QA.
+                                            const linksReady = !isProductPosting || linkTotal > 0;
                                             return (
                                                 <div className="inline-flex flex-col items-center gap-1">
                                                     {isProductPosting && (

@@ -641,7 +641,20 @@ db.execute(sql`
   ALTER TABLE "drm"."office_expenses" ADD COLUMN IF NOT EXISTS "file_url" text;
   ALTER TABLE "drm"."office_expenses" ADD COLUMN IF NOT EXISTS "detail" text;
   ALTER TABLE "drm"."office_expenses" ADD COLUMN IF NOT EXISTS "expense_date" timestamp DEFAULT now();
+  ALTER TABLE "drm"."office_expenses" ADD COLUMN IF NOT EXISTS "paid_from" text NOT NULL DEFAULT 'AB Cash';
 `).catch(() => {});
+
+/**
+ * Calendar day (YYYY-MM-DD) of an expense date as the user typed it. A leading
+ * YYYY-MM-DD is taken as-is: converting through Date/toISOString shifts a PKT
+ * midnight back one day (UTC+5), which moved edited bills to the previous date.
+ */
+function expenseDay(value: unknown): string {
+  const s = String(value ?? "").trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  const d = assertValidDate(value, "expenseDate");
+  return d.toISOString().slice(0, 10);
+}
 
 /**
  * Shared WHERE for GET /expenses and /expenses/export.
@@ -719,6 +732,10 @@ async function buildExpenseConditions(q: Record<string, any>) {
   }
   return conditions;
 }
+
+/** "Paid from" of an office expense: only 'AB Cash' or 'CEO / Bank'. */
+const normalizePaidFrom = (v: unknown): string =>
+  /ceo|bank/i.test(String(v ?? "")) ? "CEO / Bank" : "AB Cash";
 
 router.get("/expenses", async (req: Request, res: Response) => {
   try {
@@ -843,6 +860,7 @@ router.get(
           { header: "Currency", value: (r) => r.currency },
           { header: "Voucher Number", value: (r) => r.voucherNumber },
           { header: "Cheque Number", value: (r) => r.chequeNumber },
+          { header: "Paid From", value: (r) => r.paidFrom },
           { header: "Detail", value: (r) => r.detail },
           { header: "Expense Date", value: (r) => r.expenseDate },
         ],
@@ -898,12 +916,12 @@ router.post(
       const chequeNumber = body.chequeNumber ? String(body.chequeNumber).trim() : null;
       const fileUrl = body.fileUrl ? String(body.fileUrl) : null;
       const detail = body.detail ? String(body.detail).trim() : null;
-      
-      let expenseDate = new Date();
-      if (body.expenseDate) {
-        const parsed = new Date(body.expenseDate);
-        if (!isNaN(parsed.getTime())) expenseDate = parsed;
-      }
+      const paidFrom = normalizePaidFrom(body.paidFrom);
+
+      const expenseDay_ = body.expenseDate
+        ? expenseDay(body.expenseDate)
+        : new Date(Date.now() + 5 * 3600 * 1000).toISOString().slice(0, 10); // today in PKT
+      const expenseDate = new Date(`${expenseDay_}T00:00:00Z`);
 
       if (!expenseHead || !office || !amount) {
         return res.status(400).json({ error: { message: "Please fill required fields (expenseHead, office, amount)" } });
@@ -933,7 +951,8 @@ router.post(
         chequeNumber,
         fileUrl,
         detail,
-        expenseDate: expenseDate.toISOString().split('T')[0],
+        paidFrom,
+        expenseDate: expenseDay_,
         createdByUserId: userId || undefined,
       }).returning();
 
@@ -958,7 +977,7 @@ router.post(
           amount: amount,
           currency: currency,
           date: expenseDate,
-          entryDate: expenseDate.toISOString().split("T")[0],
+          entryDate: expenseDay_,
           description: detail || `Office Expense - ${office}`,
           category: "Expenses",
           referenceId: result.id,
@@ -981,7 +1000,7 @@ router.post(
 /** Columns an expense PATCH may modify. System/audit fields are excluded. */
 const EXPENSE_WRITABLE_FIELDS = [
   "expenseHead", "office", "amount", "currency",
-  "voucherNumber", "chequeNumber", "fileUrl", "detail", "expenseDate",
+  "voucherNumber", "chequeNumber", "fileUrl", "detail", "expenseDate", "paidFrom",
 ];
 
 // Edit an expense — RBAC-gated, mass-assignment guarded, validated, audited
@@ -998,11 +1017,10 @@ router.patch(
         throw new ApiError(400, "VALIDATION_ERROR", "No editable fields were provided.");
       }
       if (updates.amount !== undefined) assertPositiveAmount(updates.amount, "amount");
-      let ledgerExpenseDate: Date | undefined;
       if (updates.expenseDate !== undefined) {
-        ledgerExpenseDate = assertValidDate(updates.expenseDate, "expenseDate");
-        updates.expenseDate = ledgerExpenseDate.toISOString().split('T')[0];
+        updates.expenseDate = expenseDay(updates.expenseDate);
       }
+      if (updates.paidFrom !== undefined) updates.paidFrom = normalizePaidFrom(updates.paidFrom);
 
       const [before] = await db.select().from(officeExpenses).where(eq(officeExpenses.id, id)).limit(1);
       if (!before) {
@@ -1043,8 +1061,8 @@ router.patch(
           .set({
             amount: updated.amount,
             currency: updated.currency,
-            date: updated.expenseDate ? new Date(updated.expenseDate) : undefined,
-            entryDate: updated.expenseDate ? new Date(updated.expenseDate).toISOString().split("T")[0] : undefined,
+            date: updated.expenseDate ? new Date(`${expenseDay(updated.expenseDate)}T00:00:00Z`) : undefined,
+            entryDate: updated.expenseDate ? expenseDay(updated.expenseDate) : undefined,
             description: updated.detail || `Office Expense - ${updated.office}`,
             accountHeadId: updated.expenseHead,
             branch: updated.office

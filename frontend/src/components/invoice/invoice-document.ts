@@ -40,7 +40,14 @@ export function savedInvoiceToDocumentData(
         const quantity = num(it?.quantity ?? it?.qty) || 1;
         const total = it?.totalPkr != null ? num(it.totalPkr) : it?.total != null ? num(it.total) : price * quantity * rate;
         const detail = plain(it?.detail ?? it?.description);
-        return { name: plain(it?.name) || detail.split("\n")[0] || "Service", detail, price: round2(price), quantity, total: Math.round(total) };
+        // "Service" was saved as a placeholder when the product was not found by id; the
+        // productId then holds the real product name (e.g. "Domain Registration").
+        const pid = plain(it?.productId);
+        const rawName = plain(it?.name);
+        const name = rawName && rawName.toLowerCase() !== "service" ? rawName
+            : pid && !/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(pid) ? pid
+            : rawName || detail.split("\n")[0] || "Service";
+        return { name, detail, price: round2(price), quantity, total: Math.round(total) };
     });
     // app invoices keep USD rounded to cents (e.g. 80000.74 for an 80,000 Pkr deal): snap to 10 Pkr
     const toPkr = (usd: number) => {

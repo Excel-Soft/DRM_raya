@@ -34,6 +34,7 @@ export const ROLES = {
   /** @deprecated Same as PRODUCT_POSTING_EXECUTIVE — kept for legacy parses only. */
   POSTING_EXECUTIVE: "product_posting_executive",
   DD_MANAGER: "dd_manager",
+  DD_ASSISTANT_MANAGER: "dd_assistant_manager",
   DD_EXECUTIVE: "dd_executive",
   IT_MANAGER: "it_manager",
   IT_EXECUTIVE: "it_executive",

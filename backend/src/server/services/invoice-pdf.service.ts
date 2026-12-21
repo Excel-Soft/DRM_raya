@@ -79,8 +79,14 @@ export async function loadInvoicePdfData(invoiceId: string): Promise<InvoicePdfD
     const price = num(it?.unitPrice ?? it?.price);
     const quantity = num(it?.quantity ?? it?.qty) || 1;
     const total = it?.totalPkr != null ? num(it.totalPkr) : it?.total != null ? num(it.total) : price * quantity * rate;
+    // "Service" = placeholder saved when the product was not found by id; productId then
+    // holds the real product name (e.g. "Domain Registration").
+    const pid = plain(it?.productId);
+    const rawName = plain(it?.name);
     return {
-      name: plain(it?.name) || plain(it?.detail).split("\n")[0] || "Service",
+      name: rawName && rawName.toLowerCase() !== "service" ? rawName
+        : pid && !/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(pid) ? pid
+        : rawName || plain(it?.detail).split("\n")[0] || "Service",
       detail: plain(it?.detail ?? it?.description).slice(0, 1500),
       price: round2(price), quantity, total: Math.round(total),
     };

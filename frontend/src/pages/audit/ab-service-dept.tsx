@@ -8,7 +8,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { StatCardsSkeleton, TableRowsSkeleton } from "@/components/skeletons";
 import { ArrowUpDown, Download, Info } from "lucide-react";
 
-const DEPARTMENT = "Customer Service - AB";
+const DEPARTMENT = "Service Department";
 
 type Person = {
   attendanceId: string; name: string; department: string; location: string;
@@ -127,7 +127,7 @@ export default function AbServiceDeptReportPage() {
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
         <div>
           <p className="text-xs uppercase tracking-wider text-muted-foreground">Audit Reports</p>
-          <h1 className="text-2xl font-bold">AB - Service Dept. Report</h1>
+          <h1 className="text-2xl font-bold">Service Dept. Report</h1>
           <p className="text-sm text-muted-foreground">Cost, VAS earned and net inflow / outflow of the AB customer service team for the selected dates.</p>
         </div>
         <div className="flex flex-wrap items-end gap-2">

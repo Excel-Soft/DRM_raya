@@ -186,6 +186,13 @@ type FormState = {
 
 type FormErrors = Partial<Record<keyof FormState, string>> & { general?: string };
 
+/** Old-DRM GMs store the type as a code: 1 = New (NC), 0 = Renewal (RC), 2 = EC (expire), 3 = Rc-Up, 4 = KWA. */
+function gmTypeLabel(type: string | null | undefined): string {
+  const t = String(type ?? "").trim();
+  const map: Record<string, string> = { "1": "New", "0": "Renewal", "2": "EC", "3": "Rc-Up", "4": "Kwa" };
+  return map[t] ?? t;
+}
+
 function isRcGmEntryType(entryType: string): boolean {
   const t = (entryType || "").trim().toLowerCase();
   if (!t) return false;
@@ -531,7 +538,7 @@ export default function GmPoolAddGm() {
     isServiceDeptRole && Boolean(companyProfile?.lastGm?.memberId);
   const rcRenewalFlow = serviceRenewalRc || serviceRcFromExistingGm || linkedRenewalRc;
 
-  const { data: gmDupCheckData } = useQuery<{ memberIdExists?: boolean; orderIdExists?: boolean; companyExists?: boolean }>({
+  const { data: gmDupCheckData } = useQuery<{ memberIdExists?: boolean; orderIdExists?: boolean; companyExists?: boolean; lastExpiry?: string | null; dropoutOnly?: boolean; ncAllowed?: boolean }>({
     queryKey: [
       "check-gm-duplicates",
       companyNameToValidate,
@@ -955,6 +962,10 @@ export default function GmPoolAddGm() {
       errs.general = "Select an HOD-approved package quotation first (Follow-up → Quotation → HOD approve → Create GM).";
     }
     if (!form.packageId.trim() || !selectedPackage) errs.packageId = "Package is required";
+    // Last package GM expired less than 1 year ago = Drop-out: add as Renewal, not New (NC).
+    if (!editRow && form.type === "New" && gmDupCheckData?.dropoutOnly) {
+      errs.type = `Last GM expired on ${gmDupCheckData.lastExpiry} (less than 1 year ago): add as Renewal (Drop-out), not New.`;
+    }
 
     const pkrAmountNum = Number(form.pkrAmount);
     const dollarRateNum = Number(form.dollarRate);
@@ -1322,7 +1333,7 @@ export default function GmPoolAddGm() {
       dollarRate: row.dollarRate != null ? String(row.dollarRate) : "",
       alibabaDiscount: row.abDiscount != null ? String(row.abDiscount) : "0",
       paymentStatus: row.paymentStatus || "",
-      type: row.type || "New",
+      type: gmTypeLabel(row.type) || "New",
       dropout: row.dropout || "",
       extension: (row as any).extension || "",
       detail: "",
@@ -1675,6 +1686,12 @@ export default function GmPoolAddGm() {
                   </SelectContent>
                 </Select>
                 {errors.type ? <p className="text-xs text-destructive">{errors.type}</p> : null}
+                {!errors.type && !editRow && gmDupCheckData?.lastExpiry && (gmDupCheckData.dropoutOnly || gmDupCheckData.ncAllowed) ? (
+                  <p className="text-xs text-muted-foreground">
+                    Last GM expired on {gmDupCheckData.lastExpiry}:{" "}
+                    {gmDupCheckData.dropoutOnly ? "less than 1 year ago, add as Renewal (Drop-out)." : "over 1 year ago, can be added as New (NC)."}
+                  </p>
+                ) : null}
               </div>
               <div className="space-y-2">
                 <Label>Dropout</Label>
@@ -2130,7 +2147,7 @@ export default function GmPoolAddGm() {
                           <TableCell>{row.company || row.customerName || "-"}</TableCell>
                           <TableCell>{row.salesPersonName || "-"}</TableCell>
                           <TableCell>{row.package || "-"}</TableCell>
-                          <TableCell>{row.type || "-"}</TableCell>
+                          <TableCell>{gmTypeLabel(row.type) || "-"}</TableCell>
                           <TableCell>{row.packagePrice ?? "-"}</TableCell>
                           <TableCell>{row.orderDollar ?? "-"}</TableCell>
                           <TableCell>{row.customerDollar ?? "-"}</TableCell>

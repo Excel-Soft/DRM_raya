@@ -947,7 +947,7 @@ export default function ProductPostingDashboard() {
         // NOTE: Server-side already filters by invoiceProjectName per role.
         // Client-side only applies extra filters for dd_manager if needed.
         if (!isAdmin) {
-            const isDDManager = userRole === "dd_manager" || userRole === "d_d_manager";
+            const isDDManager = userRole === "dd_manager" || userRole === "dd_assistant_manager" || userRole === "d_d_manager";
             const isQAManager = userRole === "qa_manager";
 
             if (isDDManager) {
@@ -1419,6 +1419,21 @@ export default function ProductPostingDashboard() {
                                             {(() => {
                                                 const fileUrl = selectedDoc.documentUrl || projectDetails?.evidenceUrl || "";
                                                 const hasFile = !!fileUrl && fileUrl !== "none" && fileUrl !== "#";
+                                                // Files the sales person uploaded in the old DRM (names only; the files stay on the old server).
+                                                const legacyFiles: any[] = projectDetails?.legacyFiles || [];
+                                                if (!hasFile && legacyFiles.length) {
+                                                    return legacyFiles.map((f: any, i: number) => (
+                                                        <div key={`legacy-${i}`} className="flex items-center gap-3 p-3 bg-white rounded-xl border border-dashed border-amber-300 dark:bg-zinc-900">
+                                                            <div className="w-10 h-10 bg-amber-50 text-amber-600 rounded-lg flex items-center justify-center shrink-0">
+                                                                <FileText className="h-5 w-5" />
+                                                            </div>
+                                                            <div className="min-w-0">
+                                                                <p className="text-[13px] font-bold text-gray-800 mb-0 dark:text-zinc-100 truncate max-w-[220px]" title={f.storedName}>{f.name}</p>
+                                                                <p className="text-[11px] text-gray-500">Uploaded in old DRM{f.uploadedAt ? ` · ${String(f.uploadedAt).slice(0, 16)}` : ""}</p>
+                                                            </div>
+                                                        </div>
+                                                    ));
+                                                }
                                                 if (!hasFile) {
                                                     return (
                                                         <div className="flex items-center justify-center p-6 text-[12px] text-gray-400 font-medium border border-dashed border-gray-200 rounded-xl dark:border-zinc-800">
@@ -1714,7 +1729,7 @@ export default function ProductPostingDashboard() {
                                             )
                                         )}
                                         {([
-                                            { key: "pending" as const, label: "Links for QA" },
+                                            { key: "pending" as const, label: "Links for QA (Today)" },
                                             { key: "rejected" as const, label: "Rejected Links" },
                                         ]).map((t) => (
                                             <Button
