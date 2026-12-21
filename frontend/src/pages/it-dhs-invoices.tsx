@@ -1,6 +1,8 @@
 /**
  * IT → Domain / Hosting / SSL Invoices (2026-12-19).
  * All Domain Hosting service invoice lines (old DRM + new app) in a date range, New and Renewal.
+ * Amounts are each line's share after the invoice discount; by default only invoices
+ * Accounts approved (Paid) are shown.
  * Backend: backend/src/server/routes/it-dhs-invoice-routes.ts
  */
 import { useMemo, useState } from "react";
@@ -14,13 +16,19 @@ import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { StatCardsSkeleton, TableRowsSkeleton } from "@/components/skeletons";
-import { ArrowLeft, Download } from "lucide-react";
+import { ArrowLeft, Download, Eye } from "lucide-react";
+import { InvoiceDocumentDialog } from "@/components/invoice/InvoiceDocumentDialog";
 
 type Row = {
   invoiceId: string; invoiceNumber: string; date: string; company: string | null; product: string;
   category: "Domain" | "Hosting" | "SSL" | "VPS"; domain: string | null; detail: string | null;
-  status: string | null; currency: string | null; usd: number; pkr: number; createdBy: string | null;
-  type: "New" | "Renewal";
+  status: string | null; currency: string | null; usd: number; pkr: number; grossPkr: number; createdBy: string | null;
+  accountStatus: "Approved" | "Pending" | "Rejected";
+  type: "New" | "Renewal"; typeReason: string;
+  lastInvoiceId: string | null; lastInvoiceNumber: string | null; lastInvoiceDate: string | null;
+  lastPkr: number | null; diffPkr: number | null;
+  // whole invoice (after discount), its item count, and how many of its lines are in this report
+  invoicePkr: number; invoiceItems: number; invoiceDhsLines: number;
 };
 
 const ymd = (d: Date) =>
@@ -37,6 +45,8 @@ export default function ItDhsInvoicesPage() {
   const [type, setType] = useState("");
   const [category, setCategory] = useState("");
   const [q, setQ] = useState("");
+  const [account, setAccount] = useState("Approved");
+  const [viewId, setViewId] = useState<string | null>(null);
 
   const { data, isLoading, error } = useQuery<{ rows: Row[] }>({
     queryKey: ["/api/reports/it-dhs-invoices", start, end],
@@ -48,9 +58,10 @@ export default function ItDhsInvoicesPage() {
   const rows = useMemo(() => {
     const s = q.trim().toLowerCase();
     return (data?.rows ?? []).filter((r) =>
+      (!account || r.accountStatus === account) &&
       (!type || r.type === type) && (!category || r.category === category) &&
       (!s || `${r.company ?? ""} ${r.domain ?? ""} ${r.invoiceNumber} ${r.product} ${r.createdBy ?? ""}`.toLowerCase().includes(s)));
-  }, [data, type, category, q]);
+  }, [data, type, category, q, account]);
 
   const stats = useMemo(() => {
     const sum = (f: (r: Row) => boolean) => {
@@ -64,9 +75,9 @@ export default function ItDhsInvoicesPage() {
   }, [rows]);
 
   const exportCsv = () => {
-    const head = ["Date", "Invoice", "Company", "Domain", "Product", "Category", "Type", "Detail", "Status", "USD", "PKR", "Created by"];
+    const head = ["Date", "Invoice", "Company", "Domain", "Product", "Category", "Type", "Why New/Renewal", "Detail", "Accounts", "USD", "PKR (after discount)", "PKR (before discount)", "Created by", "Last invoice", "Last invoice date", "Last PKR", "Difference PKR", "Invoice total PKR", "Invoice items"];
     const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
-    const body = rows.map((r) => [r.date, r.invoiceNumber, r.company, r.domain, r.product, r.category, r.type, r.detail, r.status, r.usd, r.pkr, r.createdBy].map(esc).join(","));
+    const body = rows.map((r) => [r.date, r.invoiceNumber, r.company, r.domain, r.product, r.category, r.type, r.typeReason, r.detail, r.accountStatus, r.usd, r.pkr, r.grossPkr, r.createdBy, r.lastInvoiceNumber, r.lastInvoiceDate, r.lastPkr, r.diffPkr, r.invoicePkr, r.invoiceItems].map(esc).join(","));
     const blob = new Blob(["\ufeff" + [head.map(esc).join(","), ...body].join("\n")], { type: "text/csv;charset=utf-8" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
@@ -81,7 +92,7 @@ export default function ItDhsInvoicesPage() {
         <Button variant="ghost" size="sm" onClick={() => setLocation("/dashboard/it-manager")}><ArrowLeft className="mr-1 h-4 w-4" />Back</Button>
         <div>
           <h1 className="text-2xl font-semibold">Domain / Hosting / SSL Invoices</h1>
-          <p className="text-sm text-muted-foreground">Every domain, hosting, SSL and VPS invoice line (old DRM and new app), New and Renewal.</p>
+          <p className="text-sm text-muted-foreground">Every domain, hosting, SSL and VPS invoice line (old DRM and new app), New and Renewal. Amounts are after the invoice discount.</p>
         </div>
       </div>
 
@@ -89,6 +100,13 @@ export default function ItDhsInvoicesPage() {
         <CardContent className="flex flex-wrap items-end gap-3 pt-6">
           <div><Label htmlFor="dhs-from">From</Label><Input id="dhs-from" type="date" value={start} onChange={(e) => setStart(e.target.value)} /></div>
           <div><Label htmlFor="dhs-to">To</Label><Input id="dhs-to" type="date" value={end} onChange={(e) => setEnd(e.target.value)} /></div>
+          <div>
+            <Label htmlFor="dhs-acc">Accounts</Label>
+            <select id="dhs-acc" className={`${SELECT_CLS} block`} value={account} onChange={(e) => setAccount(e.target.value)}>
+              <option value="Approved">Approved (Paid)</option><option value="Pending">Pending</option>
+              <option value="Rejected">Rejected / Not Pay</option><option value="">All</option>
+            </select>
+          </div>
           <div>
             <Label htmlFor="dhs-type">Type</Label>
             <select id="dhs-type" className={`${SELECT_CLS} block`} value={type} onChange={(e) => setType(e.target.value)}>
@@ -142,28 +160,66 @@ export default function ItDhsInvoicesPage() {
             <TableHeader>
               <TableRow>
                 <TableHead>Date</TableHead><TableHead>Invoice</TableHead><TableHead>Company</TableHead><TableHead>Domain</TableHead>
-                <TableHead>Product</TableHead><TableHead>Type</TableHead><TableHead>Status</TableHead>
+                <TableHead>Product</TableHead><TableHead>Type</TableHead><TableHead>Accounts</TableHead>
                 <TableHead className="text-right">USD</TableHead><TableHead className="text-right">PKR</TableHead><TableHead>Created by</TableHead>
+                <TableHead>Invoices</TableHead><TableHead className="text-right">vs last</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
-              {isLoading ? <TableRowsSkeleton rows={8} cols={10} /> : rows.map((r, i) => (
+              {isLoading ? <TableRowsSkeleton rows={8} cols={12} /> : rows.map((r, i) => (
                 <TableRow key={`${r.invoiceId}-${i}`}>
                   <TableCell className="whitespace-nowrap">{r.date}</TableCell>
                   <TableCell className="whitespace-nowrap">{r.invoiceNumber}</TableCell>
                   <TableCell className="font-medium">{r.company ?? "-"}</TableCell>
                   <TableCell>{r.domain ?? "-"}</TableCell>
                   <TableCell title={r.detail ?? ""}>{r.product}<div className="text-xs text-muted-foreground">{r.category}</div></TableCell>
-                  <TableCell>{r.type === "Renewal" ? <Badge variant="secondary">Renewal</Badge> : <Badge>New</Badge>}</TableCell>
-                  <TableCell>{r.status ?? "-"}</TableCell>
+                  <TableCell title={r.typeReason}>
+                    {r.type === "Renewal" ? <Badge variant="secondary">Renewal</Badge> : <Badge>New</Badge>}
+                    <div className="mt-1 max-w-48 text-xs text-muted-foreground">{r.typeReason}</div>
+                  </TableCell>
+                  <TableCell>
+                    <Badge variant={r.accountStatus === "Approved" ? "default" : r.accountStatus === "Rejected" ? "destructive" : "outline"}>{r.accountStatus}</Badge>
+                  </TableCell>
                   <TableCell className="text-right">{r.usd ? usd(r.usd) : "-"}</TableCell>
-                  <TableCell className="text-right">{pkr(r.pkr)}</TableCell>
+                  <TableCell className="text-right" title={r.grossPkr !== r.pkr ? `Before discount: ${pkr(r.grossPkr)}` : undefined}>
+                    {pkr(r.pkr)}
+                    {r.grossPkr - r.pkr >= 1 && <div className="text-xs text-muted-foreground line-through">{pkr(r.grossPkr)}</div>}
+                    {r.invoiceItems > 1 && (
+                      <div className="text-xs text-muted-foreground whitespace-nowrap"
+                        title="This invoice has more than one item; its discount is shared across the items by their amounts.">
+                        Invoice {pkr(r.invoicePkr)} · {r.invoiceItems} items
+                      </div>
+                    )}
+                  </TableCell>
                   <TableCell>{r.createdBy ?? "-"}</TableCell>
+                  <TableCell className="whitespace-nowrap">
+                    <Button size="sm" variant="outline" className="h-7 px-2" onClick={() => setViewId(r.invoiceId)}
+                      aria-label={`View invoice ${r.invoiceNumber}`}>
+                      <Eye className="mr-1 h-3.5 w-3.5" />Current
+                    </Button>
+                    {r.lastInvoiceId && (
+                      <Button size="sm" variant="ghost" className="ml-1 h-7 px-2" onClick={() => setViewId(r.lastInvoiceId)}
+                        title={`${r.lastInvoiceNumber} (${r.lastInvoiceDate})`} aria-label={`View last invoice ${r.lastInvoiceNumber}`}>
+                        <Eye className="mr-1 h-3.5 w-3.5" />Last
+                      </Button>
+                    )}
+                  </TableCell>
+                  <TableCell className="whitespace-nowrap text-right">
+                    {r.diffPkr == null ? <span className="text-muted-foreground">-</span> : (
+                      <>
+                        <span className={r.diffPkr > 0 ? "font-medium text-emerald-600" : r.diffPkr < 0 ? "font-medium text-destructive" : ""}>
+                          {r.diffPkr > 0 ? "+" : r.diffPkr < 0 ? "−" : ""}{pkr(Math.abs(r.diffPkr))}
+                        </span>
+                        <div className="text-xs text-muted-foreground">Last {pkr(r.lastPkr ?? 0)}</div>
+                      </>
+                    )}
+                  </TableCell>
                 </TableRow>
               ))}
             </TableBody>
           </Table>
           {!isLoading && !rows.length && <p className="py-6 text-center text-sm text-muted-foreground">No domain, hosting or SSL invoices in this range.</p>}
+          <InvoiceDocumentDialog invoiceId={viewId} onClose={() => setViewId(null)} />
         </CardContent>
       </Card>
     </div>
