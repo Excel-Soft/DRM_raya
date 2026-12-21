@@ -148,35 +148,90 @@ export function registerLoanRoutes(app: Express) {
       const dateRe = /^\d{4}-\d{2}-\d{2}$/;
       const start = dateRe.test(String(req.query.start || "")) ? String(req.query.start) : "1970-01-01";
       const end = dateRe.test(String(req.query.end || "")) ? String(req.query.end) : "2999-12-31";
-      const { rows } = await pool.query(
-        `WITH p AS (
-           SELECT lp.id, lp.amount, lp.legacy_loan_id,
-                  CASE WHEN lp.legacy_loan_id ~ '^[0-9a-f-]{36}$'
-                       THEN lp.paid_at AT TIME ZONE 'Asia/Karachi'
-                       ELSE lp.paid_at AT TIME ZONE 'Europe/Berlin' END AS pk_time
-             FROM drm.legacy_loan_payments lp
-            WHERE lp.user_id = $1
-         ),
-         first_loan AS (
-           SELECT detail FROM drm.loan_requests WHERE user_id = $1 ORDER BY created_at ASC LIMIT 1
-         )
-         SELECT p.id, p.amount::float8 AS pay,
-                COALESCE(lr.detail, (SELECT detail FROM first_loan)) AS detail,
-                to_char(p.pk_time, 'DD Mon YYYY HH12:MI AM') AS date
-           FROM p
-           LEFT JOIN drm.loan_requests lr ON lr.id = p.legacy_loan_id
-          WHERE p.pk_time::date BETWEEN $2::date AND $3::date
-          ORDER BY p.pk_time DESC`,
-        [userId, start, end],
-      );
-      const meta = await pool.query(
-        `SELECT (SELECT name FROM drm.users WHERE id = $1) AS person,
-                COALESCE((SELECT SUM(remaining_amount) FROM drm.loan_requests
-                           WHERE user_id = $1 AND status = 'HODApproved'), 0)::float8 AS remaining`,
+      // Every pay row of the person (all time, so each pay can be matched to its loan), in
+      // Pakistan time. Old DRM wrote a Rs 0 row on every monthly salary run; those carry no
+      // payment and are left out.
+      const pays = await pool.query(
+        `SELECT lp.id, lp.amount::float8 AS pay, lp.legacy_loan_id,
+                CASE WHEN lp.legacy_loan_id ~ '^[0-9a-f-]{36}$'
+                     THEN lp.paid_at AT TIME ZONE 'Asia/Karachi'
+                     ELSE lp.paid_at AT TIME ZONE 'Europe/Berlin' END AS pk_time
+           FROM drm.legacy_loan_payments lp
+          WHERE lp.user_id = $1 AND coalesce(lp.amount, 0) <> 0
+          ORDER BY pk_time, lp.id`,
         [userId],
       );
-      const totalPay = rows.reduce((s: number, r: any) => s + Number(r.pay || 0), 0);
-      res.json({ person: meta.rows[0]?.person ?? "", remaining: meta.rows[0]?.remaining ?? 0, totalPay, rows });
+      // All loans of the person. created_at is UTC; +5h gives the Pakistan date.
+      const loansRes = await pool.query(
+        `SELECT lr.id, lr.amount::float8 AS amount, lr.installment_amount::float8 AS installment,
+                lr.remaining_amount::float8 AS remaining, lr.status, lr.detail,
+                to_char(lr.created_at + interval '5 hours', 'YYYY-MM-DD') AS date
+           FROM drm.loan_requests lr
+          WHERE lr.user_id = $1
+          ORDER BY lr.created_at, lr.id`,
+        [userId],
+      );
+      const person = (await pool.query(`SELECT name FROM drm.users WHERE id = $1`, [userId])).rows[0]?.name ?? "";
+
+      type LoanRow = { id: string; amount: number; installment: number; remaining: number; status: string; detail: string | null; date: string };
+      const loans: LoanRow[] = loansRes.rows;
+      // Taken = approved by HOD (still running or completed). Pending/Rejected are listed only.
+      const isTaken = (l: LoanRow) => l.status === "HODApproved" || l.status === "Completed";
+      const open = new Map<string, number>();
+      for (const l of loans) if (isTaken(l)) open.set(l.id, Number(l.amount || 0));
+      const ymd = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      const fmt = (d: Date) => {
+        const mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getMonth()];
+        const h = d.getHours() % 12 || 12;
+        return `${String(d.getDate()).padStart(2, "0")} ${mon} ${d.getFullYear()} ${String(h).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")} ${d.getHours() < 12 ? "AM" : "PM"}`;
+      };
+      // Old DRM pay rows were not linked to a loan: give each pay to the oldest loan, taken on or
+      // before the pay date, that still has an unpaid balance (spilling over to the next one).
+      // A pay with no such loan was a salary deduction without an advance record in old DRM.
+      const allRows = pays.rows.map((p: any) => {
+        const t: Date = p.pk_time;
+        const day = ymd(t);
+        let left = Number(p.pay || 0);
+        const parts: LoanRow[] = [];
+        const take = (l: LoanRow) => {
+          const bal = open.get(l.id) ?? 0;
+          if (left <= 0 || bal <= 0) return;
+          const used = Math.min(bal, left);
+          open.set(l.id, bal - used);
+          left -= used;
+          parts.push(l);
+        };
+        const direct = loans.find((l) => l.id === p.legacy_loan_id);
+        if (direct) { parts.push(direct); open.set(direct.id, Math.max(0, (open.get(direct.id) ?? 0) - left)); left = 0; }
+        else for (const l of loans) if (isTaken(l) && l.date <= day) take(l);
+        const loan = parts[0];
+        return {
+          id: p.id, pay: Number(p.pay || 0), day, date: fmt(t),
+          loanId: loan?.id ?? null,
+          loanDate: loan?.date ?? null,
+          loanAmount: loan?.amount ?? null,
+          detail: loan ? (loan.detail || "Advance salary") : "Salary deduction (no advance record)",
+        };
+      });
+      const rows = allRows.filter((r: any) => r.day >= start && r.day <= end).reverse();
+      const totalPay = rows.reduce((s: number, r: any) => s + r.pay, 0);
+      const taken = loans.filter(isTaken);
+      const totalTaken = taken.reduce((s, l) => s + Number(l.amount || 0), 0);
+      const remaining = taken.reduce((s, l) => s + Number(l.remaining || 0), 0);
+      res.json({
+        person,
+        remaining,
+        totalTaken,
+        totalRepaid: totalTaken - remaining,
+        totalPay,
+        loans: loans.map((l) => ({
+          ...l,
+          paid: isTaken(l) ? Number(l.amount || 0) - Number(l.remaining || 0) : 0,
+          // a loan HOD approved whose balance is cleared counts as completed
+          status: l.status === "HODApproved" && Number(l.remaining || 0) <= 0 ? "Completed" : l.status,
+        })).reverse(),
+        rows,
+      });
     } catch (error) {
       console.error("Error fetching loan history:", error);
       res.status(500).json({ error: "Failed to fetch loan history" });

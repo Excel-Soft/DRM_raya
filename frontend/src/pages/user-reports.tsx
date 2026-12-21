@@ -1,4 +1,5 @@
 import { useQuery, useMutation, useQueryClient, keepPreviousData } from "@tanstack/react-query";
+import { StatCardsSkeleton, TableRowsSkeleton } from "@/components/skeletons";
 import { useModuleData } from "@/hooks/use-module-data";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -2470,8 +2471,9 @@ function LoanReportTable({
 
   // Old DRM "Loan History": pay-loan rows for one person between Start and End.
   const { data: loanHistory, isFetching: loanHistoryLoading } = useQuery<{
-    person: string; remaining: number; totalPay: number;
-    rows: { id: string; pay: number; detail: string | null; date: string }[];
+    person: string; remaining: number; totalPay: number; totalTaken: number; totalRepaid: number;
+    loans: { id: string; amount: number; installment: number; paid: number; remaining: number; status: string; detail: string | null; date: string }[];
+    rows: { id: string; pay: number; detail: string | null; date: string; loanId: string | null; loanDate: string | null; loanAmount: number | null }[];
   }>({
     queryKey: ["/api/loans/history", appliedHistoryUser, appliedStart, appliedEnd],
     enabled: showLoanHistory && historyRequested,
@@ -2935,46 +2937,127 @@ function LoanReportTable({
           </div>
         )}
 
-        {showLoanHistory && historyRequested && (
-          <div className="bg-white dark:bg-zinc-900 rounded-md border border-slate-200 dark:border-zinc-800 overflow-x-auto">
-            <Table className="w-full text-[13px]">
-              <TableHeader>
-                <TableRow className="bg-[#d1e7dd] dark:bg-emerald-950/40 hover:bg-[#d1e7dd]">
-                  <TableHead className="py-2 px-3 font-bold text-[#555] dark:text-zinc-300">#</TableHead>
-                  <TableHead className="py-2 px-3 font-bold text-[#555] dark:text-zinc-300">Person</TableHead>
-                  <TableHead className="py-2 px-3 font-bold text-[#555] dark:text-zinc-300">Pay</TableHead>
-                  <TableHead className="py-2 px-3 font-bold text-[#555] dark:text-zinc-300">Detail</TableHead>
-                  <TableHead className="py-2 px-3 font-bold text-[#555] dark:text-zinc-300">Date</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {loanHistoryLoading && !loanHistory ? (
-                  <TableRow><TableCell colSpan={5} className="text-center py-4 text-muted-foreground">Loading...</TableCell></TableRow>
-                ) : !loanHistory?.rows?.length ? (
-                  <TableRow><TableCell colSpan={5} className="text-center py-4 text-muted-foreground">No data available in table</TableCell></TableRow>
-                ) : (
-                  loanHistory.rows.map((r, i) => (
-                    <TableRow key={r.id}>
-                      <TableCell className="py-2 px-3">{i + 1}</TableCell>
-                      <TableCell className="py-2 px-3">{loanHistory.person}</TableCell>
-                      <TableCell className="py-2 px-3">{Number(r.pay || 0).toString()}</TableCell>
-                      <TableCell className="py-2 px-3">{r.detail ?? ""}</TableCell>
-                      <TableCell className="py-2 px-3 whitespace-nowrap">{r.date}</TableCell>
+        {showLoanHistory && historyRequested && (() => {
+          const rs = (n: number | null | undefined) => `Rs ${Math.round(Number(n || 0)).toLocaleString("en-PK")}`;
+          const th = "py-2 px-3 font-bold text-[#555] dark:text-zinc-300";
+          const statusCls: Record<string, string> = {
+            HODApproved: "bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300",
+            Completed: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300",
+            Rejected: "bg-red-100 text-red-700 dark:bg-red-950/50 dark:text-red-300",
+          };
+          const statusLabel = (s: string) => (s === "HODApproved" ? "Running" : s === "ManagerApproved" ? "Manager approved" : s);
+          if (loanHistoryLoading && !loanHistory) {
+            return (
+              <div className="space-y-3">
+                <StatCardsSkeleton count={3} />
+                <div className="bg-white dark:bg-zinc-900 rounded-md border border-slate-200 dark:border-zinc-800"><Table><TableBody><TableRowsSkeleton rows={6} cols={5} /></TableBody></Table></div>
+              </div>
+            );
+          }
+          if (!loanHistory) return null;
+          return (
+            <div className="space-y-3">
+              {/* Whole loan position of the person (all time, not only the date range) */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="rounded-md border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3">
+                  <div className="text-[11px] font-semibold uppercase text-slate-500 dark:text-zinc-400">Total loan taken</div>
+                  <div className="text-lg font-bold text-slate-800 dark:text-zinc-100">{rs(loanHistory.totalTaken)}</div>
+                  <div className="text-[11px] text-slate-500 dark:text-zinc-400">HOD approved, all time</div>
+                </div>
+                <div className="rounded-md border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3">
+                  <div className="text-[11px] font-semibold uppercase text-slate-500 dark:text-zinc-400">Repaid</div>
+                  <div className="text-lg font-bold text-emerald-700 dark:text-emerald-400">{rs(loanHistory.totalRepaid)}</div>
+                  <div className="text-[11px] text-slate-500 dark:text-zinc-400">Paid in selected dates: {rs(loanHistory.totalPay)}</div>
+                </div>
+                <div className="rounded-md border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3">
+                  <div className="text-[11px] font-semibold uppercase text-slate-500 dark:text-zinc-400">Remaining</div>
+                  <div className="text-lg font-bold text-red-600 dark:text-red-400">{rs(loanHistory.remaining)}</div>
+                  <div className="text-[11px] text-slate-500 dark:text-zinc-400">Still to be paid back</div>
+                </div>
+              </div>
+
+              {/* Loans */}
+              <div className="bg-white dark:bg-zinc-900 rounded-md border border-slate-200 dark:border-zinc-800 overflow-x-auto">
+                <div className="px-3 py-2 text-[12px] font-bold uppercase text-[#555] dark:text-zinc-300">Loans of {loanHistory.person}</div>
+                <Table className="w-full text-[13px]">
+                  <TableHeader>
+                    <TableRow className="bg-[#d1e7dd] dark:bg-emerald-950/40 hover:bg-[#d1e7dd]">
+                      <TableHead className={th}>Date</TableHead>
+                      <TableHead className={th}>Detail</TableHead>
+                      <TableHead className={`${th} text-right`}>Loan</TableHead>
+                      <TableHead className={`${th} text-right`}>Instalment</TableHead>
+                      <TableHead className={`${th} text-right`}>Paid</TableHead>
+                      <TableHead className={`${th} text-right`}>Remaining</TableHead>
+                      <TableHead className={th}>Status</TableHead>
                     </TableRow>
-                  ))
-                )}
-                {loanHistory && (
-                  <TableRow className="font-bold">
-                    <TableCell className="py-2 px-3">Remaning</TableCell>
-                    <TableCell className="py-2 px-3">{Number(loanHistory.remaining || 0).toString()}</TableCell>
-                    <TableCell className="py-2 px-3">{Number(loanHistory.totalPay || 0).toString()}</TableCell>
-                    <TableCell colSpan={2} />
-                  </TableRow>
-                )}
-              </TableBody>
-            </Table>
-          </div>
-        )}
+                  </TableHeader>
+                  <TableBody>
+                    {!loanHistory.loans?.length ? (
+                      <TableRow><TableCell colSpan={7} className="text-center py-4 text-muted-foreground">No loans</TableCell></TableRow>
+                    ) : loanHistory.loans.map((l) => (
+                      <TableRow key={l.id}>
+                        <TableCell className="py-2 px-3 whitespace-nowrap">{l.date}</TableCell>
+                        <TableCell className="py-2 px-3">{l.detail || "-"}</TableCell>
+                        <TableCell className="py-2 px-3 text-right">{rs(l.amount)}</TableCell>
+                        <TableCell className="py-2 px-3 text-right">{rs(l.installment)}</TableCell>
+                        <TableCell className="py-2 px-3 text-right">{l.status === "HODApproved" || l.status === "Completed" ? rs(l.paid) : "-"}</TableCell>
+                        <TableCell className="py-2 px-3 text-right font-semibold">{l.status === "HODApproved" || l.status === "Completed" ? rs(l.remaining) : "-"}</TableCell>
+                        <TableCell className="py-2 px-3">
+                          <span className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${statusCls[l.status] ?? "bg-slate-100 text-slate-600 dark:bg-zinc-800 dark:text-zinc-300"}`}>{statusLabel(l.status)}</span>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+
+              {/* Payments in the selected dates */}
+              <div className="bg-white dark:bg-zinc-900 rounded-md border border-slate-200 dark:border-zinc-800 overflow-x-auto">
+                <div className="px-3 py-2 text-[12px] font-bold uppercase text-[#555] dark:text-zinc-300">Payments ({appliedStart || "start"} to {appliedEnd || "today"})</div>
+                <Table className="w-full text-[13px]">
+                  <TableHeader>
+                    <TableRow className="bg-[#d1e7dd] dark:bg-emerald-950/40 hover:bg-[#d1e7dd]">
+                      <TableHead className={th}>#</TableHead>
+                      <TableHead className={th}>Person</TableHead>
+                      <TableHead className={`${th} text-right`}>Pay</TableHead>
+                      <TableHead className={th}>Against loan</TableHead>
+                      <TableHead className={th}>Date</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {!loanHistory.rows?.length ? (
+                      <TableRow><TableCell colSpan={5} className="text-center py-4 text-muted-foreground">No payments in these dates</TableCell></TableRow>
+                    ) : loanHistory.rows.map((r, i) => (
+                      <TableRow key={r.id}>
+                        <TableCell className="py-2 px-3">{i + 1}</TableCell>
+                        <TableCell className="py-2 px-3">{loanHistory.person}</TableCell>
+                        <TableCell className="py-2 px-3 text-right">{rs(r.pay)}</TableCell>
+                        <TableCell className="py-2 px-3">
+                          {r.loanId ? (
+                            <>
+                              <div>{r.detail}</div>
+                              <div className="text-[11px] text-slate-500 dark:text-zinc-400">Loan {rs(r.loanAmount)} of {r.loanDate}</div>
+                            </>
+                          ) : (
+                            <span className="text-slate-500 dark:text-zinc-400">{r.detail}</span>
+                          )}
+                        </TableCell>
+                        <TableCell className="py-2 px-3 whitespace-nowrap">{r.date}</TableCell>
+                      </TableRow>
+                    ))}
+                    {!!loanHistory.rows?.length && (
+                      <TableRow className="font-bold">
+                        <TableCell className="py-2 px-3" colSpan={2}>Total paid</TableCell>
+                        <TableCell className="py-2 px-3 text-right">{rs(loanHistory.totalPay)}</TableCell>
+                        <TableCell colSpan={2} />
+                      </TableRow>
+                    )}
+                  </TableBody>
+                </Table>
+              </div>
+            </div>
+          );
+        })()}
 
         <div className="rounded-md border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3 space-y-3">
           <div className="text-[12px] font-bold text-[#555] dark:text-zinc-300 uppercase">Filter advance list</div>
