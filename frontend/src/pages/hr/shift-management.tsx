@@ -24,6 +24,7 @@ type Shift = {
   id: number; name: string; timeIn: string; timeOut: string; graceMinutes: number;
   countLate: boolean; countEarlyLeave: boolean; offDays: number[]; isActive: boolean;
   notes: string | null; overnight: boolean; people: number;
+  breakStart: string | null; breakEnd: string | null; is24h: boolean;
 };
 type Person = {
   attendanceId: string; userId: string; name: string; branch: string | null; department: string | null;
@@ -89,7 +90,7 @@ export default function ShiftManagementPage() {
 }
 
 // ── Shifts ──────────────────────────────────────────────────────────────────
-const EMPTY_SHIFT = { name: "", timeIn: "09:00", timeOut: "18:00", graceMinutes: 0, countLate: true, countEarlyLeave: true, offDays: [0], isActive: true, notes: "" };
+const EMPTY_SHIFT = { name: "", timeIn: "09:00", timeOut: "18:00", graceMinutes: 0, countLate: true, countEarlyLeave: true, offDays: [0], isActive: true, notes: "", breakStart: "", breakEnd: "", is24h: false };
 
 function ShiftsTab({ rows, loading }: { rows?: Shift[]; loading: boolean }) {
   const [edit, setEdit] = useState<(typeof EMPTY_SHIFT & { id?: number }) | null>(null);
@@ -113,19 +114,26 @@ function ShiftsTab({ rows, loading }: { rows?: Shift[]; loading: boolean }) {
           <TableHeader>
             <TableRow>
               <TableHead>Name</TableHead><TableHead>Time in</TableHead><TableHead>Time out</TableHead>
-              <TableHead>Grace</TableHead><TableHead>Late minutes</TableHead><TableHead>Early leave</TableHead>
+              <TableHead>Break</TableHead><TableHead>Grace</TableHead><TableHead>Late minutes</TableHead><TableHead>Early leave</TableHead>
               <TableHead>Off days</TableHead><TableHead className="text-right">People</TableHead><TableHead />
             </TableRow>
           </TableHeader>
           <TableBody>
-            {loading ? <TableRowsSkeleton rows={6} cols={9} /> : (rows ?? []).map((s) => (
+            {loading ? <TableRowsSkeleton rows={6} cols={10} /> : (rows ?? []).map((s) => (
               <TableRow key={s.id} className={s.isActive ? "" : "opacity-50"}>
                 <TableCell className="font-medium">
                   {s.name} {s.overnight && <Moon className="ml-1 inline h-3.5 w-3.5 text-muted-foreground" aria-label="Night shift" />}
                   {!s.isActive && <Badge variant="outline" className="ml-2">Inactive</Badge>}
                 </TableCell>
-                <TableCell>{to12(s.timeIn)}</TableCell>
-                <TableCell>{to12(s.timeOut)}{s.overnight && <span className="text-xs text-muted-foreground"> (next day)</span>}</TableCell>
+                {s.is24h ? (
+                  <TableCell colSpan={2}><Badge variant="outline">24 hours</Badge></TableCell>
+                ) : (
+                  <>
+                    <TableCell>{to12(s.timeIn)}</TableCell>
+                    <TableCell>{to12(s.timeOut)}{s.overnight && <span className="text-xs text-muted-foreground"> (next day)</span>}</TableCell>
+                  </>
+                )}
+                <TableCell className="text-xs">{s.breakStart && s.breakEnd ? `${to12(s.breakStart)} - ${to12(s.breakEnd)}` : "-"}</TableCell>
                 <TableCell>{s.graceMinutes} min</TableCell>
                 <TableCell>{s.countLate ? <Badge>Counted</Badge> : <Badge variant="secondary">Not counted</Badge>}</TableCell>
                 <TableCell>{s.countEarlyLeave ? <Badge>Counted</Badge> : <Badge variant="secondary">Not counted</Badge>}</TableCell>
@@ -133,7 +141,7 @@ function ShiftsTab({ rows, loading }: { rows?: Shift[]; loading: boolean }) {
                 <TableCell className="text-right">{s.people}</TableCell>
                 <TableCell>
                   <Button size="icon" variant="ghost" aria-label="Edit shift"
-                    onClick={() => setEdit({ ...s, notes: s.notes ?? "" })}><Pencil className="h-4 w-4" /></Button>
+                    onClick={() => setEdit({ ...s, notes: s.notes ?? "", breakStart: s.breakStart ?? "", breakEnd: s.breakEnd ?? "", is24h: !!s.is24h })}><Pencil className="h-4 w-4" /></Button>
                 </TableCell>
               </TableRow>
             ))}
@@ -146,12 +154,17 @@ function ShiftsTab({ rows, loading }: { rows?: Shift[]; loading: boolean }) {
           {edit && (
             <div className="grid gap-3">
               <div><Label>Name</Label><Input value={edit.name} onChange={(e) => setEdit({ ...edit, name: e.target.value })} placeholder="e.g. Morning 9 to 6" /></div>
-              <div className="grid grid-cols-3 gap-3">
+              <label className="flex items-center justify-between gap-2 text-sm">24 hours (no fixed time in / out)<Switch checked={edit.is24h} onCheckedChange={(v) => setEdit({ ...edit, is24h: v, ...(v ? { countLate: false, countEarlyLeave: false } : {}) })} /></label>
+              <div className={`grid grid-cols-3 gap-3 ${edit.is24h ? "hidden" : ""}`}>
                 <div><Label>Time in (PKT)</Label><Input type="time" value={edit.timeIn} onChange={(e) => setEdit({ ...edit, timeIn: e.target.value })} /></div>
                 <div><Label>Time out (PKT)</Label><Input type="time" value={edit.timeOut} onChange={(e) => setEdit({ ...edit, timeOut: e.target.value })} /></div>
                 <div><Label>Grace (minutes)</Label><Input type="number" min={0} max={240} value={edit.graceMinutes} onChange={(e) => setEdit({ ...edit, graceMinutes: Number(e.target.value) })} /></div>
               </div>
-              {edit.timeOut < edit.timeIn && <p className="text-xs text-muted-foreground">Night shift: time out is on the next day.</p>}
+              {!edit.is24h && edit.timeOut < edit.timeIn && <p className="text-xs text-muted-foreground">Night shift: time out is on the next day.</p>}
+              <div className="grid grid-cols-2 gap-3">
+                <div><Label>Break start (optional)</Label><Input type="time" value={edit.breakStart} onChange={(e) => setEdit({ ...edit, breakStart: e.target.value })} /></div>
+                <div><Label>Break end</Label><Input type="time" value={edit.breakEnd} onChange={(e) => setEdit({ ...edit, breakEnd: e.target.value })} /></div>
+              </div>
               <label className="flex items-center justify-between gap-2 text-sm">Count late minutes<Switch checked={edit.countLate} onCheckedChange={(v) => setEdit({ ...edit, countLate: v })} /></label>
               <label className="flex items-center justify-between gap-2 text-sm">Count early leave minutes<Switch checked={edit.countEarlyLeave} onCheckedChange={(v) => setEdit({ ...edit, countEarlyLeave: v })} /></label>
               <div>

@@ -55,7 +55,9 @@ export function registerHrShiftRoutes(app: Express) {
         SELECT s.id, s.name, to_char(s.time_in, 'HH24:MI') AS "timeIn", to_char(s.time_out, 'HH24:MI') AS "timeOut",
                s.grace_minutes AS "graceMinutes", s.count_late AS "countLate", s.count_early_leave AS "countEarlyLeave",
                s.off_days AS "offDays", s.is_active AS "isActive", s.notes,
-               s.time_out < s.time_in AS "overnight",
+               to_char(s.break_start, 'HH24:MI') AS "breakStart", to_char(s.break_end, 'HH24:MI') AS "breakEnd",
+               s.is_24h AS "is24h",
+               NOT s.is_24h AND s.time_out < s.time_in AS "overnight",
                (SELECT count(*)::int FROM cur WHERE cur.shift_id = s.id) AS people
           FROM drm.hr_shifts s
          ORDER BY s.is_active DESC, s.time_in, s.time_out`);
@@ -67,16 +69,26 @@ export function registerHrShiftRoutes(app: Express) {
 
   const readShift = (b: any) => {
     const name = String(b?.name ?? "").trim();
-    const timeIn = String(b?.timeIn ?? "").trim();
-    const timeOut = String(b?.timeOut ?? "").trim();
+    // 24-hour shift (e.g. Office Boy): stored as 00:00 to 00:00 with is_24h.
+    const is24h = b?.is24h === true;
+    const timeIn = is24h ? "00:00" : String(b?.timeIn ?? "").trim();
+    const timeOut = is24h ? "00:00" : String(b?.timeOut ?? "").trim();
+    // Break (optional): both start and end, or neither.
+    const breakStart = String(b?.breakStart ?? "").trim();
+    const breakEnd = String(b?.breakEnd ?? "").trim();
     const grace = Number(b?.graceMinutes ?? 0);
     const offDays = Array.isArray(b?.offDays) ? b.offDays.map(Number).filter((d: number) => d >= 0 && d <= 6) : [0];
     if (!name) return { error: "Shift name is required." };
     if (!TIME_RE.test(timeIn) || !TIME_RE.test(timeOut)) return { error: "Time in and time out must be HH:MM (Pakistan time)." };
     if (!Number.isFinite(grace) || grace < 0 || grace > 240) return { error: "Grace minutes must be 0 to 240." };
+    if (!is24h && timeIn === timeOut) return { error: "Time in and time out are the same: turn on 24 hours for a full-day shift." };
+    if (!!breakStart !== !!breakEnd) return { error: "Give both break start and break end, or leave both empty." };
+    if (breakStart && (!TIME_RE.test(breakStart) || !TIME_RE.test(breakEnd))) return { error: "Break times must be HH:MM (Pakistan time)." };
+    if (breakStart && breakStart === breakEnd) return { error: "Break start and break end are the same." };
     return {
       v: [name, timeIn, timeOut, Math.round(grace), b?.countLate !== false, b?.countEarlyLeave !== false,
-        Array.from(new Set(offDays)), b?.isActive !== false, String(b?.notes ?? "").trim() || null],
+        Array.from(new Set(offDays)), b?.isActive !== false, String(b?.notes ?? "").trim() || null,
+        breakStart || null, breakEnd || null, is24h],
     };
   };
 
@@ -86,8 +98,9 @@ export function registerHrShiftRoutes(app: Express) {
     if ("error" in r) return res.status(400).json({ error: r.error });
     try {
       const { rows } = await pool.query(
-        `INSERT INTO drm.hr_shifts (name, time_in, time_out, grace_minutes, count_late, count_early_leave, off_days, is_active, notes, created_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`, [...r.v, userId(req)]);
+        `INSERT INTO drm.hr_shifts (name, time_in, time_out, grace_minutes, count_late, count_early_leave, off_days, is_active, notes,
+                                    break_start, break_end, is_24h, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id`, [...r.v, userId(req)]);
       res.json({ id: rows[0].id });
     } catch (e: any) {
       if (e.code === "23505") return res.status(400).json({ error: "A shift with this name already exists." });
@@ -102,8 +115,9 @@ export function registerHrShiftRoutes(app: Express) {
     try {
       const { rowCount } = await pool.query(
         `UPDATE drm.hr_shifts SET name=$1, time_in=$2, time_out=$3, grace_minutes=$4, count_late=$5,
-                count_early_leave=$6, off_days=$7, is_active=$8, notes=$9, updated_at=now()
-          WHERE id=$10`, [...r.v, Number(req.params.id)]);
+                count_early_leave=$6, off_days=$7, is_active=$8, notes=$9,
+                break_start=$10, break_end=$11, is_24h=$12, updated_at=now()
+          WHERE id=$13`, [...r.v, Number(req.params.id)]);
       if (!rowCount) return res.status(404).json({ error: "Shift not found." });
       res.json({ ok: true });
     } catch (e: any) {
