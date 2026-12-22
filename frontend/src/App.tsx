@@ -4,6 +4,7 @@ import { reportPageView } from "@/lib/page-view-audit";
 import { queryClient } from "./lib/queryClient";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { Toaster } from "@/components/ui/toaster";
+import { useIdleLogout } from "@/hooks/use-idle-logout";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { AppSidebar } from "@/components/app-sidebar";
@@ -752,6 +753,14 @@ function AppContent() {
     setAuthStatus("unauthed");
     setLocation("/auth");
   };
+
+  // Auto logout after 45 minutes without any mouse / keyboard activity (all tabs share the clock).
+  useIdleLogout(authStatus === "authed" && !isAuthRoute, () => {
+    doLogout();
+    try {
+      sessionStorage.setItem("authMessage", "You were logged out after 45 minutes of inactivity. Please sign in again.");
+    } catch { /* ignore */ }
+  });
 
   const renderBody = () => {
     if (isAuthRoute) {
