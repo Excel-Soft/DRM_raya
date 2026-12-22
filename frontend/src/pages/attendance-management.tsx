@@ -31,17 +31,30 @@ export default function AttendanceManagement() {
   const [startDate, setStartDate] = useState<Date | undefined>();
   const [endDate, setEndDate] = useState<Date | undefined>();
   const [selectedUserId, setSelectedUserId] = useState<string>(user?.userId || "");
-  const [paymentStatuses, setPaymentStatuses] = useState<Record<number, boolean>>({});
+  const [paymentStatuses, setPaymentStatuses] = useState<Record<string, boolean>>({});
   const [dailyPage, setDailyPage] = useState(1);
   const [dailyPageSize, setDailyPageSize] = useState(25);
 
-  const handlePaymentToggle = (idx: number) => {
-    setPaymentStatuses(prev => ({ ...prev, [idx]: !prev[idx] }));
-  };
 
   const isManager = isManagerialRole(user?.roleId);
   const { toast } = useToast();
   const queryClient = useQueryClient();
+
+  // The employee confirms a salary slip was received (saved; old-DRM "Pay Received" also counts).
+  const markReceived = useMutation({
+    mutationFn: async (slipId: string) => {
+      const res = await apiRequest("POST", `/api/attendance/salary/${encodeURIComponent(slipId)}/received`);
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body?.error || "Failed to mark received");
+      return slipId;
+    },
+    onSuccess: (slipId) => {
+      setPaymentStatuses((prev) => ({ ...prev, [slipId]: true }));
+      queryClient.invalidateQueries({ queryKey: ["/api/attendance/salary"] });
+      toast({ title: "Marked as received" });
+    },
+    onError: (e: Error) => toast({ title: "Could not mark received", description: e.message, variant: "destructive" }),
+  });
 
   // Today's check-in/check-out status — always for the logged-in user
   // themselves, independent of whichever employee a manager has selected
@@ -194,7 +207,10 @@ export default function AttendanceManagement() {
     salaryData?.userName ||
     user?.fullName ||
     "User";
-  const summary = summaryData?.summary ? (Array.isArray(summaryData.summary) ? summaryData.summary : [summaryData.summary]) : [];
+  // Every profile of the person (main + child accounts) when the API sends them.
+  const summary = Array.isArray(summaryData?.summaries) && summaryData.summaries.length
+    ? summaryData.summaries
+    : summaryData?.summary ? (Array.isArray(summaryData.summary) ? summaryData.summary : [summaryData.summary]) : [];
   const salaryDetails = salaryData?.salaryDetails ? (Array.isArray(salaryData.salaryDetails) ? salaryData.salaryDetails : [salaryData.salaryDetails]) : [];
 
   return (
@@ -510,6 +526,9 @@ export default function AttendanceManagement() {
                     <tr key={idx} className="border-b border-slate-50 hover:bg-slate-50/50 dark:hover:bg-zinc-800 transition-colors bg-slate-50/30 dark:bg-zinc-900 dark:border-zinc-800">
                       <td className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">
                         {s.userName || displayUserName}
+                        {s.isMainProfile === false && (
+                          <span className="ml-2 rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:bg-sky-950 dark:text-sky-300">Child profile</span>
+                        )}
                       </td>
                       <td className="py-4 px-3 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{s.totalDays ?? 0}</td>
                       <td className="py-4 px-3 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{s.workingDays ?? 0}</td>
@@ -586,14 +605,21 @@ export default function AttendanceManagement() {
                       <td className="py-4 px-4 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{Number(sd.totalCutting || 0).toLocaleString()}</td>
                       <td className="py-4 px-4 text-[13px] text-[#1e3a5f] font-bold dark:text-zinc-100">{Number(sd.totalSalary || 0).toLocaleString()}</td>
                       <td className="py-4 px-4 text-left">
-                        <button
-                          onClick={() => handlePaymentToggle(idx)}
-                          className={`px-3 py-1.5 rounded-[4px] text-[11px] font-bold text-white transition-colors cursor-pointer border-none shadow-sm ${
-                            paymentStatuses[idx] ? "bg-[#059669] hover:bg-[#047857]" : "bg-amber-500 hover:bg-amber-600"
-                          }`}
-                        >
-                          {sd.paymentStatus === "paid" || paymentStatuses[idx] ? "Pay Received" : "Mark Received"}
-                        </button>
+                        {sd.paymentStatus === "paid" || (sd.slipId && paymentStatuses[sd.slipId]) ? (
+                          <span className="inline-flex items-center gap-1 text-[12px] font-semibold text-[#059669]">
+                            <CheckCircle2 className="h-3.5 w-3.5" /> Pay Received
+                          </span>
+                        ) : sd.slipId && sd.canMark ? (
+                          <button
+                            onClick={() => markReceived.mutate(sd.slipId)}
+                            disabled={markReceived.isPending}
+                            className="px-3 py-1.5 rounded-[4px] text-[11px] font-bold text-white transition-colors cursor-pointer border-none shadow-sm bg-amber-500 hover:bg-amber-600 disabled:opacity-60"
+                          >
+                            Mark Received
+                          </button>
+                        ) : (
+                          <span className="text-[12px] font-semibold text-amber-600">Not received</span>
+                        )}
                       </td>
                     </tr>
                   ))

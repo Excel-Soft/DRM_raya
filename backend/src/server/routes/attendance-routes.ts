@@ -240,23 +240,21 @@ export function registerAttendanceRoutes(app: Express) {
       const effectiveAttendanceRole = (req.user as any).activeRoleId || req.user.roleId;
       const canOverrideAttendanceUser = isManagerialRole(effectiveAttendanceRole) && effectiveAttendanceRole !== "sales_manager";
       const targetUserId = (canOverrideAttendanceUser && req.query.userId) ? (req.query.userId as string) : req.user.userId;
-      const legacySummaries = await legacyAttendanceRepository.getLegacyMonthlySummaries(
-        targetUserId,
-        startDate,
-        endDate,
-      );
       const displayName = await legacyAttendanceRepository.resolveDisplayName(targetUserId);
-
-      let summary =
-        legacySummaries[0] ??
-        (await attendanceRepository.getMonthlySummary(targetUserId, startDate, endDate));
-      if (legacySummaries.length > 0) {
-        summary = { ...legacySummaries[0], userName: displayName };
+      // Every profile of the person (main first, then child accounts with the same attendance ID).
+      const profiles = await legacyAttendanceRepository.resolveProfileUserIds(targetUserId);
+      const summaries: any[] = [];
+      for (const p of profiles) {
+        const name = await legacyAttendanceRepository.resolveDisplayName(p.id);
+        const legacy = await legacyAttendanceRepository.getLegacyMonthlySummaries(p.id, startDate, endDate);
+        const rows = legacy.length ? legacy : [await attendanceRepository.getMonthlySummary(p.id, startDate, endDate)];
+        for (const r of rows) summaries.push({ ...r, userName: name, isMainProfile: p.isMain });
       }
+      const summary = summaries[0];
 
       res.json({
         summary,
-        summaries: legacySummaries.length ? legacySummaries : [summary],
+        summaries,
         userName: displayName,
         startDate: startDate.toISOString(),
         endDate: endDate.toISOString(),
@@ -308,8 +306,10 @@ export function registerAttendanceRoutes(app: Express) {
         : await legacyAttendanceRepository.getLegacySalarySlips(targetUserId, startDate, endDate);
 
       if (legacySlips.length > 0) {
+        // Only the employee marks their own slips received.
+        const canMark = targetUserId === req.user.userId;
         return res.json({
-          salaryDetails: legacySlips,
+          salaryDetails: legacySlips.map((sl) => ({ ...sl, canMark })),
           userName: displayName,
           startDate: startDate.toISOString(),
           endDate: endDate.toISOString(),
@@ -350,6 +350,19 @@ export function registerAttendanceRoutes(app: Express) {
     } catch (error) {
       console.error("Error fetching salary details:", error);
       res.status(500).json({ error: "Failed to fetch salary details" });
+    }
+  });
+
+  // POST /api/attendance/salary/:slipId/received - the employee confirms an (old-DRM) salary slip was received.
+  app.post("/api/attendance/salary/:slipId/received", async (req, res) => {
+    try {
+      if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+      const result = await legacyAttendanceRepository.markSalarySlipReceived(req.user.userId, String(req.params.slipId));
+      if (result === "not_found") return res.status(404).json({ error: "Salary slip not found for your profiles." });
+      res.json({ ok: true });
+    } catch (error) {
+      console.error("Error marking salary received:", error);
+      res.status(500).json({ error: "Failed to mark salary received" });
     }
   });
 

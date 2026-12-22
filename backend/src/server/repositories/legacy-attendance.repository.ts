@@ -331,6 +331,8 @@ export type LegacySalarySlip = {
   isMainProfile: boolean;
   /** Month the salary is for, e.g. "Nov 2026". */
   salaryMonth: string;
+  /** legacy_archive.webxl_tem_salary_ship._legacy_pk (for "Mark Received"). */
+  slipId: string;
   grossSalary: number;
   totalWorkingDays: number;
   daysPresent: number;
@@ -346,6 +348,23 @@ export type LegacySalarySlip = {
   paymentStatus: string;
   createDate: string | null;
 };
+
+/** Every profile (drm.users.id) of the same person: the user first, then accounts with the
+ *  same attendance ID (child profiles). Without an attendance ID only the user itself. */
+export async function resolveProfileUserIds(modernUserId: string): Promise<{ id: string; isMain: boolean }[]> {
+  const res = await pool.query(
+    `WITH me AS (SELECT id, nullif(btrim(attendance_id), '') AS att FROM drm.users WHERE id = $1)
+     SELECT u.id::text AS id, u.id = (SELECT id FROM me) AS is_main
+       FROM drm.users u
+      WHERE u.id = (SELECT id FROM me)
+         OR ((SELECT att FROM me) IS NOT NULL AND (SELECT att FROM me) NOT IN ('0', '-')
+             AND btrim(u.attendance_id) = (SELECT att FROM me))
+      ORDER BY (u.id = (SELECT id FROM me)) DESC, u.created_at`,
+    [modernUserId],
+  );
+  if (!res.rows.length) return [{ id: modernUserId, isMain: true }];
+  return res.rows.map((r: any) => ({ id: String(r.id), isMain: !!r.is_main }));
+}
 
 /** Every profile of the same person (same attendance ID: main + child accounts), with the
  *  old-DRM user id of each. Without an attendance ID only the user itself. */
@@ -403,7 +422,11 @@ function mapSalarySlip(row: any, accounts: Map<string, { name: string; isMain: b
     totalSalary: total,
     penalty: Number(row.penalty) || 0,
     periodLabel: row.create_date ? String(row.create_date).slice(0, 10) : "",
-    paymentStatus: String(row.user_salary_status ?? row.userSalaryStatus ?? "").trim() || "pending",
+    // Old DRM: 'Pay Received' (or blank = not yet); new app: a row in drm.salary_slip_receipts.
+    paymentStatus:
+      /pay\s*received/i.test(String(row.user_salary_status ?? row.userSalaryStatus ?? "")) || row.app_received_at
+        ? "paid" : "pending",
+    slipId: String(row._legacy_pk ?? ""),
     createDate: row.create_date ?? null,
   };
 }
@@ -418,9 +441,10 @@ export async function getLegacySalarySlips(
   if (!accounts.length) return [];
   const map = new Map(accounts.map((a) => [a.legacyId, a]));
   const res = await pool.query(
-    `SELECT *
-       FROM legacy_archive.webxl_tem_salary_ship
-      WHERE user_id::text = ANY($1::text[])
+    `SELECT s.*, r.received_at AS app_received_at
+       FROM legacy_archive.webxl_tem_salary_ship s
+       LEFT JOIN drm.salary_slip_receipts r ON r.legacy_slip_pk = s._legacy_pk::text
+      WHERE s.user_id::text = ANY($1::text[])
         AND NULLIF(trim(create_date), '') IS NOT NULL
         AND (
           CASE
@@ -434,6 +458,24 @@ export async function getLegacySalarySlips(
   return res.rows.map((row: any) => mapSalarySlip(row, map));
 }
 
+/** Mark a salary slip received: only a slip of one of the user's own profiles. */
+export async function markSalarySlipReceived(modernUserId: string, slipId: string): Promise<"ok" | "not_found"> {
+  const accounts = await resolveSalaryAccounts(modernUserId);
+  if (!accounts.length) return "not_found";
+  const own = await pool.query(
+    `SELECT 1 FROM legacy_archive.webxl_tem_salary_ship
+      WHERE _legacy_pk::text = $1 AND user_id::text = ANY($2::text[]) LIMIT 1`,
+    [slipId, accounts.map((a) => a.legacyId)],
+  );
+  if (!own.rowCount) return "not_found";
+  await pool.query(
+    `INSERT INTO drm.salary_slip_receipts (legacy_slip_pk, user_id) VALUES ($1, $2)
+     ON CONFLICT (legacy_slip_pk) DO NOTHING`,
+    [slipId, modernUserId],
+  );
+  return "ok";
+}
+
 /** Whole salary history of the person: every profile (main + child), newest first. */
 export async function getLegacySalarySlipsRecent(
   modernUserId: string,
@@ -443,10 +485,11 @@ export async function getLegacySalarySlipsRecent(
   if (!accounts.length) return [];
   const map = new Map(accounts.map((a) => [a.legacyId, a]));
   const res = await pool.query(
-    `SELECT *
-       FROM legacy_archive.webxl_tem_salary_ship
-      WHERE user_id::text = ANY($1::text[])
-      ORDER BY create_date DESC NULLS LAST
+    `SELECT s.*, r.received_at AS app_received_at
+       FROM legacy_archive.webxl_tem_salary_ship s
+       LEFT JOIN drm.salary_slip_receipts r ON r.legacy_slip_pk = s._legacy_pk::text
+      WHERE s.user_id::text = ANY($1::text[])
+      ORDER BY s.create_date DESC NULLS LAST
       LIMIT $2`,
     [accounts.map((a) => a.legacyId), limit],
   );
@@ -1045,6 +1088,8 @@ export const legacyAttendanceRepository = {
   getLegacyMonthlySummaries,
   getLegacySalarySlips,
   getLegacySalarySlipsRecent,
+  markSalarySlipReceived,
+  resolveProfileUserIds,
   getOldAttendanceView,
   getSalaryDistribution,
 };
