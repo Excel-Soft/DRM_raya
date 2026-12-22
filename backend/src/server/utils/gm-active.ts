@@ -15,6 +15,12 @@ export const GM_NOT_REJECTED_SQL = `coalesce(is_deleted, false) = false
 export const GM_IS_PACKAGE_SQL = `NOT (lower(coalesce(package_type, '')) LIKE '%kwa%'
   OR btrim(coalesce(entry_type::text, '')) = '4' OR lower(btrim(coalesce(entry_type::text, ''))) = 'kwa')`;
 
+/** A KWA top-up (type Kwa / code 4, or a Kwa package): any number may be added for the same company / Member ID. */
+export function isKwaGmInput(entryType: unknown, packageName: unknown): boolean {
+  const t = String(entryType ?? "").trim().toLowerCase();
+  return t === "kwa" || t === "4" || /kwa/i.test(String(packageName ?? ""));
+}
+
 export const GM_EXPIRY_SQL = `coalesce(expiry_date, created_at + interval '1 year')::date`;
 
 export const GM_ACTIVE_SQL = `${GM_NOT_REJECTED_SQL} AND ${GM_IS_PACKAGE_SQL} AND ${GM_EXPIRY_SQL} >= current_date`;

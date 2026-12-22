@@ -1,4 +1,4 @@
-import { GM_ACTIVE_SQL, lastPackageGmInfo, type LastGmInfo } from "../utils/gm-active";
+import { GM_ACTIVE_SQL, isKwaGmInput, lastPackageGmInfo, type LastGmInfo } from "../utils/gm-active";
 import { Router, type Express, type Request } from "express";
 import { pool, isDbAvailable, isNetworkOrDnsError, markDbUnavailable } from "../db";
 import { allocateInstallmentPaid, countCollectedInstallments, loadInstallmentReceiptsByGm } from "../utils/gm-installment-allocation";
@@ -648,6 +648,10 @@ export function registerGmPoolRoutes(app: Express) {
           : "";
       const entryType =
         typeof req.query.entryType === "string" ? req.query.entryType.trim() : "";
+      const packageName =
+        typeof req.query.packageName === "string" ? req.query.packageName.trim() : "";
+      // KWA top-ups never collide on company / Member ID (any number per account).
+      const isKwa = isKwaGmInput(entryType, packageName);
 
       let memberIdExists = false;
       let orderIdExists = false;
@@ -664,7 +668,7 @@ export function registerGmPoolRoutes(app: Express) {
         customerId &&
         (await canBypassActiveGmForServiceRenewal(req, customerId, entryType || "Renewal"));
 
-      if (memberId && !renewalBypass) {
+      if (memberId && !renewalBypass && !isKwa) {
         const params = excludeId ? [memberId, excludeId] : [memberId];
         const check = await pool.query(
           `SELECT id FROM drm.gm_entries
@@ -688,7 +692,7 @@ export function registerGmPoolRoutes(app: Express) {
         orderIdExists = check.rows.length > 0;
       }
 
-      if (companyName) {
+      if (companyName && !isKwa) {
         let cleanCompany = companyName;
         if (cleanCompany.includes("•")) cleanCompany = cleanCompany.split("•")[0].trim();
         if (cleanCompany.includes("·")) cleanCompany = cleanCompany.split("·")[0].trim();
@@ -1128,6 +1132,8 @@ export function registerGmPoolRoutes(app: Express) {
       // this tracks whatever ID already exists for the company (customer or lead)
       // so we reuse it instead of minting a new one for every GM entry.
       let existingDrmId: string | null = null;
+      // KWA top-ups: any number for the same company / Member ID (Order ID must still be unique).
+      const isKwaGm = isKwaGmInput(parsed.type, parsed.packageName);
       if (parsed.companyName && !req.body.allowDuplicate) {
         if (await companyHasBlockingTempGm(pool, parsed.companyName)) {
           throw new ApiError(
@@ -1149,7 +1155,7 @@ export function registerGmPoolRoutes(app: Express) {
         const renewalBypass =
           parsed.companyId &&
           (await canBypassActiveGmForServiceRenewal(req, parsed.companyId, parsed.type));
-        if (existingGmCheck.rows.length > 0 && !isPrivileged && !renewalBypass) {
+        if (existingGmCheck.rows.length > 0 && !isPrivileged && !renewalBypass && !isKwaGm) {
           throw new ApiError(400, "DUPLICATE_COMPANY", "Company already exists. Duplicate GM entries are not allowed.");
         }
         // Expired less than 1 year ago = Drop-out: must be added as Renewal, not New (NC).
@@ -1166,7 +1172,7 @@ export function registerGmPoolRoutes(app: Express) {
         parsed.companyId &&
         (await canBypassActiveGmForServiceRenewal(req, parsed.companyId, parsed.type));
 
-      if (parsed.memberId && !req.body.allowDuplicate && !renewalReuseBypass) {
+      if (parsed.memberId && !req.body.allowDuplicate && !renewalReuseBypass && !isKwaGm) {
         const existingMemberCheck = await pool.query(
           `SELECT id FROM drm.gm_entries 
             WHERE lower(trim(member_id)) = lower(trim($1)) 
@@ -1365,7 +1371,7 @@ export function registerGmPoolRoutes(app: Express) {
       const renewalDupBypass =
         finalCustomerId &&
         (await canBypassActiveGmForServiceRenewal(req, finalCustomerId, parsed.type));
-      if ((duplicateCheck.rowCount ?? 0) > 0 && !renewalDupBypass) {
+      if ((duplicateCheck.rowCount ?? 0) > 0 && !renewalDupBypass && !isKwaGm) {
         return res.status(400).json({ error: "Validation Error: A GM entry already exists for this customer or company." });
       }
 
