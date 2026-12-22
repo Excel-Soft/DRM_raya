@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Link } from "wouter";
-import { CalendarIcon, Search, Loader2, LogIn, LogOut, CheckCircle2 } from "lucide-react";
+import { CalendarIcon, Search, Loader2, LogIn, LogOut, CheckCircle2, PartyPopper } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Button } from "@/components/ui/button";
 import { Calendar } from "@/components/ui/calendar";
@@ -54,6 +54,16 @@ export default function AttendanceManagement() {
     },
   });
   const selfCheckInEnabled = attendanceSettings?.selfCheckInEnabled === true;
+
+  // Public holidays from today to 4 days ahead (banner under "Today").
+  const { data: upcomingHolidays = [] } = useQuery<{ name: string; tentative: boolean; startDate: string; endDate: string; daysLeft: number }[]>({
+    queryKey: ["/api/hr/holidays/upcoming"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/hr/holidays/upcoming");
+      return res.json();
+    },
+    staleTime: 30 * 60 * 1000,
+  });
 
   const { data: todayData, isLoading: isLoadingToday } = useQuery<{ record: any | null }>({
     queryKey: ["/api/attendance/today"],
@@ -210,7 +220,7 @@ export default function AttendanceManagement() {
 
       {/* Check-In / Check-Out Card */}
       <div className="bg-white p-5 rounded-[4px] shadow-sm border border-slate-100 mb-4 flex items-center justify-between gap-4 dark:bg-zinc-900 dark:border-zinc-800">
-        <div>
+        <div className="min-w-0 flex-1">
           <p className="text-[13px] font-semibold text-slate-600 dark:text-zinc-300">Today, {format(new Date(), 'dd MMM yyyy')}</p>
           {!selfCheckInEnabled ? (
             <p className="text-[12px] text-slate-500 mt-1 dark:text-zinc-400 max-w-xl">
@@ -230,6 +240,29 @@ export default function AttendanceManagement() {
           ) : (
             <p className="text-[12px] text-slate-500 mt-1 dark:text-zinc-400">You haven't checked in today.</p>
           )}
+          {upcomingHolidays.map((h) => {
+            const dayLabel = (iso: string) => format(new Date(`${iso}T00:00:00`), "EEE, dd MMM");
+            const when = h.startDate === h.endDate ? dayLabel(h.startDate) : `${dayLabel(h.startDate)} – ${dayLabel(h.endDate)}`;
+            const countdown = h.daysLeft <= 0 ? "Today" : h.daysLeft === 1 ? "Tomorrow" : `In ${h.daysLeft} days`;
+            return (
+              <div key={`${h.name}-${h.startDate}`}
+                className="mt-3 flex items-center gap-3 rounded-md border border-emerald-200 bg-gradient-to-r from-emerald-50 via-teal-50 to-white px-3 py-2.5 dark:border-emerald-900 dark:from-emerald-950/60 dark:via-teal-950/40 dark:to-zinc-900">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-white shadow-sm">
+                  <PartyPopper className="h-[18px] w-[18px]" aria-hidden />
+                </span>
+                <div className="min-w-0">
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-400">
+                    {h.daysLeft <= 0 ? "Public holiday today" : "Upcoming public holiday"}
+                  </p>
+                  <p className="text-[13px] font-semibold text-slate-800 dark:text-zinc-100">{h.name}</p>
+                  <p className="text-[12px] text-slate-500 dark:text-zinc-400">
+                    {when}{h.tentative && " · date depends on moon sighting"}
+                  </p>
+                </div>
+                <span className="ml-auto shrink-0 rounded-full bg-emerald-600 px-3 py-1 text-[11px] font-bold text-white">{countdown}</span>
+              </div>
+            );
+          })}
         </div>
         <div className="flex items-center gap-2 shrink-0">
           {!selfCheckInEnabled ? (

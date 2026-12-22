@@ -233,6 +233,29 @@ export function registerHrShiftRoutes(app: Express) {
   });
 
   // ── Public holidays ───────────────────────────────────────────────────────
+  /** For every signed-in user (Attendance page banner): holidays from today to 4 days ahead
+   *  (Pakistan date). Back-to-back days of the same holiday (e.g. Eid) come as one entry. */
+  app.get("/api/hr/holidays/upcoming", async (req, res) => {
+    if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+    try {
+      const { rows } = await pool.query(`
+        WITH today AS (SELECT (now() AT TIME ZONE 'Asia/Karachi')::date AS d),
+        h AS (
+          SELECT holiday_date, name, tentative,
+                 holiday_date - (row_number() OVER (PARTITION BY name ORDER BY holiday_date))::int AS grp
+            FROM drm.hr_public_holidays, today
+           WHERE holiday_date BETWEEN today.d AND today.d + 4)
+        SELECT name, bool_or(tentative) AS tentative,
+               to_char(min(holiday_date), 'YYYY-MM-DD') AS "startDate",
+               to_char(max(holiday_date), 'YYYY-MM-DD') AS "endDate",
+               (min(holiday_date) - (SELECT d FROM today))::int AS "daysLeft"
+          FROM h GROUP BY name, grp ORDER BY min(holiday_date)`);
+      res.json(rows);
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
   app.get("/api/hr/holidays", async (req, res) => {
     if (!guard(req, res)) return;
     try {
