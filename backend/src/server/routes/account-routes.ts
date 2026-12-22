@@ -1,4 +1,4 @@
-import { GM_ACTIVE_SQL } from "../utils/gm-active";
+import { GM_ACTIVE_SQL, GM_NOT_REJECTED_SQL } from "../utils/gm-active";
 import { Express, Request } from "express";
 import { generateDrmId, resolveOrCreateCanonicalDrmId } from "../utils/drm-id-utils";
 import crypto from "crypto";
@@ -1787,7 +1787,7 @@ export function registerAccountRoutes(app: Express) {
         const existingOrderCheck = await pool.query(
           `SELECT id FROM drm.gm_entries 
             WHERE lower(trim(order_id)) = lower(trim($1)) 
-              AND coalesce(status::text, '') NOT IN ('rejected', 'cancelled', 'withdrawn')
+              AND ${GM_NOT_REJECTED_SQL}
             LIMIT 1`,
           [validated.orderId]
         );

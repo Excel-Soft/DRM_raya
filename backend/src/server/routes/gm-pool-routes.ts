@@ -1,4 +1,4 @@
-import { GM_ACTIVE_SQL, isKwaGmInput, lastPackageGmInfo, type LastGmInfo } from "../utils/gm-active";
+import { GM_ACTIVE_SQL, GM_NOT_REJECTED_SQL, isKwaGmInput, lastPackageGmInfo, type LastGmInfo } from "../utils/gm-active";
 import { Router, type Express, type Request } from "express";
 import { pool, isDbAvailable, isNetworkOrDnsError, markDbUnavailable } from "../db";
 import { allocateInstallmentPaid, countCollectedInstallments, loadInstallmentReceiptsByGm } from "../utils/gm-installment-allocation";
@@ -658,10 +658,8 @@ export function registerGmPoolRoutes(app: Express) {
       let companyExists = false;
       let lastGm: LastGmInfo | null = null;
 
-      // Status values are stored capitalized ("Approved", "Rejected", ...), so the
-      // exclusion list must be compared case-insensitively — otherwise it silently
-      // excludes nothing at all and every rejected/withdrawn GM blocks re-adding.
-      const activeStatusClause = `lower(coalesce(status::text, '')) NOT IN ('rejected', 'cancelled', 'withdrawn')`;
+      // Order ID: a deleted or rejected / cancelled / withdrawn GM never blocks re-adding
+      // its order (GM_NOT_REJECTED_SQL, status compared case-insensitively).
       const excludeIdClause = excludeId ? ` AND id <> $2` : "";
 
       const renewalBypass =
@@ -685,7 +683,7 @@ export function registerGmPoolRoutes(app: Express) {
         const check = await pool.query(
           `SELECT id FROM drm.gm_entries
             WHERE lower(trim(order_id)) = lower(trim($1))
-              AND ${activeStatusClause}${excludeIdClause}
+              AND ${GM_NOT_REJECTED_SQL}${excludeIdClause}
             LIMIT 1`,
           params
         );
@@ -1189,7 +1187,7 @@ export function registerGmPoolRoutes(app: Express) {
         const existingOrderCheck = await pool.query(
           `SELECT id FROM drm.gm_entries 
             WHERE lower(trim(order_id)) = lower(trim($1)) 
-              AND lower(coalesce(status::text, '')) NOT IN ('rejected', 'cancelled', 'withdrawn')
+              AND ${GM_NOT_REJECTED_SQL}
             LIMIT 1`,
           [parsed.orderId]
         );
