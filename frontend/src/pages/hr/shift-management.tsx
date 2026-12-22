@@ -90,10 +90,14 @@ export default function ShiftManagementPage() {
 }
 
 // ── Shifts ──────────────────────────────────────────────────────────────────
-const EMPTY_SHIFT = { name: "", timeIn: "09:00", timeOut: "18:00", graceMinutes: 0, countLate: true, countEarlyLeave: true, offDays: [0], isActive: true, notes: "", breakStart: "", breakEnd: "", is24h: false };
+const EMPTY_SHIFT = { name: "", timeIn: "09:00", timeOut: "18:00", graceMinutes: 10, countLate: true, countEarlyLeave: true, offDays: [0], isActive: true, notes: "", breakStart: "", breakEnd: "", is24h: false };
 
 function ShiftsTab({ rows, loading }: { rows?: Shift[]; loading: boolean }) {
   const [edit, setEdit] = useState<(typeof EMPTY_SHIFT & { id?: number }) | null>(null);
+  // Old (inactive) shifts stay for history but are hidden unless asked for.
+  const [showInactive, setShowInactive] = useState(false);
+  const inactiveCount = (rows ?? []).filter((s) => !s.isActive).length;
+  const visible = (rows ?? []).filter((s) => showInactive || s.isActive);
   const save = useSave();
   const submit = () => {
     if (!edit) return;
@@ -107,7 +111,14 @@ function ShiftsTab({ rows, loading }: { rows?: Shift[]; loading: boolean }) {
     <Card>
       <CardHeader className="flex flex-row items-center justify-between space-y-0">
         <CardTitle className="text-base">Shifts</CardTitle>
-        <Button size="sm" onClick={() => setEdit({ ...EMPTY_SHIFT })}><Plus className="mr-1 h-4 w-4" />New shift</Button>
+        <div className="flex items-center gap-4">
+          {inactiveCount > 0 && (
+            <label className="flex items-center gap-2 text-sm text-muted-foreground">
+              Show inactive ({inactiveCount})<Switch checked={showInactive} onCheckedChange={setShowInactive} />
+            </label>
+          )}
+          <Button size="sm" onClick={() => setEdit({ ...EMPTY_SHIFT })}><Plus className="mr-1 h-4 w-4" />New shift</Button>
+        </div>
       </CardHeader>
       <CardContent>
         <Table>
@@ -119,7 +130,7 @@ function ShiftsTab({ rows, loading }: { rows?: Shift[]; loading: boolean }) {
             </TableRow>
           </TableHeader>
           <TableBody>
-            {loading ? <TableRowsSkeleton rows={6} cols={10} /> : (rows ?? []).map((s) => (
+            {loading ? <TableRowsSkeleton rows={6} cols={10} /> : visible.map((s) => (
               <TableRow key={s.id} className={s.isActive ? "" : "opacity-50"}>
                 <TableCell className="font-medium">
                   {s.name} {s.overnight && <Moon className="ml-1 inline h-3.5 w-3.5 text-muted-foreground" aria-label="Night shift" />}
