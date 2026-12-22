@@ -4899,9 +4899,12 @@ export function registerSalesRoutes(app: Express) {
       if (rawCompany.includes("•")) rawCompany = rawCompany.split("•")[0].trim();
       if (rawCompany.includes("·")) rawCompany = rawCompany.split("·")[0].trim();
       const normalizedCompany = rawCompany;
-      // Letters/digits only (min 3) — matches names that differ only by spaces/punctuation.
+      // Letters/digits only — names that differ only by spaces/punctuation still match.
       const compactCompanyRaw = String(rawCompany || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-      const compactCompany = compactCompanyRaw.length >= 3 ? compactCompanyRaw : "";
+      // Company names match from the START of a word only ("hisa" must not find
+      // "Kashi Saddiqui" or "Sakhisarwar"); spaces/punctuation between the typed
+      // letters are still ignored ("exportseas" finds "Export Seas").
+      const companyWordRe = compactCompanyRaw ? "\\m" + compactCompanyRaw.split("").join("[^a-z0-9]*") : "";
       const normalizedEmail = typeof email === "string" ? email.trim() : "";
       const normalizedPhone = typeof phone === "string" ? phone.trim() : "";
 
@@ -4938,8 +4941,7 @@ export function registerSalesRoutes(app: Express) {
           case
             when $2 <> '' and c.email ilike ('%' || $2 || '%') then 'email'
             when $3 <> '' and c.phone ilike ('%' || $3 || '%') then 'phone'
-            when $1 <> '' and (c.company_name ilike ('%' || $1 || '%') or c.drm_id ilike ('%' || $1 || '%')
-                               or ($4 <> '' and regexp_replace(lower(c.company_name), '[^a-z0-9]', '', 'g') like ('%' || $4 || '%'))) then 'company'
+            when $1 <> '' and (lower(c.company_name) ~ $4 or (c.drm_id ilike ($1 || '%') or c.drm_id ilike ('pk' || $1 || '%'))) then 'company'
             else 'company'
           end as "matchType"
         from drm.customers c
@@ -4950,17 +4952,17 @@ export function registerSalesRoutes(app: Express) {
           coalesce(c.is_deleted, false) = false
           and
           (
-            ($1 <> '' and (c.company_name ilike ('%' || $1 || '%') or c.drm_id ilike ('%' || $1 || '%')))
-            -- Spaces/punctuation ignored, like Add Customer's "already exists" check:
-            -- "Exportseas" finds "Export seas".
-            or ($4 <> '' and regexp_replace(lower(c.company_name), '[^a-z0-9]', '', 'g') like ('%' || $4 || '%'))
+            ($1 <> '' and (c.drm_id ilike ($1 || '%') or c.drm_id ilike ('pk' || $1 || '%')))
+            -- Company name from the start of a word, spaces/punctuation ignored
+            -- ("Exportseas" finds "Export seas"; "hisa" does not find "Kashi Saddiqui").
+            or ($4 <> '' and lower(c.company_name) ~ $4)
             or ($2 <> '' and c.email ilike ('%' || $2 || '%'))
             or ($3 <> '' and c.phone ilike ('%' || $3 || '%'))
           )
         order by c.created_at desc
         limit 20
         `,
-        [normalizedCompany, normalizedEmail, normalizedPhone, compactCompany],
+        [normalizedCompany, normalizedEmail, normalizedPhone, companyWordRe],
       );
 
       // Like the old DRM duplication check, search every lead (not just the caller's own) so a

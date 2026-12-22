@@ -93,16 +93,20 @@ export function registerPublicPoolFollowupRoutes(app: Express) {
       if (!req.user) return res.status(401).json({ error: "Not authenticated" });
       const q = String(req.query.q ?? "").trim();
       if (q.length < 2) return res.json({ data: [] });
-      const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+      // Company ID from its start (with or without the "pk" prefix).
+      const idPrefix = `${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+      // Company name from the start of a word (spaces/punctuation ignored).
+      const compact = q.toLowerCase().replace(/[^a-z0-9]/g, "");
+      const wordRe = compact ? "\\m" + compact.split("").join("[^a-z0-9]*") : "";
       const result = await pool.query(
         `SELECT c.id, c.drm_id AS com_id, c.company_name AS cname, c.account_name,
                 c.email, c.phone, coalesce(u.full_name, u.name) AS assigned_to
            FROM drm.customers c
            LEFT JOIN drm.users u ON c.owner_user_id = u.id
-          WHERE btrim(c.company_name) ILIKE $1 OR c.drm_id ILIKE $1
+          WHERE ($2 <> '' AND lower(c.company_name) ~ $2) OR c.drm_id ILIKE $1 OR c.drm_id ILIKE ('pk' || $1)
           ORDER BY c.created_at DESC
           LIMIT 20`,
-        [like],
+        [idPrefix, wordRe],
       );
       res.json({ data: result.rows });
     } catch (err: any) {
