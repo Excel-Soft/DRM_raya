@@ -556,9 +556,19 @@ export default function AttendanceManagement() {
                 ) : (
                   salaryDetails.map((sd: any, idx: number) => (
                     <tr key={idx} className="border-b border-slate-50 hover:bg-slate-50/50 transition-colors bg-white dark:bg-zinc-900 dark:border-zinc-800">
-                      <td className="py-4 px-4 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{sd.userName || displayUserName}</td>
                       <td className="py-4 px-4 text-[13px] text-[#1e3a5f] dark:text-zinc-100">
-                        {sd.periodLabel || (
+                        {sd.userName || displayUserName}
+                        {sd.isMainProfile === false && (
+                          <span className="ml-2 rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:bg-sky-950 dark:text-sky-300">Child profile</span>
+                        )}
+                      </td>
+                      <td className="py-4 px-4 text-[13px] text-[#1e3a5f] dark:text-zinc-100">
+                        {sd.salaryMonth ? (
+                          <>
+                            <span className="font-semibold">{sd.salaryMonth}</span>
+                            {sd.periodLabel && <span className="block text-[11px] text-slate-400">Slip {sd.periodLabel}</span>}
+                          </>
+                        ) : sd.periodLabel || (
                           <>
                             {startDate ? format(startDate, 'dd MMM') : format(new Date(new Date().getFullYear(), new Date().getMonth(), 1), 'dd MMM')}
                             {' – '}

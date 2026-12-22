@@ -301,14 +301,11 @@ export function registerAttendanceRoutes(app: Express) {
       const targetUserId = (canOverrideAttendanceUser && req.query.userId) ? (req.query.userId as string) : req.user.userId;
       
       const displayName = await legacyAttendanceRepository.resolveDisplayName(targetUserId);
-      let legacySlips = await legacyAttendanceRepository.getLegacySalarySlips(
-        targetUserId,
-        startDate,
-        endDate,
-      );
-      if (legacySlips.length === 0 && !startDateStr && !endDateStr) {
-        legacySlips = await legacyAttendanceRepository.getLegacySalarySlipsRecent(targetUserId);
-      }
+      // No dates: the whole salary history. Both: slips in the range. Either way every
+      // profile of the person (main + child accounts with the same attendance ID).
+      const legacySlips = !startDateStr && !endDateStr
+        ? await legacyAttendanceRepository.getLegacySalarySlipsRecent(targetUserId)
+        : await legacyAttendanceRepository.getLegacySalarySlips(targetUserId, startDate, endDate);
 
       if (legacySlips.length > 0) {
         return res.json({
