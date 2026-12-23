@@ -76,6 +76,7 @@ import { transitionWorkflowStatus } from "./services/workflow-status.service.js"
 import { ApiError } from "../utils/api-error";
 import {
   assertCanCreateServiceRenewalGm,
+  assertCanCreateServiceKwaGm,
   canBypassActiveGmForServiceRenewal,
   isServiceRenewalWorkflowRole,
 } from "../utils/service-renewal-gm";
@@ -1087,7 +1088,11 @@ export function registerGmPoolRoutes(app: Express) {
           });
         }
         try {
-          await assertCanCreateServiceRenewalGm(req, renewalCustomerId, parsed.type);
+          if (isKwaGmInput(parsed.type, parsed.packageName)) {
+            await assertCanCreateServiceKwaGm(req, renewalCustomerId);
+          } else {
+            await assertCanCreateServiceRenewalGm(req, renewalCustomerId, parsed.type);
+          }
         } catch (renewalErr) {
           if (renewalErr instanceof ApiError) {
             return res.status(renewalErr.status).json({

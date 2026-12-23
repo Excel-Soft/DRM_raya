@@ -191,6 +191,27 @@ export async function assertServiceRenewalWorkflowAccess(
   }
 }
 
+/**
+ * KWA top-up GM by Service Manager / Executive: not a renewal, so no RC type or
+ * expiry-window rule — only the service GM switch and access to the customer
+ * (manager, assigned rep, or executive with an HOD-approved quotation).
+ */
+export async function assertCanCreateServiceKwaGm(
+  req: Request,
+  customerId: string,
+): Promise<void> {
+  if (!(await isServiceDepartmentRenewalGmEnabled())) {
+    throw new ApiError(403, "FORBIDDEN", "Service department GM creation is not enabled.");
+  }
+  if (!(await canServiceRoleRenewExistingMembership(req, customerId))) {
+    throw new ApiError(
+      403,
+      "FORBIDDEN",
+      "This customer is not assigned to you in the service pool and has no approved quotation of yours.",
+    );
+  }
+}
+
 /** Same as workflow access plus server config + RC entry type (GM create). */
 export async function assertCanCreateServiceRenewalGm(
   req: Request,
