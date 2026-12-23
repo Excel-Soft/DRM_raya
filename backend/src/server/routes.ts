@@ -104,6 +104,7 @@ import complaintManagerRoutes from "./routes/complaint-manager-routes";
 import complaintAssigneeRoutes from "./routes/complaint-assignee-routes";
 import marketingManagerRoutes from "./routes/marketing-manager-routes";
 import { registerLegacyExternalApiRoutes } from "./routes/legacy-external-api/register";
+import { registerZktPushRoutes } from "./routes/zkt-push-routes";
 
 import { registerServiceExecutiveRoutes } from "./routes/service-executive-routes";
 import { registerServiceManagerRoutes } from "./routes/service-manager-routes";
@@ -305,6 +306,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // Old PHP external JSON APIs (index.php, company.php, insert_api_data.php, Serviceapis.php).
   registerLegacyExternalApiRoutes(app);
+
+  // ZKT biometric machine push (per-office token, public).
+  registerZktPushRoutes(app);
 
   // Protect all other API routes with JWT auth.
   if (process.env.MOCK_AUTH !== "true") {
