@@ -668,12 +668,11 @@ export default function GmPoolAddGm() {
   // Withdrawn could never get a new GM again from this form.
   const hasActiveGmForSelectedCompany = useMemo(() => {
     if (rcRenewalFlow || isKwaGm) return false;
-    if (!companySelection.id || !data?.data) return false;
-    return data.data.some((row) => {
-      const s = (row.status || "").toLowerCase().trim();
-      return s !== "rejected" && s !== "cancelled" && s !== "withdrawn";
-    });
-  }, [companySelection.id, data?.data, rcRenewalFlow, isKwaGm]);
+    // Expired GMs do not block (NC after 1 year / Renewal within a year): use the
+    // server's expiry-aware active check (GM_ACTIVE_SQL) instead of any past row.
+    if (!companySelection.id) return false;
+    return !!gmDupCheckData?.companyExists;
+  }, [companySelection.id, gmDupCheckData?.companyExists, rcRenewalFlow, isKwaGm]);
 
   useEffect(() => {
     if (!linkedRenewalRc || !linkedCustomerId || companySelection.id) return;
