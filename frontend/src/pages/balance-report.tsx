@@ -48,6 +48,15 @@ interface SummaryResponse {
   totalDebit: number;
   totalCredit: number;
   totalBalance: number;
+  profitLoss?: {
+    income: { filter: string; label: string; amount: number }[];
+    expenses: { filter: string; label: string; amount: number }[];
+    totalIncome: number;
+    totalExpenses: number;
+    net: number;
+    margin: number | null;
+    excluded: { label: string; amount: number }[];
+  };
 }
 interface BankEntry { id: string; source: "legacy" | "new"; head: string; detail: string; amount: string; createAt: string; userName: string }
 interface EntriesResponse { canAdd: boolean; tableReady: boolean; data: BankEntry[] }
@@ -430,6 +439,55 @@ export default function BalanceReportPage() {
                   </TableRow>
                 </TableFooter>
               </Table>
+              {summary.profitLoss && (
+                <div className="mt-6 space-y-3">
+                  <h3 className="text-[14px] font-bold text-[#555] dark:text-zinc-300">Profit &amp; Loss — {summary.start} to {summary.end}</h3>
+                  <div className="grid gap-4 md:grid-cols-2">
+                    {([
+                      ["Income", summary.profitLoss.income, summary.profitLoss.totalIncome, "bg-emerald-50 dark:bg-emerald-950/40", "Total Income"],
+                      ["Expenses", summary.profitLoss.expenses, summary.profitLoss.totalExpenses, "bg-rose-50 dark:bg-rose-950/40", "Total Expenses"],
+                    ] as const).map(([title, lines, total, tone, totalLabel]) => (
+                      <Table key={title} className="border">
+                        <TableHeader>
+                          <TableRow className={tone}>
+                            <TableHead className="text-[12px] font-bold">{title}</TableHead>
+                            <TableHead className="text-[12px] font-bold text-right">Amount</TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {lines.map((l) => (
+                            <TableRow key={l.label}>
+                              <TableCell>
+                                <button type="button" onClick={() => openDetail(l.filter)} className="text-left text-[12px] font-semibold text-blue-700 hover:underline dark:text-blue-400">
+                                  {l.label}
+                                </button>
+                              </TableCell>
+                              <TableCell className="text-right text-[12px]">{numberFormat(l.amount)}</TableCell>
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                        <TableFooter>
+                          <TableRow className="text-[13px] font-bold">
+                            <TableCell>{totalLabel}</TableCell>
+                            <TableCell className="text-right">{numberFormat(total)}</TableCell>
+                          </TableRow>
+                        </TableFooter>
+                      </Table>
+                    ))}
+                  </div>
+                  <div className={`flex flex-wrap items-center justify-between gap-2 rounded border px-4 py-3 text-[14px] font-bold ${summary.profitLoss.net < 0 ? "border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-400" : "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-400"}`}>
+                    <span>{summary.profitLoss.net < 0 ? "Net Loss" : "Net Profit"} (Total Income − Total Expenses)</span>
+                    <span>
+                      {numberFormat(summary.profitLoss.net)}
+                      {summary.profitLoss.margin != null && <span className="ml-2 text-[12px] font-semibold">({summary.profitLoss.margin}% of income)</span>}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-muted-foreground">
+                    Not counted in profit (balance-sheet movements): {summary.profitLoss.excluded.map((x) => `${x.label} ${numberFormat(x.amount)}`).join(" · ")}.
+                    Donation here is only the donations dated in these dates (the Donation line above shows the all-time total, as in the old DRM).
+                  </p>
+                </div>
+              )}
             </div>
           )}
         </div>

@@ -319,18 +319,40 @@ async function staffLoanReceived(start: string, end: string): Promise<number> {
   return n(r.rows[0]?.t);
 }
 
-/** customer_received_loan_report_function (archive only). */
+/**
+ * Customer loans = Loan GMs (2026-12-23, user): "Paid" is the full amount of each Loan GM that
+ * we paid to Alibaba for the customer (by GM creation date); "Received" is the installments the
+ * customers have paid back on those GMs (drm.gm_partial_receipts by receipt date; installments
+ * marked Customer Paid / Extra Discount did not reach us and are left out).
+ */
+const LOAN_GM_OK = `coalesce(g.is_deleted, false) = false AND coalesce(g.is_loan, 0) <> 0
+  AND lower(coalesce(g.status::text, '')) NOT IN ('rejected', 'cancelled', 'withdrawn')`;
+const LOAN_RCPT_COUNTED = `coalesce(r.method, '') !~* 'customer|extra'`;
 async function customerLoan(start: string, end: string): Promise<{ loan: number; received: number }> {
   const r = await pool.query(
-    `SELECT COALESCE(SUM(${NUM("delay_pkr")}), 0) AS loan, COALESCE(SUM(${NUM("current_pkr")}), 0) AS received
-       FROM ${LA}.webxl_verify_gm_delay_amount
-      WHERE ${CI_EQ("delay_dollar_status", "'Delay'")} AND ${DAY("create_at")} BETWEEN $1 AND $2`,
+    `SELECT (SELECT COALESCE(SUM(g.amount_pkr), 0) FROM drm.gm_entries g
+              WHERE ${LOAN_GM_OK} AND (${PK_TS("g.created_at")})::date BETWEEN $1::date AND $2::date) AS loan,
+            (SELECT COALESCE(SUM(r.amount_pkr), 0) FROM drm.gm_partial_receipts r
+               JOIN drm.gm_entries g ON g.id::text = r.gm_id::text
+              WHERE ${LOAN_GM_OK} AND ${LOAN_RCPT_COUNTED}
+                AND r.receipt_date::date BETWEEN $1::date AND $2::date) AS received`,
     [start, end],
   );
   return { loan: n(r.rows[0]?.loan), received: n(r.rows[0]?.received) };
 }
 
+/** Donations dated in the range (for Profit & Loss; the Donation line keeps the old all-time total). */
+async function donationInRange(start: string, end: string): Promise<number> {
+  const r = await pool.query(
+    `SELECT (SELECT COALESCE(SUM(${NUM("amount")}), 0) FROM ${LA}.webxl_donation WHERE ${DAY("create_at")} BETWEEN $1 AND $2)
+          + (SELECT COALESCE(SUM(m.amount), 0) FROM (${MODERN_DONATIONS_SQL()}) m WHERE left(m.create_at, 10) BETWEEN $1 AND $2) AS t`,
+    [start, end],
+  );
+  return n(r.rows[0]?.t);
+}
+
 /** Totaldonation(): ALL donations, no date filter (as in the old code). */
+const MODERN_DONATIONS_SQL = () => MODERN_DONATIONS;
 const MODERN_DONATIONS = `
   SELECT d.id, d.amount, COALESCE(d.person_name, d.title, d.company_name) AS name,
          COALESCE(d.comment, d.title) AS detail, to_char(${PK_TS("d.created_at")}, 'YYYY-MM-DD HH24:MI:SS') AS create_at
@@ -637,48 +659,95 @@ async function staffLoanDetail(start: string, end: string): Promise<DetailPayloa
 }
 
 async function customerLoanDetail(filter: string, start: string, end: string): Promise<DetailPayload> {
-  const r = await pool.query(
-    `SELECT d.delay_pkr, d.current_pkr, d.pay_date, d.create_at, d.delay_dollar_status, c.cname, u.name AS user_name
-       FROM ${LA}.webxl_verify_gm_delay_amount d
-       LEFT JOIN ${LA}.webxl_company c ON d.com_id = c.id
-       LEFT JOIN ${LA}.webxl_user u ON u.user_id = d.user_id
-      WHERE ${CI_EQ("d.delay_dollar_status", "'Delay'")} AND ${DAY("d.create_at")} BETWEEN $1 AND $2
-      ORDER BY d.create_at DESC`,
-    [start, end],
-  );
-  let loan = 0;
-  let received = 0;
-  const rows = r.rows.map((x, i) => {
-    const dp = n(String(x.delay_pkr ?? "").replace(/,/g, "").match(/-?\d+(?:\.\d+)?/)?.[0] ?? 0);
-    const cp = n(String(x.current_pkr ?? "").replace(/,/g, "").match(/-?\d+(?:\.\d+)?/)?.[0] ?? 0);
-    loan += dp;
-    received += cp;
+  const paid = filter === "customer-paid-loan-report";
+  const r = paid
+    ? await pool.query(
+        `SELECT g.id, to_char((${PK_TS("g.created_at")})::date, 'YYYY-MM-DD') AS d, g.company_name, g.member_id, g.order_id,
+                g.package_type, g.status::text AS status, coalesce(g.customer_dollar, g.amount_usd) AS usd, g.amount_pkr AS pkr,
+                coalesce(u.full_name, u.name) AS seller,
+                (SELECT COALESCE(SUM(r.amount_pkr), 0) FROM drm.gm_partial_receipts r
+                  WHERE r.gm_id::text = g.id::text AND ${LOAN_RCPT_COUNTED}) AS returned
+           FROM drm.gm_entries g LEFT JOIN drm.users u ON u.id = g.sales_person_id
+          WHERE ${LOAN_GM_OK} AND (${PK_TS("g.created_at")})::date BETWEEN $1::date AND $2::date
+          ORDER BY g.created_at DESC`,
+        [start, end],
+      )
+    : await pool.query(
+        `SELECT to_char(r.receipt_date::date, 'YYYY-MM-DD') AS d, g.company_name, g.member_id, g.order_id,
+                r.installment_no, r.method, r.reference, r.amount_usd AS usd, r.amount_pkr AS pkr,
+                coalesce(u.full_name, u.name) AS seller, to_char((${PK_TS("g.created_at")})::date, 'YYYY-MM-DD') AS gm_date
+           FROM drm.gm_partial_receipts r
+           JOIN drm.gm_entries g ON g.id::text = r.gm_id::text
+           LEFT JOIN drm.users u ON u.id = g.sales_person_id
+          WHERE ${LOAN_GM_OK} AND ${LOAN_RCPT_COUNTED} AND r.receipt_date::date BETWEEN $1::date AND $2::date
+          ORDER BY r.receipt_date DESC, g.company_name`,
+        [start, end],
+      );
+  const company = (v: unknown) => String(v ?? "").split("•")[0].trim();
+  let totalPkr = 0;
+  let totalUsd = 0;
+  let totalReturned = 0;
+  const rows = r.rows.map((x: any, i: number) => {
+    totalPkr += n(x.pkr);
+    totalUsd += n(x.usd);
+    if (paid) {
+      totalReturned += n(x.returned);
+      return {
+        n: i + 1, date: x.d, company: company(x.company_name), member: x.member_id ?? "", order: x.order_id ?? "",
+        pkg: x.package_type ?? "", seller: x.seller ?? "", usd: n(x.usd), pkr: n(x.pkr),
+        returned: n(x.returned), outstanding: n(x.pkr) - n(x.returned), status: x.status ?? "",
+      };
+    }
     return {
-      n: i + 1, company: x.cname ?? "N/A", user: x.user_name ?? "", delayPkr: dp, currentPkr: cp,
-      payDate: mdy(x.pay_date) || "-", created: mdy(x.create_at),
-      status: String(x.delay_dollar_status ?? "").trim().toLowerCase() === "delay" ? "Delay" : "Clear",
+      n: i + 1, date: x.d, company: company(x.company_name), member: x.member_id ?? "", gmDate: x.gm_date ?? "",
+      inst: x.installment_no ?? "", method: x.method || "Not set", ref: x.reference ?? "", seller: x.seller ?? "",
+      usd: n(x.usd), pkr: n(x.pkr),
     };
   });
-  return {
-    filter,
-    title: filter === "customer-paid-loan-report" ? "Customer Loan Paid" : "Customer Loan Received",
-    columns: [
-      { key: "n", header: "#" },
-      { key: "company", header: "Company" },
-      { key: "user", header: "User" },
-      { key: "delayPkr", header: "Delay PKR (Loan Amount)", type: "int", align: "right" },
-      { key: "currentPkr", header: "Current PKR (Received Amount)", type: "int", align: "right" },
-      { key: "payDate", header: "Pay Date" },
-      { key: "created", header: "Create Date" },
-      { key: "status", header: "Status", type: "badge", align: "center" },
-    ],
-    rows,
-    footer: { user: "Total Loan Amount:", delayPkr: loan, currentPkr: received },
-    note:
-      (filter === "customer-paid-loan-report"
-        ? "The old page had no detail for this line (it showed an empty table); the same Delay records are shown — the line total is the Delay PKR column. "
-        : "") + "Old DRM marked this report \"in progress\". Source: old DRM data only (copied up to 2026-11-03).",
-  };
+  return paid
+    ? {
+        filter,
+        title: "Customer Loan Paid",
+        info: [`Report Period: ${mdY(start)} to ${mdY(end)}`, `Loan GMs: ${rows.length}`],
+        columns: [
+          { key: "n", header: "#" },
+          { key: "date", header: "GM Date" },
+          { key: "company", header: "Company" },
+          { key: "member", header: "Member ID" },
+          { key: "order", header: "Order ID" },
+          { key: "pkg", header: "Package" },
+          { key: "seller", header: "Sales Person" },
+          { key: "usd", header: "USD", type: "dec2", align: "right" },
+          { key: "pkr", header: "Paid to Alibaba (PKR)", type: "int", align: "right" },
+          { key: "returned", header: "Returned so far", type: "int", align: "right" },
+          { key: "outstanding", header: "Outstanding", type: "int", align: "right" },
+          { key: "status", header: "Status", type: "badge", align: "center" },
+        ],
+        rows,
+        footer: { seller: "Total:", usd: Math.round(totalUsd * 100) / 100, pkr: totalPkr, returned: totalReturned, outstanding: totalPkr - totalReturned },
+        note: "Full amount of each Loan GM paid to Alibaba for the customer, by GM date. Returned so far = all installments paid back on that GM (any date).",
+      }
+    : {
+        filter,
+        title: "Customer Loan Received",
+        info: [`Report Period: ${mdY(start)} to ${mdY(end)}`, `Installments: ${rows.length}`],
+        columns: [
+          { key: "n", header: "#" },
+          { key: "date", header: "Received" },
+          { key: "company", header: "Company" },
+          { key: "member", header: "Member ID" },
+          { key: "gmDate", header: "GM Date" },
+          { key: "inst", header: "Inst. #", align: "center" },
+          { key: "method", header: "Method" },
+          { key: "ref", header: "Reference" },
+          { key: "seller", header: "Sales Person" },
+          { key: "usd", header: "USD", type: "dec2", align: "right" },
+          { key: "pkr", header: "PKR", type: "int", align: "right" },
+        ],
+        rows,
+        footer: { seller: "Total:", usd: Math.round(totalUsd * 100) / 100, pkr: totalPkr },
+        note: "Installments customers paid back on Loan GMs, by receipt date. Installments marked Customer Paid (paid to Alibaba directly) or Extra Discount are not counted.",
+      };
 }
 
 async function donationDetail(): Promise<DetailPayload> {
@@ -903,6 +972,7 @@ export function registerBalanceReportRoutes(app: Express) {
         customerLoan(start, end),
         donationTotal(),
       ]);
+      const donationPeriod = await donationInRange(start, end);
       const v = {
         bank: phpRound(bank),
         it: phpRound(dept["13"]),
@@ -931,13 +1001,44 @@ export function registerBalanceReportRoutes(app: Express) {
           { debit: item("10", "Development Department", v.dev), credit: item("Liabilities", "Liabilities", v.liabilities) },
           { debit: item("9", "Posting Department", v.posting), credit: item("OwnerEquity", "Owner Equity", v.equity) },
           { debit: item("8", "SEO/SMM Department", v.seo), credit: item("Donation", "Donation", v.donation) },
-          { debit: item("user-loan-report", "Staff Loan received", v.staffLoan), credit: item("customer-paid-loan-report", "Customer Loan Paid.", v.loanPaid, true) },
-          { debit: item("customer-received-loan-report", "Customer Loan Received.", v.loanReceived, true), credit: null },
+          { debit: item("user-loan-report", "Staff Loan received", v.staffLoan), credit: item("customer-paid-loan-report", "Customer Loan Paid", v.loanPaid) },
+          { debit: item("customer-received-loan-report", "Customer Loan Received", v.loanReceived), credit: null },
           { debit: item("Revenue", "Revenue", v.revenue), credit: "stars" },
         ],
         totalDebit,
         totalCredit,
         totalBalance: phpRound(totalDebit - totalCredit),
+        // Profit & Loss for the dates: income and expense lines only. Assets, liabilities,
+        // owner equity and staff / customer loans are balance-sheet movements, not profit.
+        profitLoss: (() => {
+          const income = [
+            { filter: "Bank-Balance", label: "AB Received", amount: v.bank },
+            { filter: "13", label: "IT Department", amount: v.it },
+            { filter: "10", label: "Development Department", amount: v.dev },
+            { filter: "9", label: "Posting Department", amount: v.posting },
+            { filter: "8", label: "SEO/SMM Department", amount: v.seo },
+            { filter: "Revenue", label: "Revenue", amount: v.revenue },
+          ];
+          const expenses = [
+            { filter: "Expense", label: "Expense", amount: v.expense },
+            { filter: "Donation", label: "Donation (in these dates)", amount: phpRound(donationPeriod) },
+          ];
+          const totalIncome = phpRound(income.reduce((a, x) => a + x.amount, 0));
+          const totalExpenses = phpRound(expenses.reduce((a, x) => a + x.amount, 0));
+          const net = phpRound(totalIncome - totalExpenses);
+          return {
+            income, expenses, totalIncome, totalExpenses, net,
+            margin: totalIncome ? Math.round((net / totalIncome) * 1000) / 10 : null,
+            excluded: [
+              { label: "Assets", amount: v.assets },
+              { label: "Owner Equity", amount: v.equity },
+              { label: "Liabilities", amount: v.liabilities },
+              { label: "Staff Loan received", amount: v.staffLoan },
+              { label: "Customer Loan Paid", amount: v.loanPaid },
+              { label: "Customer Loan Received", amount: v.loanReceived },
+            ],
+          };
+        })(),
       });
     } catch (error) {
       console.error("[balance-report] summary failed:", error);
