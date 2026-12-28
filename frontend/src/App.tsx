@@ -148,6 +148,7 @@ const SalesDeptReportPage = lazy(() => import("@/pages/audit/sales-dept"));
 const AbServiceDeptReportPage = lazy(() => import("@/pages/audit/ab-service-dept"));
 const CeoHomeStaffReportPage = lazy(() => import("@/pages/audit/ceo-home-staff"));
 const AdminExpenseDetailsPage = lazy(() => import("@/pages/audit/admin-expense-details"));
+const ExpenseReportPage = lazy(() => import("@/pages/audit/expense-report"));
 const ProfitLossKpiPage = lazy(() => import("@/pages/audit/profit-loss-kpi"));
 const ShiftManagementPage = lazy(() => import("@/pages/hr/shift-management"));
 const DeptReportPage = lazy(() => import("@/pages/audit/dept-report-page"));
@@ -504,6 +505,9 @@ function Router() {
       <Route path="/reports/bv-system" component={BvSystem} />
       <Route path="/reports/salary" component={SalaryReport} />
       <Route path="/reports/balance-report" component={BalanceReport} />
+      {/* Old DRM URLs (webexcels.pk/drm/balance-report). */}
+      <Route path="/balance-report">{() => <Redirect to="/reports/balance-report" />}</Route>
+      <Route path="/drm/balance-report">{() => <Redirect to="/reports/balance-report" />}</Route>
       <Route path="/reports/reception" component={ReceptionReport} />
       <Route path="/reports/event" component={EventReport} />
       <Route path="/reports/department" component={DepartmentReport} />
@@ -594,6 +598,7 @@ function Router() {
       <Route path="/audit-reports/dept-size" component={DeptSizeBudgetPage} />
       <Route path="/audit-reports/admin-expense-split" component={AdminExpenseSplitPage} />
       <Route path="/audit-reports/admin-expense-details" component={AdminExpenseDetailsPage} />
+      <Route path="/audit-reports/expense-report" component={ExpenseReportPage} />
       <Route path="/audit-reports/profit-loss-kpi" component={ProfitLossKpiPage} />
       <Route path="/audit-reports/sales-dept" component={SalesDeptReportPage} />
       <Route path="/audit-reports/ab-service-dept" component={AbServiceDeptReportPage} />

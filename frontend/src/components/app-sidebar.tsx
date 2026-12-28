@@ -241,6 +241,7 @@ const menuItems: MenuItem[] = [
       { title: "Dept Size & Budget", url: "/audit-reports/dept-size", icon: Building2 },
       { title: "Admin Expenses Split", url: "/audit-reports/admin-expense-split", icon: Building2 },
       { title: "Admin Expenses Details", url: "/audit-reports/admin-expense-details", icon: Building2 },
+      { title: "Expense Report", url: "/audit-reports/expense-report", icon: Building2 },
       { title: "Sales Dept Report", url: "/audit-reports/sales-dept", icon: Building2 },
       { title: "Service Dept Report", url: "/audit-reports/ab-service-dept", icon: Building2 },
       { title: "CEO Home Staff Report", url: "/audit-reports/ceo-home-staff", icon: Building2 },
