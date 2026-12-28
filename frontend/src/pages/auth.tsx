@@ -186,6 +186,7 @@ export default function AuthPage() {
           lead_executive: "/dashboard/lead-executive",
           marketing_manager: "/dashboard/marketing-manager",
           complaint_manager: "/dashboard/complaint-manager",
+          expense_editor: "/office/expenses",
         };
         const destination = ROLE_DASHBOARDS[role] || "/dashboard";
         setLocation(destination);

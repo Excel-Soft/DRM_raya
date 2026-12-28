@@ -275,6 +275,7 @@ const ROLE_DISPLAY_LABELS: Record<string, string> = {
   [ROLES.LEAD_EXECUTIVE]: "Lead Executive",
   [ROLES.MARKETING_MANAGER]: "Marketing Manager",
   [ROLES.COMPLAINT_MANAGER]: "Complaint Manager",
+  [ROLES.EXPENSE_EDITOR]: "Expense Editor",
 };
 
 export function formatRoleLabel(role: string | undefined | null): string {

@@ -249,6 +249,7 @@ export function TopBar({
                   { key: "lead_executive", label: "Lead Executive" },
                   { key: "marketing_manager", label: "Marketing Manager" },
                   { key: "complaint_manager", label: "Complaint Manager" },
+                  { key: "expense_editor", label: "Expense Editor" },
                 ];
 
                 const effectiveManageableRoles = manageableRoles.length > 0 ? manageableRoles : (isAdminBysessionStorage || isImpersonating ? DEFAULT_MANAGEABLE_ROLES : []);

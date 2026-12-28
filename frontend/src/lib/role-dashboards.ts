@@ -37,7 +37,12 @@ export const ROLE_HOME_PATH: Record<string, string> = {
   ai_assistant_manager: "/dashboard/ai-assistant-manager",
   ai_executive: "/dashboard/ai-executive",
   complaint_manager: "/dashboard/complaint-manager",
+  // Only page of this role; also an admin page, so it is not a "role home" (see below).
+  expense_editor: "/office/expenses",
 };
+
+/** Homes that are ordinary pages other roles use too: never redirect away from them. */
+const SHARED_HOME_PATHS = new Set(["/office/expenses"]);
 
 /**
  * Exact paths of the real dashboard pages — where each role's sidebar
@@ -101,7 +106,7 @@ export function isOnRoleHomeDashboard(location: string, homePath: string): boole
 
 export function findMismatchedRoleHome(location: string, activeRoleHome: string): string | null {
   for (const path of Object.values(ROLE_HOME_PATH)) {
-    if (path === activeRoleHome) continue;
+    if (path === activeRoleHome || SHARED_HOME_PATHS.has(path)) continue;
     if (isOnRoleHomeDashboard(location, path)) {
       return activeRoleHome;
     }

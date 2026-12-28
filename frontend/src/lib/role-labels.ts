@@ -29,6 +29,7 @@ const ROLE_LABELS: Record<string, string> = {
   lead_executive: "Lead Executive",
   marketing_manager: "Marketing Manager",
   complaint_manager: "Complaint Manager",
+  expense_editor: "Expense Editor",
 };
 
 function normalizeRoleKey(role: string): string {

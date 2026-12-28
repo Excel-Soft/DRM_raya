@@ -68,6 +68,7 @@ const ROLE_DASHBOARDS: Record<string, string> = {
     ai_assistant_manager: "/dashboard/ai-assistant-manager",
     ai_executive: "/dashboard/ai-executive",
     complaint_manager: "/dashboard/complaint-manager",
+    expense_editor: "/office/expenses",
 };
 
 interface RouteProtectionState {
