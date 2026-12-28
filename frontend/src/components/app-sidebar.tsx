@@ -490,7 +490,13 @@ export function AppSidebar() {
   // For menu visibility, we now respect the DRM settings for everyone.
   // We keep isRealAdmin for other non-sidebar safety checks if needed,
   // but for the menu itself, we will use hasAccess.
-  const isRealAdmin = !isImpersonating && (isAdminByJwt || isAdminByStorage);
+  // Only the role chosen in the ROLE switcher counts (2026-12-28): a user who also holds
+  // admin but switched to e.g. Marketing Manager sees only Marketing Manager's menus.
+  // All assigned roles count only when no role is selected.
+  const activeRoleKeyForMenu = canonicalRoleKey(userRoleName || "");
+  const isRealAdmin = !isImpersonating && (
+    userRoleName ? adminKeys.includes(activeRoleKeyForMenu) : (isAdminByJwt || isAdminByStorage)
+  );
 
   // Role dashboards map for dynamic sidebar link
   const ROLE_SIDEBAR_DASHBOARDS: Record<string, string> = {
@@ -548,13 +554,10 @@ export function AppSidebar() {
     .filter(Boolean)
     .map((r: string) => canonicalRoleKey(String(r)));
     return items.filter(subItem => {
-      const currentUserRoles = Array.from(
-        new Set([
-          ...(userRoleName ? [canonicalRoleKey(userRoleName)] : []),
-          ...rolesToUse.map((r) => canonicalRoleKey(r)),
-          ...jwtRoleKeys,
-        ]),
-      );
+      // The active role alone when one is selected (see isRealAdmin above).
+      const currentUserRoles = userRoleName
+        ? [canonicalRoleKey(userRoleName)]
+        : Array.from(new Set([...rolesToUse.map((r) => canonicalRoleKey(r)), ...jwtRoleKeys]));
       const isAdminTier = currentUserRoles.some((r) =>
         ["admin", "super_admin", "administrator", "adm"].includes(r),
       );
