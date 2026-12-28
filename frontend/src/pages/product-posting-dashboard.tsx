@@ -1075,7 +1075,7 @@ export default function ProductPostingDashboard() {
             { label: "Delay Projects", value: (h.delayProjects || 0).toString(), icon: AlertCircle, color: "#ef4444", href: "/pms/status" },
             { label: "K Kwa", value: target.kwa || "0", icon: TrendingUp, color: "#64748b", href: "/sales/performance-evaluation" },
             { label: "Target", value: target.priceTarget || "$0", icon: Target, color: "#6366f1", href: "/sales/performance-evaluation" },
-            { label: "Leave Application", value: (h.leaveApplication || 0).toString(), icon: Users, color: "#a855f7", href: "/hr/leave" },
+            { label: "Leave Application", value: (h.leaveApplication || 0).toString(), icon: Users, color: "#a855f7", href: "/hr/leave-request" },
         ];
     }, [hodImportantStats, targetsData]);
 

@@ -2,6 +2,8 @@ import { useState, useEffect } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useLocation } from "wouter";
 import { queryClient, apiRequest } from "@/lib/queryClient";
+import { RemoteApplicationPanel } from "@/components/remote-application-panel";
+import { TeamLeavesPanel, type TeamLeave } from "@/components/team-leaves-panel";
 import { useToast } from "@/hooks/use-toast";
 import { useScreenContext } from "@/contexts/screen-context";
 import { useForm } from "react-hook-form";
@@ -63,6 +65,7 @@ import {
   User,
   Check,
   ChevronsUpDown,
+  Users,
 } from "lucide-react";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { cn } from "@/lib/utils";
@@ -118,20 +121,27 @@ type LeaveFormValues = z.infer<typeof leaveFormSchema>;
 export default function LeaveRequestPage() {
   const { toast } = useToast();
   const { updateVisibleData } = useScreenContext();
-  const [activeTab, setActiveTab] = useState("new");
+  // Admin / HOD / Account Manager see everyone's leaves, other managers their team's
+  // (server-scoped GET /api/admin/leaves). Shown first, before the own-request form. (2026-12-28)
+  const roleKeyForLeaves = (typeof window !== "undefined" ? sessionStorage.getItem("userRole") || "" : "")
+    .toLowerCase().replace(/[\s-]+/g, "_");
+  const leavesSeeAll = ["admin", "super_admin", "hod", "super_hod", "account_manager"].includes(roleKeyForLeaves);
+  const canSeeTeamLeaves = leavesSeeAll || (/manager|hod|admin/.test(roleKeyForLeaves) && !/executive/.test(roleKeyForLeaves));
+  const [activeTab, setActiveTab] = useState(canSeeTeamLeaves ? "team" : "new");
+  const { data: teamLeaves, isLoading: loadingTeamLeaves } = useQuery<TeamLeave[]>({
+    queryKey: ["/api/admin/leaves"],
+    enabled: canSeeTeamLeaves,
+  });
+  // Leave | Remote Application (2026-12-28). ?tab=remote opens the remote tab (notifications link there).
+  const [section, setSection] = useState<"leave" | "remote">(() =>
+    typeof window !== "undefined" && new URLSearchParams(window.location.search).get("tab") === "remote" ? "remote" : "leave",
+  );
   const [, setLocation] = useLocation();
 
+  // (Software Manager used to be sent to its own dashboard leave table here; every role now uses
+  // this page: team leaves, Remote tab and pagination.)
   const userRoleRaw = typeof window !== "undefined" ? sessionStorage.getItem("userRole") : null;
   const activeRoleKey = (userRoleRaw || "").toLowerCase().replace(/\s+/g, "_");
-  const isSoftwareManager = activeRoleKey === "software_manager";
-
-  useEffect(() => {
-    if (isSoftwareManager) {
-      setLocation("/dashboard/software-manager?view=leave-application");
-    }
-  }, [isSoftwareManager, setLocation]);
-
-  if (isSoftwareManager) return null;
 
   useEffect(() => {
     updateVisibleData({
@@ -270,13 +280,28 @@ export default function LeaveRequestPage() {
       <div className="max-w-full mx-auto space-y-6">
         <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
           <div>
-            <h1 className="text-2xl font-bold" data-testid="text-page-title">Leave Request</h1>
+            <h1 className="text-2xl font-bold" data-testid="text-page-title">
+              {section === "remote" ? "Remote Application" : "Leave Request"}
+            </h1>
             <p className="text-sm text-muted-foreground mt-1">
-              Submit leave requests and track your request history
+              {section === "remote"
+                ? "Apply for a day you worked remotely; once your manager approves, it counts as Present"
+                : "Submit leave requests and track your request history"}
             </p>
           </div>
         </div>
 
+        <Tabs value={section} onValueChange={(v) => setSection(v as "leave" | "remote")}>
+          <TabsList className="grid w-full grid-cols-2 lg:w-[400px]">
+            <TabsTrigger value="leave">Leave</TabsTrigger>
+            <TabsTrigger value="remote">Remote Application</TabsTrigger>
+          </TabsList>
+        </Tabs>
+
+        {section === "remote" ? (
+          <RemoteApplicationPanel />
+        ) : (
+        <>
         <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
           {loadingStats ? (
             Array.from({ length: 4 }).map((_, i) => (
@@ -341,7 +366,13 @@ export default function LeaveRequestPage() {
         </div>
 
         <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-4">
-          <TabsList className="grid w-full grid-cols-2 lg:w-[400px]">
+          <TabsList className={`grid w-full ${canSeeTeamLeaves ? "grid-cols-3 lg:w-[600px]" : "grid-cols-2 lg:w-[400px]"}`}>
+            {canSeeTeamLeaves ? (
+              <TabsTrigger value="team" data-testid="tab-team-requests">
+                <Users className="h-4 w-4 mr-2" />
+                {leavesSeeAll ? "All Requests" : "Team Requests"}
+              </TabsTrigger>
+            ) : null}
             <TabsTrigger value="new" data-testid="tab-new-request">
               <Plus className="h-4 w-4 mr-2" />
               New Request
@@ -351,6 +382,12 @@ export default function LeaveRequestPage() {
               Request History
             </TabsTrigger>
           </TabsList>
+
+          {canSeeTeamLeaves ? (
+            <TabsContent value="team" className="space-y-4">
+              <TeamLeavesPanel data={teamLeaves} isLoading={loadingTeamLeaves} seesAll={leavesSeeAll} />
+            </TabsContent>
+          ) : null}
 
           <TabsContent value="new" className="space-y-4">
             <Card>
@@ -677,6 +714,8 @@ export default function LeaveRequestPage() {
             </Card>
           </TabsContent>
         </Tabs>
+        </>
+        )}
       </div>
     </main>
   );

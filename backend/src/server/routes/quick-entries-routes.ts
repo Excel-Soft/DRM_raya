@@ -5,6 +5,7 @@ import { normalizeRole, isManagerialRole } from "../utils/role-utils";
 import { safePage, safePageSize } from "../utils/sql-safety";
 import { changeTaskStatus } from "./services/pms-transition.service";
 import { notifyFromSql, notifyUserIds } from "../utils/action-notify";
+import { canDecideLeave } from "../utils/leave-team-scope";
 
 function shortLog(method: string, path: string, status: number, ms: number) {
   console.log(`[${new Date().toISOString()}] ${method} ${path} -> ${status} (${ms}ms)`);
@@ -142,6 +143,9 @@ export function registerQuickEntriesRoutes(app: Express) {
   app.patch("/api/leaves/:id/approve", requireRoles(["manager", "hod", "admin"]), async (req, res) => {
     const start = Date.now();
     try {
+      if (!(await canDecideLeave(req, req.params.id))) {
+        return res.status(403).json({ success: false, message: "You can approve only your team members' leaves." });
+      }
       await pool.query(
         // columns are approved_by_user_id / approved_at (approved_by did not exist -> this route 500'd)
         `update drm.leave_requests set status='Approved', approved_by_user_id = $2, approved_at = now(), updated_at = now() where id = $1`,
@@ -163,6 +167,9 @@ export function registerQuickEntriesRoutes(app: Express) {
   app.patch("/api/leaves/:id/reject", requireRoles(["manager", "hod", "admin"]), async (req, res) => {
     const start = Date.now();
     try {
+      if (!(await canDecideLeave(req, req.params.id))) {
+        return res.status(403).json({ success: false, message: "You can reject only your team members' leaves." });
+      }
       const reason = (req.body?.reason as string) ?? null;
       await pool.query(
         // columns are approved_by_user_id / rejection_reason (approved_by / reason did not exist -> this route 500'd)

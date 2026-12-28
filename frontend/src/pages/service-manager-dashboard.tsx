@@ -1,3 +1,4 @@
+import { Redirect } from "wouter";
 import { useEffect, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Loader2, Users, Tag, Target, ArrowRightLeft, ChevronRight, ChevronLeft, Briefcase } from "lucide-react";
@@ -252,18 +253,8 @@ export default function ServiceManagerDashboard() {
     }
 
     if (activeView === "leave-application") {
-        return (
-            <div className="bg-slate-50/50 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-slate-100 via-slate-50 to-emerald-50/20 dark:bg-none dark:bg-zinc-950 font-sans">
-                <div className="pt-6 px-6 pb-2">
-                    <button onClick={() => setActiveView("dashboard")} className="text-slate-400 hover:bg-clip-text text-transparent bg-gradient-to-r from-emerald-600 to-teal-500 flex items-center gap-1 text-[13px] font-bold transition-colors">
-                        <ChevronLeft className="h-4 w-4" /> Back to Dashboard
-                    </button>
-                </div>
-                <div className="-mt-4">
-                    <ServiceLeaveApplication />
-                </div>
-            </div>
-        );
+      // Leave requests (team scope, Remote, pagination) live on the shared Leave Request page.
+      return <Redirect to="/hr/leave-request" />;
     }
 
     if (activeView === "loan-application") {

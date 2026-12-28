@@ -39,6 +39,9 @@ import { registerFollowupUnlockRoutes } from "./routes/followup-unlock-routes";
 import { registerAccountSecurityRoutes } from "./routes/account-security-routes";
 import { registerStage3ReportsRoutes } from "./routes/stage3-reports-routes";
 import { registerLeaveRoutes } from "./routes/leave-routes";
+import { registerRemoteApplicationRoutes } from "./routes/remote-application-routes";
+import { registerLateAdjustmentRoutes } from "./routes/late-adjustment-routes";
+import { registerAttendanceProcessRoutes } from "./routes/attendance-process-routes";
 import { registerOvertimeRoutes } from "./routes/overtime-routes";
 import { registerLoanRoutes } from "./routes/loan-routes";
 import { registerReportsRoutes } from "./routes/reports-routes";
@@ -455,6 +458,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // Leave routes (protected)
   registerLeaveRoutes(app);
+  registerRemoteApplicationRoutes(app);
+  registerLateAdjustmentRoutes(app);
+  registerAttendanceProcessRoutes(app);
 
   // Overtime routes (protected)
   registerOvertimeRoutes(app);

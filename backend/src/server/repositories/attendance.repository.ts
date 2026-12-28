@@ -212,7 +212,11 @@ export class AttendanceRepository {
 
     const recordedDates = new Set(records.map(r => r.date.toDateString()));
     const currentDate = new Date(startDate);
+    // A missing day is absent only once it is over (today and later are not processed yet).
+    const todayPk = new Date(Date.now() + 5 * 3600_000).toISOString().slice(0, 10);
     while (currentDate <= endDate) {
+      const curYmd = `${currentDate.getFullYear()}-${String(currentDate.getMonth() + 1).padStart(2, "0")}-${String(currentDate.getDate()).padStart(2, "0")}`;
+      if (curYmd >= todayPk) break;
       if (!recordedDates.has(currentDate.toDateString())) {
         const dayOfWeek = currentDate.getDay();
         if (dayOfWeek !== 0) {

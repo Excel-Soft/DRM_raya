@@ -53,6 +53,8 @@ function mapLateAbsentToStatus(lateAbsent: string | null | undefined, timeIn: st
   if (lower === "true" || lower === "absent" || (!timeIn && la === "")) {
     return "Absent";
   }
+  // "0:0" is on time (was counted as Late in the monthly totals).
+  if (/^\s*0+\s*:\s*0+\s*$/.test(la)) return "Present";
   if (la.includes(":")) return "Late";
   if (timeIn) return "Present";
   return "Absent";
@@ -124,7 +126,20 @@ export async function getLegacyDailyRecords(
     [legacyUserId, startDate, endDate],
   );
 
-  return res.rows.map(mapLegacyAttendanceRow);
+  // Days saved by the daily attendance processing and in-app edits count too (they are what the
+  // Daily Details / Attendance Report show); an old-DRM day is replaced only by an edit or by a
+  // processed row of the same date.
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const ymd = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const marked = await loadEditedDrmRows([modernUserId], ymd(startDate), ymd(endDate));
+  const byDate = new Map<string, LegacyDailyRecord>();
+  for (const r of res.rows.map(mapLegacyAttendanceRow)) if (!byDate.has(r.dateText)) byDate.set(r.dateText, r);
+  for (const e of Array.from(marked.values())) {
+    byDate.set(e.date, mapLegacyAttendanceRow({
+      id: e.attendanceId, date: e.date, timeIn: e.text.timeIn, timeOut: e.text.timeOut, late_absent: e.text.lateAbsent,
+    }));
+  }
+  return Array.from(byDate.values()).sort((a, b) => (a.dateText < b.dateText ? 1 : -1));
 }
 
 export async function getLegacyDailyRecordsPaginated(
@@ -303,7 +318,11 @@ function summarizeDaily(
 
   const recorded = new Set(records.map((r) => r.date.toDateString()));
   const cur = new Date(startDate);
+  // A missing day is absent only once it is over (today and later are not processed yet).
+  const todayPk = new Date(Date.now() + 5 * 3600_000).toISOString().slice(0, 10);
   while (cur <= endDate) {
+    const curYmd = `${cur.getFullYear()}-${String(cur.getMonth() + 1).padStart(2, "0")}-${String(cur.getDate()).padStart(2, "0")}`;
+    if (curYmd >= todayPk) break;
     if (cur.getDay() !== 0 && !recorded.has(cur.toDateString())) {
       summary.absent++;
     }
@@ -358,7 +377,11 @@ export async function resolveProfileUserIds(modernUserId: string): Promise<{ id:
        FROM drm.users u
       WHERE u.id = (SELECT id FROM me)
          OR ((SELECT att FROM me) IS NOT NULL AND (SELECT att FROM me) NOT IN ('0', '-')
-             AND btrim(u.attendance_id) = (SELECT att FROM me))
+             AND btrim(u.attendance_id) = (SELECT att FROM me)
+             -- child profiles: active only (not disabled / role "deactive" 54)
+             AND u.is_active
+             AND NOT ('deactive' = ANY(coalesce(u.roles, '{}')))
+             AND NOT (string_to_array(lower(regexp_replace(coalesce(u.role_id, ''), '\\s', '', 'g')), ',') && ARRAY['54', 'deactive']))
       ORDER BY (u.id = (SELECT id FROM me)) DESC, u.created_at`,
     [modernUserId],
   );
@@ -680,8 +703,10 @@ function legacyViewRow(row: any, genderMode: boolean): OldAttendanceViewRow {
 // Any drm.attendance row whose notes contain OLD_VIEW_EDIT_MARKER replaces the
 // old row of that user/date in this view (cutting and totals recomputed).
 export const OLD_VIEW_EDIT_MARKER = "old_view_edit";
+/** Rows written by the daily attendance processing (services/attendance-engine.service.ts). */
+export const ATT_ENGINE_MARKER = "att_engine";
 
-export type DrmOldText = { timeIn: string; timeOut: string; lateAbsent: string; edited: boolean };
+export type DrmOldText = { timeIn: string; timeOut: string; lateAbsent: string; edited: boolean; processed?: boolean };
 
 /** Old-page texts of a drm.attendance row (marker / import JSON / copied-row notes). */
 export function drmRowOldText(r: {
@@ -693,6 +718,7 @@ export function drmRowOldText(r: {
 }): DrmOldText {
   const raw = r.notes == null ? "" : String(r.notes);
   const edited = raw.includes(OLD_VIEW_EDIT_MARKER);
+  const processed = raw.includes(ATT_ENGINE_MARKER);
   let json: any = null;
   if (raw.trim().startsWith("{")) {
     try { json = JSON.parse(raw); } catch { json = null; }
@@ -725,12 +751,16 @@ export function drmRowOldText(r: {
     timeOut: kv("time_out") ?? hm(r.check_out_hm),
     lateAbsent: late,
     edited,
+    processed,
   };
 }
 
 type EditedDrmRow = { attendanceId: string; date: string; text: DrmOldText };
 
-/** In-app corrected rows (marker in notes) per `${modernUserId}|${YYYY-MM-DD}`. */
+/**
+ * In-app corrected rows (marker in notes) and rows of the daily attendance processing, per
+ * `${modernUserId}|${YYYY-MM-DD}`. A manual edit wins over a processed row of the same day.
+ */
 async function loadEditedDrmRows(
   modernUserIds: string[],
   startDate: string | null,
@@ -751,9 +781,9 @@ async function loadEditedDrmRows(
             to_char(a.check_in, 'HH24:MI') AS check_in_hm, to_char(a.check_out, 'HH24:MI') AS check_out_hm
        FROM drm.attendance a
       WHERE a.user_id = ANY($1::uuid[])
-        AND a.notes LIKE '%${OLD_VIEW_EDIT_MARKER}%'
+        AND (a.notes LIKE '%${OLD_VIEW_EDIT_MARKER}%' OR a.notes LIKE '%${ATT_ENGINE_MARKER}=%')
         ${where}
-      ORDER BY a.updated_at, a.id`,
+      ORDER BY (a.notes LIKE '%${OLD_VIEW_EDIT_MARKER}%'), a.updated_at, a.id`,
     params,
   );
   for (const r of res.rows) {
@@ -774,7 +804,7 @@ function applyEditedRow(row: OldAttendanceViewRow, e: EditedDrmRow, genderMode: 
   row.isLate = status === "Late";
   row.lateMinutes = oldLateMinutes(late);
   row.attendanceId = e.attendanceId;
-  row.edited = true;
+  row.edited = e.text.edited;
   Object.assign(row, cuttingFor(row.netSalary, genderMode ? 0 : oldLateMinutes(late)));
 }
 

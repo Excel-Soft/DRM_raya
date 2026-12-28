@@ -25,6 +25,11 @@ import { useToast } from "@/hooks/use-toast";
 import { RoleGroupedUserSelect } from "@/components/role-grouped-user-select";
 import { TableRowsSkeleton } from "@/components/skeletons";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { AttendanceProcessDialog } from "@/components/attendance-process-dialog";
+import { normalizeRole } from "@/lib/role-utils";
+
+// Daily processing: backend /api/attendance-process/* allows the same roles.
+const PROCESS_ROLES = ["admin", "super_admin", "account_manager"];
 
 // Old DRM "Raw Attendance": one row per biometric machine punch.
 type RawRow = {
@@ -129,6 +134,8 @@ export default function ReportsRawAttendance() {
     view: "people",
   }));
   const [person, setPerson] = useState<RawRow | null>(null);
+  const [processOpen, setProcessOpen] = useState(false);
+  const canProcess = PROCESS_ROLES.includes(normalizeRole(sessionStorage.getItem("userRole") || ""));
 
   // Employee filter: same user list the other report pages use.
   const usersQuery = useQuery<UserListItem[]>({
@@ -194,6 +201,12 @@ export default function ReportsRawAttendance() {
       <div className="p-4 max-w-[1600px] mx-auto space-y-4">
         <div className="flex items-center justify-between">
           <h1 className="text-[17px] font-bold text-[#555] dark:text-zinc-300 uppercase">Raw Attendance Report</h1>
+          <div className="flex items-center gap-2">
+          {canProcess && (
+            <Button onClick={() => setProcessOpen(true)} className="h-8 px-4 bg-emerald-600 hover:bg-emerald-700 text-white text-xs rounded-sm">
+              Process Attendance
+            </Button>
+          )}
           <Button
             onClick={exportCsv}
             disabled={exporting || reportQuery.isLoading}
@@ -201,7 +214,9 @@ export default function ReportsRawAttendance() {
           >
             {exporting ? "Exporting…" : "Export CSV"}
           </Button>
+          </div>
         </div>
+        {canProcess && <AttendanceProcessDialog open={processOpen} onOpenChange={setProcessOpen} />}
 
         <Card className="border-none shadow-sm bg-white dark:bg-zinc-900 rounded-sm">
           <CardContent className="p-4 space-y-4">

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { Link } from "wouter";
 import { CalendarIcon, Search, Loader2, LogIn, LogOut, CheckCircle2, PartyPopper } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -18,6 +18,55 @@ import {
 
 import { isManagerialRole } from "@/lib/role-utils";
 import { RoleGroupedUserSelect } from "@/components/role-grouped-user-select";
+import { TableRowsSkeleton } from "@/components/skeletons";
+
+const hmText = (min: number) => `${Math.floor((min || 0) / 60)}:${String((min || 0) % 60).padStart(2, "0")}`;
+const rs = (n: number | null | undefined) => `Rs ${Math.round(Number(n) || 0).toLocaleString()}`;
+
+/** Monthly Details: how the month's late / leaves become salary cutting (same formula as Salary Create). */
+function MonthCalcLine({ c }: { c: any }) {
+  if (!c) return null;
+  if (!c.monthProcessed) {
+    return <span className="text-slate-400">This month's attendance is not processed yet — totals and salary cutting appear after processing.</span>;
+  }
+  const sal = c.salary;
+  const parts: string[] = [];
+  parts.push(`Late total ${hmText(c.lateTotalMin)} (${c.lateTotalMin} min)`);
+  if (!sal) {
+    parts.push(`Leaves ${c.leaves}`);
+    return (
+      <span>
+        {parts.join(" · ")} · <span className="text-slate-400">No salary on this profile (salary distribution / child account), so no cutting here.</span>
+      </span>
+    );
+  }
+  const lateLine =
+    `${c.lateTotalMin} min − ${sal.relaxationMin} relaxation` +
+    (sal.lateWithoutInformMin ? ` + ${sal.lateWithoutInformMin} late without inform` : "") +
+    ` = ${Math.max(0, sal.cuttingMin)} min × Rs ${sal.perMinute}/min`;
+  const lateCutNote = c.leaves <= 1 && sal.cuttingMin > 0
+    ? " → Rs 0 (old rule: late is cut only when leaves are more than 1)"
+    : ` → ${rs(sal.lateCutRs)}`;
+  return (
+    <div className="space-y-0.5">
+      <div>
+        <b>Salary</b> {rs(sal.netSalary)} · per day {rs(sal.perDay)} (÷30) · per minute Rs {sal.perMinute} (÷30÷8÷60)
+      </div>
+      <div><b>Late cutting:</b> {lateLine}{lateCutNote}</div>
+      <div>
+        <b>Leaves:</b> {c.leaves} (absent days) − {sal.paidLeave} paid = {sal.unpaidLeave} unpaid × {rs(sal.perDay)} → {rs(sal.leaveCutRs)}
+      </div>
+      <div>
+        <b>Total cutting</b> {rs(sal.totalCutting)} · <b>Salary after cutting</b> {rs(sal.salaryAfterCutting)}
+        {c.isSales && (
+          sal.commission
+            ? <> · <b>Commission</b> {rs(sal.commission.total)} (VAS {rs(sal.commission.vas)}, 5% {rs(sal.commission.bonus5)}, Alibaba {rs(sal.commission.alibaba)}, Project {rs(sal.commission.project)}, PPP {rs(sal.commission.ppp)}, Posting {rs(sal.commission.posting)})</>
+            : <> · <b>Commission</b> <span className="text-slate-400">added at Salary Create</span></>
+        )}
+      </div>
+    </div>
+  );
+}
 
 const SELF_ATTENDANCE_VALUE = "__self__";
 
@@ -508,22 +557,25 @@ export default function AttendanceManagement() {
                   <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Total Days</th>
                   <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Working Days</th>
                   <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Present</th>
-                  <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Late</th>
+                  <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Late Days</th>
+                  <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Late Time</th>
                   <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Half Day</th>
                   <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Leave</th>
                   <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Absent</th>
+                  <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Cutting</th>
                 </tr>
               </thead>
               <tbody>
                 {isLoadingSummary ? (
-                   <tr><td colSpan={8} className="py-10 text-center"><Loader2 className="h-6 w-6 animate-spin mx-auto text-slate-300" /></td></tr>
+                   <TableRowsSkeleton rows={4} cols={10} />
                 ) : isErrorSummary ? (
-                  <tr><td colSpan={8} className="py-10 text-center text-red-500">{(errorSummary as Error)?.message || "Failed to load summary."}</td></tr>
+                  <tr><td colSpan={10} className="py-10 text-center text-red-500">{(errorSummary as Error)?.message || "Failed to load summary."}</td></tr>
                 ) : summary.length === 0 ? (
-                  <tr><td colSpan={8} className="py-10 text-center text-slate-400">No summary found.</td></tr>
+                  <tr><td colSpan={10} className="py-10 text-center text-slate-400">No summary found.</td></tr>
                 ) : (
                   summary.map((s: any, idx: number) => (
-                    <tr key={idx} className="border-b border-slate-50 hover:bg-slate-50/50 dark:hover:bg-zinc-800 transition-colors bg-slate-50/30 dark:bg-zinc-900 dark:border-zinc-800">
+                    <Fragment key={idx}>
+                    <tr className="border-b border-slate-50 hover:bg-slate-50/50 dark:hover:bg-zinc-800 transition-colors bg-slate-50/30 dark:bg-zinc-900 dark:border-zinc-800">
                       <td className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">
                         {s.userName || displayUserName}
                         {s.isMainProfile === false && (
@@ -534,10 +586,20 @@ export default function AttendanceManagement() {
                       <td className="py-4 px-3 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{s.workingDays ?? 0}</td>
                       <td className="py-4 px-3 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{s.present ?? 0}</td>
                       <td className="py-4 px-3 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{s.late ?? 0}</td>
+                      <td className="py-4 px-3 text-[13px] font-semibold text-[#1e3a5f] dark:text-zinc-100">{s.calc ? hmText(s.calc.lateTotalMin) : "—"}</td>
                       <td className="py-4 px-3 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{s.halfDay ?? 0}</td>
                       <td className="py-4 px-3 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{s.leave ?? 0}</td>
                       <td className="py-4 px-3 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{s.absent ?? 0}</td>
+                      <td className="py-4 px-3 text-[13px] font-semibold text-red-600">{s.calc?.salary ? rs(s.calc.salary.totalCutting) : "—"}</td>
                     </tr>
+                    {s.calc && (
+                      <tr className="border-b border-slate-100 dark:border-zinc-800">
+                        <td colSpan={10} className="px-3 pb-3 pt-0 text-[12px] text-slate-600 dark:text-zinc-400">
+                          <MonthCalcLine c={s.calc} />
+                        </td>
+                      </tr>
+                    )}
+                    </Fragment>
                   ))
                 )}
               </tbody>

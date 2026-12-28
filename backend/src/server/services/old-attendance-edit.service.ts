@@ -142,6 +142,12 @@ export async function computeOldMonth(
 
   const lates: string[] = [];
   const marked = new Map<string, string>();
+  // Manual edits and processed rows (daily attendance processing) count for their dates;
+  // an edit wins over a processed row of the same date.
+  for (const r of drm) {
+    const t = drmRowOldText(r);
+    if (t.processed && !t.edited && !marked.has(r.d)) marked.set(r.d, t.lateAbsent);
+  }
   for (const r of drm) {
     const t = drmRowOldText(r);
     if (t.edited) marked.set(r.d, t.lateAbsent);
@@ -211,6 +217,18 @@ async function upsertMonth(
     historyBefore,
     after: { late_hour: lateHour, late_min: lateMin, half_leave: 0, leaves: totals.leaves },
   };
+}
+
+/** Recalculate one month's totals into drm.attendance_month(_history) (daily attendance processing). */
+export async function recalcOldMonth(
+  client: PoolClient,
+  modernUserId: string,
+  legacyUserId: string | null,
+  year: number,
+  month: number,
+): Promise<void> {
+  const totals = await computeOldMonth(client, modernUserId, legacyUserId, year, month);
+  await upsertMonth(client, modernUserId, year, month, totals);
 }
 
 export type OldViewSaveResult = {
