@@ -153,8 +153,11 @@ export class LoanRepository {
     if (amount <= 0) {
       throw new Error("Amount must be greater than zero");
     }
-    if (installmentAmount <= 0) {
-      throw new Error("Installment amount must be greater than zero");
+    // 0 is allowed, as in the old DRM: no monthly salary deduction (payroll skips
+    // instalment 0); the loan is repaid by hand via pay-installment / complete,
+    // e.g. "adjust with commission". Only negative / non-numeric is refused.
+    if (!Number.isFinite(installmentAmount) || installmentAmount < 0) {
+      throw new Error("Installment amount cannot be negative");
     }
     if (installmentAmount > amount) {
       throw new Error("Installment amount cannot exceed total amount");

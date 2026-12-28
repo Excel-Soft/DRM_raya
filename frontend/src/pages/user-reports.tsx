@@ -2876,7 +2876,7 @@ function LoanReportTable({
             </div>
             <div className="space-y-1.5 md:col-span-1">
               <Label className="text-xs font-semibold text-slate-600 dark:text-zinc-400">Instalment:</Label>
-              <Input name="installmentAmount" type="number" step="0.01" required placeholder="Instalment" className="bg-white dark:bg-zinc-900 dark:text-zinc-100 border-slate-200 dark:border-zinc-700 h-9 text-xs" />
+              <Input name="installmentAmount" type="number" min="0" step="0.01" required placeholder="Instalment (0 = no salary deduction)" className="bg-white dark:bg-zinc-900 dark:text-zinc-100 border-slate-200 dark:border-zinc-700 h-9 text-xs" />
             </div>
             <div className="space-y-1.5 md:col-span-2">
               <Label className="text-xs font-semibold text-slate-600 dark:text-zinc-400">Detail</Label>
