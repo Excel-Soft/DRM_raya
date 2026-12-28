@@ -75,12 +75,19 @@ export default function SalesExecutiveDashboard() {
   const [activeFollowGrade, setActiveFollowGrade] = useState<string>("All");
   const [followData, setFollowData] = useState<any[]>([]);
 
-  const { data: followupsRes } = useQuery({ queryKey: ["/api/dashboard/followups?pageSize=50"] });
+  const [followSearch, setFollowSearch] = useState<string>("");
+  const [followPageSize, setFollowPageSize] = useState<number>(10);
+  // Date range goes to the server (was: latest 50 only, filtered in the browser).
+  const followQs = new URLSearchParams({ pageSize: "500" });
+  if (appliedStartDate) followQs.set("dateFrom", appliedStartDate);
+  if (appliedEndDate) followQs.set("dateTo", appliedEndDate);
+  const { data: followupsRes } = useQuery({ queryKey: [`/api/dashboard/followups?${followQs.toString()}`] });
   const followupsData = (followupsRes as any)?.data?.items || [];
 
   const handleFollowFilter = () => {
     setAppliedStartDate(followStartDate);
     setAppliedEndDate(followEndDate);
+    setFollowPage(1);
   };
 
   // Calculate counts for each service category
@@ -149,6 +156,12 @@ export default function SalesExecutiveDashboard() {
               match = false;
           }
       }
+      if (match && followSearch.trim()) {
+          const q = followSearch.trim().toLowerCase();
+          const hay = [row.company, row.serviceType, row.subserviceName, row.grade, row.purpose, row.method, row.notes, row.salesPerson]
+              .map((v: any) => String(v ?? "")).join(" ").toLowerCase();
+          if (!hay.includes(q)) match = false;
+      }
       return match;
   }).map((row: any, index: number) => ({
       id: index + 1,
@@ -166,7 +179,6 @@ export default function SalesExecutiveDashboard() {
   }));
 
   const [followPage, setFollowPage] = useState<number>(1);
-  const followPageSize = 10;
 
   const handleTabClick = (serviceName: string) => {
     setActiveFollowService(serviceName);
@@ -404,14 +416,14 @@ export default function SalesExecutiveDashboard() {
             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-4">
               <div className="flex items-center gap-2 text-sm text-slate-600 font-medium dark:text-zinc-300">
                 Show 
-                <select className="border border-slate-200 bg-white rounded-md px-2 py-1.5 outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 shadow-sm transition-all dark:bg-zinc-900 dark:border-zinc-700" disabled>
-                  <option value="10">10</option>
+                <select className="border border-slate-200 bg-white rounded-md px-2 py-1.5 outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 shadow-sm transition-all dark:bg-zinc-900 dark:border-zinc-700" value={followPageSize} onChange={(e) => { setFollowPageSize(Number(e.target.value)); setFollowPage(1); }}>
+                  {[10, 25, 50, 100].map((n) => <option key={n} value={n}>{n}</option>)}
                 </select> 
                 entries
               </div>
               <div className="flex items-center gap-2 text-sm text-slate-600 font-medium dark:text-zinc-300">
                 Search:
-                <input type="text" placeholder="Search entries..." className="border border-slate-200 bg-white rounded-md px-3 py-1.5 w-full sm:w-[250px] shadow-sm focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 transition-all dark:bg-zinc-900 dark:border-zinc-700" />
+                <input type="text" placeholder="Search entries..." value={followSearch} onChange={(e) => { setFollowSearch(e.target.value); setFollowPage(1); }} className="border border-slate-200 bg-white rounded-md px-3 py-1.5 w-full sm:w-[250px] shadow-sm focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 transition-all dark:bg-zinc-900 dark:border-zinc-700" />
               </div>
             </div>
 
