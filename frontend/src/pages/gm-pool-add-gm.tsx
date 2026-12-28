@@ -138,8 +138,19 @@ function matchGmPackageFromQuotationItem(
 
   const rawDetail = String(item.detail || "").trim();
   const normalized = normalizeQuotationPackageLabel(rawDetail);
+  const unitUsdForName = Number(item.unitPrice);
   if (normalized) {
-    const exact = packages.find((p) => normalizeQuotationPackageLabel(p.name) === normalized);
+    // "KAP" and "KAP-Package" both normalize to "kap" (KAP $9999, KAP-Package $10999).
+    // When several packages share the name, the quotation's unit price decides
+    // (quotation 10218: "KAP" at $10999 → KAP-Package, not KAP $9999). (2026-12-28)
+    const exactAll = packages.filter((p) => normalizeQuotationPackageLabel(p.name) === normalized);
+    if (exactAll.length > 1 && unitUsdForName > 0) {
+      const byPrice = exactAll.find(
+        (p) => (p.orderDollar ?? p.priceUsd) === unitUsdForName || p.priceUsd === unitUsdForName,
+      );
+      if (byPrice) return byPrice;
+    }
+    const exact = exactAll[0];
     if (exact) return exact;
     const byNameLen = [...packages].sort((a, b) => b.name.length - a.name.length);
     for (const pkg of byNameLen) {
@@ -668,12 +679,11 @@ export default function GmPoolAddGm() {
   // Withdrawn could never get a new GM again from this form.
   const hasActiveGmForSelectedCompany = useMemo(() => {
     if (rcRenewalFlow || isKwaGm) return false;
-    if (!companySelection.id || !data?.data) return false;
-    return data.data.some((row) => {
-      const s = (row.status || "").toLowerCase().trim();
-      return s !== "rejected" && s !== "cancelled" && s !== "withdrawn";
-    });
-  }, [companySelection.id, data?.data, rcRenewalFlow, isKwaGm]);
+    // Expired GMs do not block (NC after 1 year / Renewal within a year): use the
+    // server's expiry-aware active check (GM_ACTIVE_SQL) instead of any past row.
+    if (!companySelection.id) return false;
+    return !!gmDupCheckData?.companyExists;
+  }, [companySelection.id, gmDupCheckData?.companyExists, rcRenewalFlow, isKwaGm]);
 
   useEffect(() => {
     if (!linkedRenewalRc || !linkedCustomerId || companySelection.id) return;
