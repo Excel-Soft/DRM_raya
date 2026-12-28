@@ -3,6 +3,7 @@ import { attendanceRepository } from "../repositories/attendance.repository";
 import { legacyAttendanceRepository } from "../repositories/legacy-attendance.repository";
 import { isManagerialRole, normalizeRole } from "../utils/role-utils";
 import { pool } from "../db";
+import { computeOldSalaryPreview } from "../services/old-salary-compute.service";
 import { recordAuditLog } from "../services/activity-service";
 import {
   OldViewError,
@@ -209,6 +210,64 @@ export function registerAttendanceRoutes(app: Express) {
   });
 
   // GET /api/attendance/summary - Get monthly summary
+  /**
+   * Monthly Details "how it is calculated" for one profile and one month: the month totals
+   * (drm.attendance_month, written by the daily processing) and the same formula Salary Create
+   * uses (services/old-salary-compute.service.ts). Commission comes from that month's salary slip
+   * once one exists (it is entered at Salary Create).
+   */
+  async function monthCalc(userId: string, month: number, year: number) {
+    const am = await pool.query(
+      `SELECT leaves, half_leave, late_hour, late_min FROM drm.attendance_month
+        WHERE user_id = $1 AND month = $2 AND year = $3 LIMIT 1`,
+      [userId, month, year],
+    );
+    const roles = await pool.query(`SELECT roles FROM drm.users WHERE id = $1`, [userId]);
+    const isSales = ((roles.rows[0]?.roles as string[]) ?? []).some((r) => /sales|service_exec|lead/.test(String(r)));
+    const row = am.rows[0];
+    const lateTotalMin = row ? (Number(row.late_hour) || 0) * 60 + (Number(row.late_min) || 0) : 0;
+    const base = {
+      month, year, isSales,
+      monthProcessed: !!row,
+      leaves: row ? Number(row.leaves) || 0 : 0,
+      lateTotalMin,
+      salary: null as null | Record<string, unknown>,
+    };
+    if (!row) return base;
+    try {
+      const [it] = await computeOldSalaryPreview(month, year, { userId, includePaid: true });
+      if (it) {
+        const slip: any = it.oldSlip;
+        const commission = slip
+          ? {
+              vas: slip.vas, bonus5: slip.commission3, alibaba: slip.alibaba, project: slip.projectCommission,
+              ppp: slip.pppCommission, posting: slip.postingCommission,
+              total: [slip.vas, slip.commission3, slip.alibaba, slip.projectCommission, slip.pppCommission, slip.postingCommission]
+                .reduce((a: number, v: any) => a + (Number(v) || 0), 0),
+            }
+          : null;
+        base.salary = {
+          netSalary: it.basicSalary,
+          perDay: it.perDayRs ?? it.perDaySalary,
+          perMinute: Math.round(((it.basicSalary / 30 / 8 / 60) + Number.EPSILON) * 100) / 100,
+          relaxationMin: it.relaxationMin,
+          lateWithoutInformMin: it.lateComingWithoutInform,
+          cuttingMin: it.lateMinutes,
+          lateCutRs: it.cuttingMinRs,
+          paidLeave: it.paidLeave,
+          unpaidLeave: it.daysAbsent,
+          leaveCutRs: it.absentsRs,
+          totalCutting: it.totalCutting,
+          salaryAfterCutting: it.totalSalary,
+          commission,
+        };
+      }
+    } catch (e) {
+      console.error("[attendance/summary] salary calc", e);
+    }
+    return base;
+  }
+
   app.get("/api/attendance/summary", async (req, res) => {
     try {
       if (!req.user) {
@@ -240,23 +299,28 @@ export function registerAttendanceRoutes(app: Express) {
       const effectiveAttendanceRole = (req.user as any).activeRoleId || req.user.roleId;
       const canOverrideAttendanceUser = isManagerialRole(effectiveAttendanceRole) && effectiveAttendanceRole !== "sales_manager";
       const targetUserId = (canOverrideAttendanceUser && req.query.userId) ? (req.query.userId as string) : req.user.userId;
-      const legacySummaries = await legacyAttendanceRepository.getLegacyMonthlySummaries(
-        targetUserId,
-        startDate,
-        endDate,
-      );
       const displayName = await legacyAttendanceRepository.resolveDisplayName(targetUserId);
-
-      let summary =
-        legacySummaries[0] ??
-        (await attendanceRepository.getMonthlySummary(targetUserId, startDate, endDate));
-      if (legacySummaries.length > 0) {
-        summary = { ...legacySummaries[0], userName: displayName };
+      // Every profile of the person (main first, then child accounts with the same attendance ID).
+      const profiles = await legacyAttendanceRepository.resolveProfileUserIds(targetUserId);
+      const summaries: any[] = [];
+      // One calendar month selected (the default) → add the salary calculation per profile.
+      const oneMonth = startDate.getFullYear() === endDate.getFullYear() && startDate.getMonth() === endDate.getMonth();
+      const calcs = oneMonth
+        ? await Promise.all(profiles.map((p) => monthCalc(p.id, startDate.getMonth() + 1, startDate.getFullYear())))
+        : profiles.map(() => null);
+      for (let pi = 0; pi < profiles.length; pi++) {
+        const p = profiles[pi];
+        const name = await legacyAttendanceRepository.resolveDisplayName(p.id);
+        const legacy = await legacyAttendanceRepository.getLegacyMonthlySummaries(p.id, startDate, endDate);
+        const rows = legacy.length ? legacy : [await attendanceRepository.getMonthlySummary(p.id, startDate, endDate)];
+        const calc = calcs[pi];
+        for (const r of rows) summaries.push({ ...r, userName: name, isMainProfile: p.isMain, calc });
       }
+      const summary = summaries[0];
 
       res.json({
         summary,
-        summaries: legacySummaries.length ? legacySummaries : [summary],
+        summaries,
         userName: displayName,
         startDate: startDate.toISOString(),
         endDate: endDate.toISOString(),
@@ -301,18 +365,17 @@ export function registerAttendanceRoutes(app: Express) {
       const targetUserId = (canOverrideAttendanceUser && req.query.userId) ? (req.query.userId as string) : req.user.userId;
       
       const displayName = await legacyAttendanceRepository.resolveDisplayName(targetUserId);
-      let legacySlips = await legacyAttendanceRepository.getLegacySalarySlips(
-        targetUserId,
-        startDate,
-        endDate,
-      );
-      if (legacySlips.length === 0 && !startDateStr && !endDateStr) {
-        legacySlips = await legacyAttendanceRepository.getLegacySalarySlipsRecent(targetUserId);
-      }
+      // No dates: the whole salary history. Both: slips in the range. Either way every
+      // profile of the person (main + child accounts with the same attendance ID).
+      const legacySlips = !startDateStr && !endDateStr
+        ? await legacyAttendanceRepository.getLegacySalarySlipsRecent(targetUserId)
+        : await legacyAttendanceRepository.getLegacySalarySlips(targetUserId, startDate, endDate);
 
       if (legacySlips.length > 0) {
+        // Only the employee marks their own slips received.
+        const canMark = targetUserId === req.user.userId;
         return res.json({
-          salaryDetails: legacySlips,
+          salaryDetails: legacySlips.map((sl) => ({ ...sl, canMark })),
           userName: displayName,
           startDate: startDate.toISOString(),
           endDate: endDate.toISOString(),
@@ -353,6 +416,19 @@ export function registerAttendanceRoutes(app: Express) {
     } catch (error) {
       console.error("Error fetching salary details:", error);
       res.status(500).json({ error: "Failed to fetch salary details" });
+    }
+  });
+
+  // POST /api/attendance/salary/:slipId/received - the employee confirms an (old-DRM) salary slip was received.
+  app.post("/api/attendance/salary/:slipId/received", async (req, res) => {
+    try {
+      if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+      const result = await legacyAttendanceRepository.markSalarySlipReceived(req.user.userId, String(req.params.slipId));
+      if (result === "not_found") return res.status(404).json({ error: "Salary slip not found for your profiles." });
+      res.json({ ok: true });
+    } catch (error) {
+      console.error("Error marking salary received:", error);
+      res.status(500).json({ error: "Failed to mark salary received" });
     }
   });
 

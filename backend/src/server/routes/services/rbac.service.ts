@@ -34,6 +34,7 @@ const ROLE_LABELS: Record<string, string> = {
   [ROLES.LEAD_EXECUTIVE]: "Lead Executive",
   [ROLES.MARKETING_MANAGER]: "Marketing Manager",
   [ROLES.COMPLAINT_MANAGER]: "Complaint Manager",
+  [ROLES.EXPENSE_EDITOR]: "Expense Editor",
 };
 
 // {key, label}[] — the shape rbac-routes.ts's GET /me/navigation handler expects

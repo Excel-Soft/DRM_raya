@@ -499,7 +499,10 @@ export function registerDdManagerRoutes(app: Express) {
             let statusSql = "(t.status = 'ToDo' OR t.status = 'InProgress')";
             if (statusType === "waiting") statusSql = "false";
             if (statusType === "delay") statusSql = "t.status = 'Blocked'";
-            if (statusType === "approved") statusSql = "t.status = 'Completed'";
+            // "approved" = projects the D&D Manager approved that still wait for an executive
+            // (the project query below). Completed tasks are finished work, not this list
+            // (2026-12-24: they had filled it with ~36 done tasks).
+            if (statusType === "approved") statusSql = "false";
 
             const taskScopeSql = deptWideQueue
               ? "true"
@@ -517,9 +520,9 @@ export function registerDdManagerRoutes(app: Express) {
                 ? fetchLegacyDdPendingQueue(120)
                 : statusType === "delay"
                   ? fetchLegacyDdDelayQueue(150)
-                  : statusType === "approved"
-                    ? fetchLegacyDdApprovedQueue(120)
-                    : Promise.resolve([] as Awaited<ReturnType<typeof fetchLegacyDdPendingQueue>>);
+                  // The frozen old-DRM "approved" queue is no longer listed (2026-12-24, user): the
+                  // old DRM closed on 8 Dec and those rows were stale (back to May).
+                  : Promise.resolve([] as Awaited<ReturnType<typeof fetchLegacyDdPendingQueue>>);
 
             const tasksQuery = pool.query(
                 `

@@ -32,12 +32,16 @@ import { registerPmsPerformanceReportRoutes } from "./routes/pms-performance-rep
 import { registerPmsOverallReportRoutes } from "./routes/pms-overall-report-routes";
 import { registerDdTeamDailyReportRoutes } from "./routes/dd-team-daily-report-routes";
 import { registerAuditReportRoutes } from "./routes/audit-report-routes";
+import { registerExpenseReportRoutes } from "./routes/expense-report-routes";
 import { registerHrShiftRoutes } from "./routes/hr-shift-routes";
 import { registerItDhsInvoiceRoutes } from "./routes/it-dhs-invoice-routes";
 import { registerFollowupUnlockRoutes } from "./routes/followup-unlock-routes";
 import { registerAccountSecurityRoutes } from "./routes/account-security-routes";
 import { registerStage3ReportsRoutes } from "./routes/stage3-reports-routes";
 import { registerLeaveRoutes } from "./routes/leave-routes";
+import { registerRemoteApplicationRoutes } from "./routes/remote-application-routes";
+import { registerLateAdjustmentRoutes } from "./routes/late-adjustment-routes";
+import { registerAttendanceProcessRoutes } from "./routes/attendance-process-routes";
 import { registerOvertimeRoutes } from "./routes/overtime-routes";
 import { registerLoanRoutes } from "./routes/loan-routes";
 import { registerReportsRoutes } from "./routes/reports-routes";
@@ -104,6 +108,7 @@ import complaintManagerRoutes from "./routes/complaint-manager-routes";
 import complaintAssigneeRoutes from "./routes/complaint-assignee-routes";
 import marketingManagerRoutes from "./routes/marketing-manager-routes";
 import { registerLegacyExternalApiRoutes } from "./routes/legacy-external-api/register";
+import { registerZktPushRoutes } from "./routes/zkt-push-routes";
 
 import { registerServiceExecutiveRoutes } from "./routes/service-executive-routes";
 import { registerServiceManagerRoutes } from "./routes/service-manager-routes";
@@ -306,6 +311,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Old PHP external JSON APIs (index.php, company.php, insert_api_data.php, Serviceapis.php).
   registerLegacyExternalApiRoutes(app);
 
+  // ZKT biometric machine push (per-office token, public).
+  registerZktPushRoutes(app);
+
   // Protect all other API routes with JWT auth.
   if (process.env.MOCK_AUTH !== "true") {
     app.use("/api", authMiddleware);
@@ -442,6 +450,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   registerPmsOverallReportRoutes(app);
   registerDdTeamDailyReportRoutes(app);
   registerAuditReportRoutes(app);
+  registerExpenseReportRoutes(app);
   registerHrShiftRoutes(app);
   registerItDhsInvoiceRoutes(app);
   registerFollowupUnlockRoutes(app);
@@ -449,6 +458,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // Leave routes (protected)
   registerLeaveRoutes(app);
+  registerRemoteApplicationRoutes(app);
+  registerLateAdjustmentRoutes(app);
+  registerAttendanceProcessRoutes(app);
 
   // Overtime routes (protected)
   registerOvertimeRoutes(app);

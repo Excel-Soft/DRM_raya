@@ -53,6 +53,8 @@ function mapLateAbsentToStatus(lateAbsent: string | null | undefined, timeIn: st
   if (lower === "true" || lower === "absent" || (!timeIn && la === "")) {
     return "Absent";
   }
+  // "0:0" is on time (was counted as Late in the monthly totals).
+  if (/^\s*0+\s*:\s*0+\s*$/.test(la)) return "Present";
   if (la.includes(":")) return "Late";
   if (timeIn) return "Present";
   return "Absent";
@@ -124,7 +126,20 @@ export async function getLegacyDailyRecords(
     [legacyUserId, startDate, endDate],
   );
 
-  return res.rows.map(mapLegacyAttendanceRow);
+  // Days saved by the daily attendance processing and in-app edits count too (they are what the
+  // Daily Details / Attendance Report show); an old-DRM day is replaced only by an edit or by a
+  // processed row of the same date.
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const ymd = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const marked = await loadEditedDrmRows([modernUserId], ymd(startDate), ymd(endDate));
+  const byDate = new Map<string, LegacyDailyRecord>();
+  for (const r of res.rows.map(mapLegacyAttendanceRow)) if (!byDate.has(r.dateText)) byDate.set(r.dateText, r);
+  for (const e of Array.from(marked.values())) {
+    byDate.set(e.date, mapLegacyAttendanceRow({
+      id: e.attendanceId, date: e.date, timeIn: e.text.timeIn, timeOut: e.text.timeOut, late_absent: e.text.lateAbsent,
+    }));
+  }
+  return Array.from(byDate.values()).sort((a, b) => (a.dateText < b.dateText ? 1 : -1));
 }
 
 export async function getLegacyDailyRecordsPaginated(
@@ -303,7 +318,11 @@ function summarizeDaily(
 
   const recorded = new Set(records.map((r) => r.date.toDateString()));
   const cur = new Date(startDate);
+  // A missing day is absent only once it is over (today and later are not processed yet).
+  const todayPk = new Date(Date.now() + 5 * 3600_000).toISOString().slice(0, 10);
   while (cur <= endDate) {
+    const curYmd = `${cur.getFullYear()}-${String(cur.getMonth() + 1).padStart(2, "0")}-${String(cur.getDate()).padStart(2, "0")}`;
+    if (curYmd >= todayPk) break;
     if (cur.getDay() !== 0 && !recorded.has(cur.toDateString())) {
       summary.absent++;
     }
@@ -327,6 +346,12 @@ async function aggregateLegacyDailySummary(
 
 export type LegacySalarySlip = {
   userName: string;
+  /** false for a child profile (same attendance ID as the main account). */
+  isMainProfile: boolean;
+  /** Month the salary is for, e.g. "Nov 2026". */
+  salaryMonth: string;
+  /** legacy_archive.webxl_tem_salary_ship._legacy_pk (for "Mark Received"). */
+  slipId: string;
   grossSalary: number;
   totalWorkingDays: number;
   daysPresent: number;
@@ -343,19 +368,106 @@ export type LegacySalarySlip = {
   createDate: string | null;
 };
 
+/** Every profile (drm.users.id) of the same person: the user first, then accounts with the
+ *  same attendance ID (child profiles). Without an attendance ID only the user itself. */
+export async function resolveProfileUserIds(modernUserId: string): Promise<{ id: string; isMain: boolean }[]> {
+  const res = await pool.query(
+    `WITH me AS (SELECT id, nullif(btrim(attendance_id), '') AS att FROM drm.users WHERE id = $1)
+     SELECT u.id::text AS id, u.id = (SELECT id FROM me) AS is_main
+       FROM drm.users u
+      WHERE u.id = (SELECT id FROM me)
+         OR ((SELECT att FROM me) IS NOT NULL AND (SELECT att FROM me) NOT IN ('0', '-')
+             AND btrim(u.attendance_id) = (SELECT att FROM me)
+             -- child profiles: active only (not disabled / role "deactive" 54)
+             AND u.is_active
+             AND NOT ('deactive' = ANY(coalesce(u.roles, '{}')))
+             AND NOT (string_to_array(lower(regexp_replace(coalesce(u.role_id, ''), '\\s', '', 'g')), ',') && ARRAY['54', 'deactive']))
+      ORDER BY (u.id = (SELECT id FROM me)) DESC, u.created_at`,
+    [modernUserId],
+  );
+  if (!res.rows.length) return [{ id: modernUserId, isMain: true }];
+  return res.rows.map((r: any) => ({ id: String(r.id), isMain: !!r.is_main }));
+}
+
+/** Every profile of the same person (same attendance ID: main + child accounts), with the
+ *  old-DRM user id of each. Without an attendance ID only the user itself. */
+async function resolveSalaryAccounts(
+  modernUserId: string,
+): Promise<{ legacyId: string; name: string; isMain: boolean }[]> {
+  const res = await pool.query(
+    `WITH me AS (
+       SELECT id, nullif(btrim(attendance_id), '') AS att FROM drm.users WHERE id = $1)
+     SELECT m.legacy_id::text AS legacy_id, u.id = (SELECT id FROM me) AS is_main,
+            COALESCE(NULLIF(trim(u.full_name), ''), NULLIF(trim(w.name), ''), u.username) AS name
+       FROM drm.users u
+       JOIN migration_meta.migration_legacy_ids m
+         ON m.modern_id = u.id::text AND m.entity_type = 'user' AND m.legacy_table = 'webxl_user'
+       LEFT JOIN legacy_archive.webxl_user w ON w.user_id::text = m.legacy_id
+      WHERE u.id = (SELECT id FROM me)
+         OR ((SELECT att FROM me) IS NOT NULL AND (SELECT att FROM me) NOT IN ('0', '-')
+             AND btrim(u.attendance_id) = (SELECT att FROM me))`,
+    [modernUserId],
+  );
+  return res.rows.map((r: any) => ({ legacyId: String(r.legacy_id), name: String(r.name || "User"), isMain: !!r.is_main }));
+}
+
+/** Salary month of a slip: slips are made on the 1st-8th of the next month, so a slip dated
+ *  up to the 15th is for the previous month (create_date - 15 days). */
+function salaryMonthLabel(createDate: unknown): string {
+  const d = parseLegacyDate(createDate == null ? null : String(createDate).slice(0, 10));
+  if (!d) return "";
+  d.setDate(d.getDate() - 15);
+  return d.toLocaleString("en-US", { month: "short", year: "numeric" });
+}
+
+function mapSalarySlip(row: any, accounts: Map<string, { name: string; isMain: boolean }>): LegacySalarySlip {
+  const present = Number(row.present) || 0;
+  const leaveDays = Number(row.leave) || 0;
+  const gross = Number(row.grosssalary ?? row.grossSalary) || 0;
+  const cutting = Number(row.tcutting) || Number(row.basiccutting ?? row.basicCutting) || 0;
+  const total = Number(row.totalsalary ?? row.totalSalary) || 0;
+  const lateMin = Number(row.cuttingmin ?? row.cuttingMin) || 0;
+  const absent = Math.max(0, 30 - present - leaveDays);
+  const acc = accounts.get(String(row.user_id));
+  return {
+    userName: acc?.name ?? "User",
+    isMainProfile: acc?.isMain ?? true,
+    salaryMonth: salaryMonthLabel(row.create_date),
+    grossSalary: gross,
+    totalWorkingDays: 30,
+    daysPresent: present,
+    daysLate: 0,
+    daysAbsent: absent,
+    daysOnLeave: leaveDays,
+    totalLateMinutes: lateMin,
+    lateMinutes: lateMin,
+    totalCutting: cutting,
+    totalSalary: total,
+    penalty: Number(row.penalty) || 0,
+    periodLabel: row.create_date ? String(row.create_date).slice(0, 10) : "",
+    // Old DRM: 'Pay Received' (or blank = not yet); new app: a row in drm.salary_slip_receipts.
+    paymentStatus:
+      /pay\s*received/i.test(String(row.user_salary_status ?? row.userSalaryStatus ?? "")) || row.app_received_at
+        ? "paid" : "pending",
+    slipId: String(row._legacy_pk ?? ""),
+    createDate: row.create_date ?? null,
+  };
+}
+
+/** Salary slips of the person in a date range: every profile (main + child), newest first. */
 export async function getLegacySalarySlips(
   modernUserId: string,
   startDate: Date,
   endDate: Date,
 ): Promise<LegacySalarySlip[]> {
-  const legacyUserId = await resolveLegacyUserId(modernUserId);
-  const userName = await resolveDisplayName(modernUserId);
-  if (!legacyUserId) return [];
-
+  const accounts = await resolveSalaryAccounts(modernUserId);
+  if (!accounts.length) return [];
+  const map = new Map(accounts.map((a) => [a.legacyId, a]));
   const res = await pool.query(
-    `SELECT *
-       FROM legacy_archive.webxl_tem_salary_ship
-      WHERE user_id = $1
+    `SELECT s.*, r.received_at AS app_received_at
+       FROM legacy_archive.webxl_tem_salary_ship s
+       LEFT JOIN drm.salary_slip_receipts r ON r.legacy_slip_pk = s._legacy_pk::text
+      WHERE s.user_id::text = ANY($1::text[])
         AND NULLIF(trim(create_date), '') IS NOT NULL
         AND (
           CASE
@@ -364,80 +476,47 @@ export async function getLegacySalarySlips(
           END
         ) BETWEEN $2::timestamp AND ($3::timestamp + interval '1 day')
       ORDER BY create_date DESC NULLS LAST`,
-    [legacyUserId, startDate, endDate],
+    [accounts.map((a) => a.legacyId), startDate, endDate],
   );
-
-  return res.rows.map((row: any) => {
-    const present = Number(row.present) || 0;
-    const leaveDays = Number(row.leave) || 0;
-    const gross = Number(row.grosssalary ?? row.grossSalary) || 0;
-    const cutting = Number(row.tcutting) || Number(row.basiccutting ?? row.basicCutting) || 0;
-    const total = Number(row.totalsalary ?? row.totalSalary) || 0;
-    const lateMin = Number(row.cuttingmin ?? row.cuttingMin) || 0;
-    const absent = Math.max(0, 30 - present - leaveDays);
-    return {
-      userName,
-      grossSalary: gross,
-      totalWorkingDays: 30,
-      daysPresent: present,
-      daysLate: 0,
-      daysAbsent: absent,
-      daysOnLeave: leaveDays,
-      totalLateMinutes: lateMin,
-      lateMinutes: lateMin,
-      totalCutting: cutting,
-      totalSalary: total,
-      penalty: Number(row.penalty) || 0,
-      periodLabel: row.create_date ? String(row.create_date).slice(0, 10) : "",
-      paymentStatus: String(row.user_salary_status ?? row.userSalaryStatus ?? "").trim() || "pending",
-      createDate: row.create_date ?? null,
-    };
-  });
+  return res.rows.map((row: any) => mapSalarySlip(row, map));
 }
 
+/** Mark a salary slip received: only a slip of one of the user's own profiles. */
+export async function markSalarySlipReceived(modernUserId: string, slipId: string): Promise<"ok" | "not_found"> {
+  const accounts = await resolveSalaryAccounts(modernUserId);
+  if (!accounts.length) return "not_found";
+  const own = await pool.query(
+    `SELECT 1 FROM legacy_archive.webxl_tem_salary_ship
+      WHERE _legacy_pk::text = $1 AND user_id::text = ANY($2::text[]) LIMIT 1`,
+    [slipId, accounts.map((a) => a.legacyId)],
+  );
+  if (!own.rowCount) return "not_found";
+  await pool.query(
+    `INSERT INTO drm.salary_slip_receipts (legacy_slip_pk, user_id) VALUES ($1, $2)
+     ON CONFLICT (legacy_slip_pk) DO NOTHING`,
+    [slipId, modernUserId],
+  );
+  return "ok";
+}
+
+/** Whole salary history of the person: every profile (main + child), newest first. */
 export async function getLegacySalarySlipsRecent(
   modernUserId: string,
   limit = 500,
 ): Promise<LegacySalarySlip[]> {
-  const legacyUserId = await resolveLegacyUserId(modernUserId);
-  const userName = await resolveDisplayName(modernUserId);
-  if (!legacyUserId) return [];
-
+  const accounts = await resolveSalaryAccounts(modernUserId);
+  if (!accounts.length) return [];
+  const map = new Map(accounts.map((a) => [a.legacyId, a]));
   const res = await pool.query(
-    `SELECT *
-       FROM legacy_archive.webxl_tem_salary_ship
-      WHERE user_id = $1
-      ORDER BY create_date DESC NULLS LAST
+    `SELECT s.*, r.received_at AS app_received_at
+       FROM legacy_archive.webxl_tem_salary_ship s
+       LEFT JOIN drm.salary_slip_receipts r ON r.legacy_slip_pk = s._legacy_pk::text
+      WHERE s.user_id::text = ANY($1::text[])
+      ORDER BY s.create_date DESC NULLS LAST
       LIMIT $2`,
-    [legacyUserId, limit],
+    [accounts.map((a) => a.legacyId), limit],
   );
-
-  return res.rows.map((row: any) => {
-    const present = Number(row.present) || 0;
-    const leaveDays = Number(row.leave) || 0;
-    const gross = Number(row.grosssalary ?? row.grossSalary) || 0;
-    const cutting = Number(row.tcutting) || Number(row.basiccutting ?? row.basicCutting) || 0;
-    const total = Number(row.totalsalary ?? row.totalSalary) || 0;
-    const lateMin = Number(row.cuttingmin ?? row.cuttingMin) || 0;
-    const absent = Math.max(0, 30 - present - leaveDays);
-    return {
-      userName,
-      grossSalary: gross,
-      totalWorkingDays: 30,
-      daysPresent: present,
-      daysLate: 0,
-      daysAbsent: absent,
-      daysOnLeave: leaveDays,
-      totalLateMinutes: lateMin,
-      lateMinutes: lateMin,
-      totalCutting: cutting,
-      totalSalary: total,
-      penalty: Number(row.penalty) || 0,
-      periodLabel: row.create_date ? String(row.create_date).slice(0, 10) : "",
-      paymentStatus: String(row.user_salary_status ?? row.userSalaryStatus ?? "").trim() || "pending",
-      createDate: row.create_date ?? null,
-    };
-  });
+  return res.rows.map((row: any) => mapSalarySlip(row, map));
 }
 
 // ---------------------------------------------------------------------------
@@ -624,8 +703,10 @@ function legacyViewRow(row: any, genderMode: boolean): OldAttendanceViewRow {
 // Any drm.attendance row whose notes contain OLD_VIEW_EDIT_MARKER replaces the
 // old row of that user/date in this view (cutting and totals recomputed).
 export const OLD_VIEW_EDIT_MARKER = "old_view_edit";
+/** Rows written by the daily attendance processing (services/attendance-engine.service.ts). */
+export const ATT_ENGINE_MARKER = "att_engine";
 
-export type DrmOldText = { timeIn: string; timeOut: string; lateAbsent: string; edited: boolean };
+export type DrmOldText = { timeIn: string; timeOut: string; lateAbsent: string; edited: boolean; processed?: boolean };
 
 /** Old-page texts of a drm.attendance row (marker / import JSON / copied-row notes). */
 export function drmRowOldText(r: {
@@ -637,6 +718,7 @@ export function drmRowOldText(r: {
 }): DrmOldText {
   const raw = r.notes == null ? "" : String(r.notes);
   const edited = raw.includes(OLD_VIEW_EDIT_MARKER);
+  const processed = raw.includes(ATT_ENGINE_MARKER);
   let json: any = null;
   if (raw.trim().startsWith("{")) {
     try { json = JSON.parse(raw); } catch { json = null; }
@@ -669,12 +751,16 @@ export function drmRowOldText(r: {
     timeOut: kv("time_out") ?? hm(r.check_out_hm),
     lateAbsent: late,
     edited,
+    processed,
   };
 }
 
 type EditedDrmRow = { attendanceId: string; date: string; text: DrmOldText };
 
-/** In-app corrected rows (marker in notes) per `${modernUserId}|${YYYY-MM-DD}`. */
+/**
+ * In-app corrected rows (marker in notes) and rows of the daily attendance processing, per
+ * `${modernUserId}|${YYYY-MM-DD}`. A manual edit wins over a processed row of the same day.
+ */
 async function loadEditedDrmRows(
   modernUserIds: string[],
   startDate: string | null,
@@ -695,9 +781,9 @@ async function loadEditedDrmRows(
             to_char(a.check_in, 'HH24:MI') AS check_in_hm, to_char(a.check_out, 'HH24:MI') AS check_out_hm
        FROM drm.attendance a
       WHERE a.user_id = ANY($1::uuid[])
-        AND a.notes LIKE '%${OLD_VIEW_EDIT_MARKER}%'
+        AND (a.notes LIKE '%${OLD_VIEW_EDIT_MARKER}%' OR a.notes LIKE '%${ATT_ENGINE_MARKER}=%')
         ${where}
-      ORDER BY a.updated_at, a.id`,
+      ORDER BY (a.notes LIKE '%${OLD_VIEW_EDIT_MARKER}%'), a.updated_at, a.id`,
     params,
   );
   for (const r of res.rows) {
@@ -718,7 +804,7 @@ function applyEditedRow(row: OldAttendanceViewRow, e: EditedDrmRow, genderMode: 
   row.isLate = status === "Late";
   row.lateMinutes = oldLateMinutes(late);
   row.attendanceId = e.attendanceId;
-  row.edited = true;
+  row.edited = e.text.edited;
   Object.assign(row, cuttingFor(row.netSalary, genderMode ? 0 : oldLateMinutes(late)));
 }
 
@@ -1032,6 +1118,8 @@ export const legacyAttendanceRepository = {
   getLegacyMonthlySummaries,
   getLegacySalarySlips,
   getLegacySalarySlipsRecent,
+  markSalarySlipReceived,
+  resolveProfileUserIds,
   getOldAttendanceView,
   getSalaryDistribution,
 };

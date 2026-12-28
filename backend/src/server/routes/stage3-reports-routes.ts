@@ -220,6 +220,11 @@ function mapRawAttendanceRow(r: any) {
  * who has an attendance row that day, active (role != 54), newest id.
  * att_timestamp holds Pakistan wall-clock stored as Europe/Berlin.
  */
+/** Office group for the Raw Attendance filter: Lahore = Raya + Gulberg (and old "Lahore ..." names). */
+const RAW_OFFICE_GROUP = (c: string) => `(CASE WHEN ${c} ~* 'sialkot' THEN 'Sialkot'
+  WHEN ${c} ~* 'lahore|raya|gul[bp]' THEN 'Lahore' WHEN ${c} ~* 'gujranwala' THEN 'Gujranwala'
+  WHEN ${c} ~* 'wazirabad' THEN 'Wazirabad' ELSE coalesce(${c}, '') END)`;
+
 function buildRawPunchQuery(req: Request): { error?: string; sql: string; params: any[] } {
   const ymdRe = /^\d{4}-\d{2}-\d{2}$/;
   const start = String(req.query.startDate ?? "");
@@ -228,6 +233,11 @@ function buildRawPunchQuery(req: Request): { error?: string; sql: string; params
   if (start > end) return { error: "startDate must be on or before endDate", sql: "", params: [] };
   const office = req.query.branch ? String(req.query.branch) : null;
   const userId = req.query.userId ? String(req.query.userId) : null;
+  // deviceUid: a person with no DRM account (only the machine user id).
+  const deviceUid = req.query.deviceUid ? String(req.query.deviceUid) : null;
+  // view=daily: one row per employee per day — first punch = check-in, last = check-out.
+  // view=people: one row per employee for the whole range (click opens their daily rows).
+  const view = String(req.query.view ?? "");
   const sql = `
     WITH p AS (
       SELECT r.id, r.user_id AS direct_user, r.legacy_uid, r.office, r.device_ip, r.state, r.punch_type,
@@ -236,32 +246,78 @@ function buildRawPunchQuery(req: Request): { error?: string; sql: string; params
         FROM drm.attendance_raw_punches r
        WHERE r.att_timestamp >= ($1::date)::timestamp AT TIME ZONE 'Europe/Berlin'
          AND r.att_timestamp < ($2::date + 1)::timestamp AT TIME ZONE 'Europe/Berlin'
-         AND ($3::text IS NULL OR r.office = $3)
+         AND ($3::text IS NULL OR ${RAW_OFFICE_GROUP("r.office")} = ${RAW_OFFICE_GROUP("$3::text")})
     ),
+    -- Employee = DRM account with this machine user id (attendance_id). One id is often shared
+    -- by a person's main profile and child profiles named "Name (X)" (2026-12-24): prefer the
+    -- branch of the office, then the main profile, then whoever has an attendance row that day,
+    -- then enabled / active accounts, newest last.
     cand AS MATERIALIZED (
-      SELECT u._legacy_pk AS lid, u.att_id, u.name, u.branch, u."roleId" AS role_id, mu.modern_id
-        FROM legacy_archive.webxl_user u
-        LEFT JOIN migration_meta.migration_legacy_ids mu
-          ON mu.modern_table = 'users' AND mu.legacy_table = 'webxl_user' AND mu.legacy_id = u._legacy_pk
-       WHERE COALESCE(u.att_id, '') <> '' AND u.att_id IN (SELECT DISTINCT legacy_uid FROM p)
+      SELECT u.id::text AS modern_id, btrim(u.attendance_id) AS att_id, COALESCE(u.full_name, u.name) AS name,
+             u.branch, u.is_active, u.created_at,
+             (COALESCE(u.full_name, u.name, '') ~ '\\(\\s*[A-Za-z]{1,3}\\s*\\)\\s*$') AS is_child,
+             (COALESCE(u.username, '') ~ '_uid') AS uid_login,
+             (string_to_array(lower(regexp_replace(COALESCE(u.role_id, ''), '\\s', '', 'g')), ',') && ARRAY['54', 'deactive']) AS disabled
+        FROM drm.users u
+       WHERE btrim(u.attendance_id) IN (SELECT DISTINCT legacy_uid FROM p)
     ),
     ad AS MATERIALIZED (
       SELECT DISTINCT a.user_id::text AS uid, a.date::date AS d
         FROM drm.attendance a
        WHERE a.date >= $1::date AND a.date < $2::date + 1
-         AND a.user_id::text IN (SELECT modern_id FROM cand WHERE modern_id IS NOT NULL)
+         AND a.user_id::text IN (SELECT modern_id FROM cand)
     ),
     res AS (
       SELECT DISTINCT ON (p.id) p.*, c.name AS legacy_name,
-             COALESCE(p.direct_user::text, c.modern_id) AS emp_id
+             -- attendance_raw_punches.user_id is NOT used: the migration matched the machine id to
+             -- the old webxl_user primary key (e.g. device 107 -> legacy user 107), all 3,188 wrong.
+             c.modern_id AS emp_id
         FROM p
         LEFT JOIN cand c ON c.att_id = p.legacy_uid
         LEFT JOIN ad ON ad.uid = c.modern_id AND ad.d = p.pk_ts::date
        ORDER BY p.id,
-                (c.branch = CASE WHEN p.office ILIKE 'Sialkot%' THEN 'Sialkot' ELSE 'Lahore' END) DESC NULLS LAST,
+                (c.branch ILIKE CASE WHEN p.office ILIKE '%sialkot%' THEN 'Sialkot%' ELSE 'Lahore%' END) DESC NULLS LAST,
+                c.is_child ASC NULLS LAST, c.uid_login ASC NULLS LAST,
                 (ad.uid IS NOT NULL) DESC,
-                (c.role_id = '54') ASC NULLS LAST, c.lid::bigint DESC NULLS LAST
+                c.disabled ASC NULLS LAST, c.is_active DESC NULLS LAST, c.created_at DESC NULLS LAST
     )
+    ${view === "daily" || view === "people" ? `,
+    day AS (
+      SELECT COALESCE(res.emp_id, 'uid:' || res.legacy_uid) AS k,
+             min(res.emp_id) AS emp_id, min(res.legacy_uid) AS legacy_uid,
+             string_agg(DISTINCT ${RAW_OFFICE_GROUP("res.office")}, ', ') AS office,
+             max(COALESCE(u.full_name, u.name, res.legacy_name)) AS employee_name,
+             res.pk_ts::date AS d, min(res.pk_ts) AS t_in, max(res.pk_ts) AS t_out, count(*)::int AS n,
+             string_agg(to_char(res.pk_ts, 'HH12:MI AM'), ', ' ORDER BY res.pk_ts) AS all_punches,
+             (res.pk_ts::date = (now() AT TIME ZONE 'Asia/Karachi')::date) AS is_today
+        FROM res
+        LEFT JOIN drm.users u ON u.id::text = res.emp_id
+       WHERE ($4::text IS NULL OR res.emp_id = $4) AND ($5::text IS NULL OR res.legacy_uid = $5)
+       GROUP BY 1, res.pk_ts::date
+    )` : ""}
+    ${view === "daily" ? `
+    SELECT emp_id, legacy_uid, office, employee_name, to_char(d, 'YYYY-MM-DD') AS punch_date,
+           to_char(t_in, 'HH12:MI:SS AM') AS check_in,
+           CASE WHEN n > 1 THEN to_char(t_out, 'HH12:MI:SS AM') END AS check_out,
+           n AS punches,
+           CASE WHEN n > 1 THEN round(extract(epoch FROM t_out - t_in) / 60)::int END AS worked_minutes,
+           all_punches, is_today,
+           COUNT(*) OVER () AS total
+      FROM day
+     ORDER BY d DESC, employee_name ASC` : view === "people" ? `
+    SELECT k, min(emp_id) AS emp_id, string_agg(DISTINCT legacy_uid, ', ') AS legacy_uid, min(legacy_uid) AS device_uid,
+           string_agg(DISTINCT office, ', ') AS office, max(employee_name) AS employee_name,
+           count(*)::int AS days,
+           count(*) FILTER (WHERE n = 1 AND NOT is_today)::int AS missing_out,
+           count(*) FILTER (WHERE n = 1 AND is_today)::int AS pending_out,
+           COALESCE(sum(round(extract(epoch FROM t_out - t_in) / 60)) FILTER (WHERE n > 1), 0)::int AS worked_minutes,
+           to_char(avg(t_in::time), 'HH12:MI AM') AS avg_in,
+           to_char(avg(t_out::time) FILTER (WHERE n > 1), 'HH12:MI AM') AS avg_out,
+           to_char(min(d), 'YYYY-MM-DD') AS first_day, to_char(max(d), 'YYYY-MM-DD') AS last_day,
+           COUNT(*) OVER () AS total
+      FROM day
+     GROUP BY k
+     ORDER BY max(employee_name) ASC NULLS LAST, k` : `
     SELECT res.id, res.legacy_uid, res.office, res.device_ip, res.state, res.punch_type, res.emp_id,
            COALESCE(u.full_name, u.name, res.legacy_name) AS employee_name,
            to_char(res.pk_ts, 'YYYY-MM-DD') AS punch_date,
@@ -270,9 +326,49 @@ function buildRawPunchQuery(req: Request): { error?: string; sql: string; params
            COUNT(*) OVER () AS total
       FROM res
       LEFT JOIN drm.users u ON u.id::text = res.emp_id
-     WHERE ($4::text IS NULL OR res.emp_id = $4)
-     ORDER BY res.pk_ts DESC, employee_name ASC`;
-  return { sql, params: [start, end, office, userId] };
+     WHERE ($4::text IS NULL OR res.emp_id = $4) AND ($5::text IS NULL OR res.legacy_uid = $5)
+     ORDER BY res.pk_ts DESC, employee_name ASC`}`;
+  return { sql, params: [start, end, office, userId, deviceUid] };
+}
+
+function mapRawDailyRow(r: any) {
+  const m = r.worked_minutes == null ? null : Number(r.worked_minutes);
+  return {
+    id: `${r.emp_id ?? r.legacy_uid}|${r.office}|${r.punch_date}`,
+    employeeId: r.emp_id ?? null,
+    employeeName: r.employee_name ?? null,
+    deviceUserId: r.legacy_uid ?? null,
+    office: r.office ?? null,
+    date: r.punch_date ?? null,
+    checkIn: r.check_in ?? null,
+    checkOut: r.check_out ?? null,
+    punches: Number(r.punches ?? 0),
+    workedMinutes: m,
+    worked: m == null ? null : `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`,
+    allPunches: r.all_punches ?? "",
+    isToday: !!r.is_today,
+  };
+}
+
+function mapRawPersonRow(r: any) {
+  const m = Number(r.worked_minutes ?? 0);
+  return {
+    id: String(r.k),
+    employeeId: r.emp_id ?? null,
+    employeeName: r.employee_name ?? null,
+    deviceUserId: r.legacy_uid ?? null,
+    deviceUid: r.device_uid ?? null,
+    office: r.office ?? null,
+    days: Number(r.days ?? 0),
+    missingOut: Number(r.missing_out ?? 0),
+    pendingOut: Number(r.pending_out ?? 0),
+    workedMinutes: m,
+    worked: `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`,
+    avgIn: r.avg_in ?? null,
+    avgOut: r.avg_out ?? null,
+    firstDay: r.first_day ?? null,
+    lastDay: r.last_day ?? null,
+  };
 }
 
 function mapRawPunchRow(r: any) {
@@ -752,11 +848,15 @@ export function registerStage3ReportsRoutes(app: Express) {
           total = c.rows[0]?.n ?? 0;
         }
         const offices = await pool.query(
-          `SELECT DISTINCT office FROM drm.attendance_raw_punches WHERE office IS NOT NULL ORDER BY 1`,
+          `SELECT DISTINCT ${RAW_OFFICE_GROUP("office")} AS office FROM drm.attendance_raw_punches WHERE office IS NOT NULL ORDER BY 1`,
         );
 
         res.json({
-          rows: rowsRes.rows.map(mapRawPunchRow),
+          rows: (rowsRes.rows as any[]).map((x: any) => {
+            const v = String(req.query.view ?? "");
+            return v === "daily" ? mapRawDailyRow(x) : v === "people" ? mapRawPersonRow(x) : mapRawPunchRow(x);
+          }),
+          view: ["daily", "people"].includes(String(req.query.view ?? "")) ? String(req.query.view) : "punches",
           total,
           page,
           limit,
@@ -781,9 +881,27 @@ export function registerStage3ReportsRoutes(app: Express) {
         if (error) return res.status(400).json({ error });
 
         const rowsRes = await pool.query(`${sql} LIMIT 20000`, params);
-        const header = ["Date", "Time", "Employee", "Device User ID", "Office", "Device IP", "State", "Type", "Received At"];
-        const lines = [header.join(",")];
-        for (const raw of rowsRes.rows) {
+        const lines: string[] = [];
+        if (String(req.query.view ?? "") === "people") {
+          lines.push(["Employee", "Device User ID", "Office", "Days", "Check-out missing", "Worked", "Avg In", "Avg Out", "First Day", "Last Day"].join(","));
+          for (const raw of rowsRes.rows) {
+            const r = mapRawPersonRow(raw);
+            lines.push([
+              csvCell(r.employeeName), csvCell(r.deviceUserId), csvCell(r.office), csvCell(r.days), csvCell(r.missingOut),
+              csvCell(r.worked), csvCell(r.avgIn), csvCell(r.avgOut), csvCell(r.firstDay), csvCell(r.lastDay),
+            ].join(","));
+          }
+        } else if (String(req.query.view ?? "") === "daily") {
+          lines.push(["Date", "Employee", "Device User ID", "Office", "Check In", "Check Out", "Worked", "Punches", "All Punches"].join(","));
+          for (const raw of rowsRes.rows) {
+            const r = mapRawDailyRow(raw);
+            lines.push([
+              csvCell(r.date), csvCell(r.employeeName), csvCell(r.deviceUserId), csvCell(r.office),
+              csvCell(r.checkIn), csvCell(r.checkOut ?? (r.isToday ? "Pending" : "Missing")), csvCell(r.worked), csvCell(r.punches), csvCell(r.allPunches),
+            ].join(","));
+          }
+        } else lines.push(["Date", "Time", "Employee", "Device User ID", "Office", "Device IP", "State", "Type", "Received At"].join(","));
+        for (const raw of ["daily", "people"].includes(String(req.query.view ?? "")) ? [] : rowsRes.rows) {
           const r = mapRawPunchRow(raw);
           lines.push([
             csvCell(r.date), csvCell(r.time), csvCell(r.employeeName), csvCell(r.deviceUserId),

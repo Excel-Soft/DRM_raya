@@ -7,6 +7,7 @@ import type { Request } from "express";
 import { pool } from "../../db";
 import { assertCanEditCustomer } from "../../utils/ownership";
 import { ApiError } from "../../utils/api-error";
+import { reservedClientFollowupBlock } from "../public-pool-followup.service";
 import {
   createProposal,
   getProposalForUser,
@@ -97,6 +98,11 @@ export async function confirmFollowupAction(params: {
   try {
     // Recheck access immediately before the transaction (brief §7).
     await assertCanEditCustomer(params.req, payload.customerId, "customer");
+    const reservedMsg = await reservedClientFollowupBlock(
+      payload.customerId,
+      (params.req as any).user?.userId || (params.req as any).user?.id,
+    );
+    if (reservedMsg) throw new ApiError(409, "CLIENT_RESERVED", reservedMsg);
 
     const { rows } = await pool.query(
       `insert into drm.follow_ups

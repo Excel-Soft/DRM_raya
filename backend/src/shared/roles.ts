@@ -51,6 +51,8 @@ export const ROLES = {
   MARKETING_MANAGER: "marketing_manager",
   MARKETING_EXECUTIVE: "marketing_executive",
   COMPLAINT_MANAGER: "complaint_manager",
+  /** Office Account → Office Expense only (2026-12-26). No department, no other menu. */
+  EXPENSE_EDITOR: "expense_editor",
 } as const;
 
 export type RoleKey = (typeof ROLES)[keyof typeof ROLES] | string;

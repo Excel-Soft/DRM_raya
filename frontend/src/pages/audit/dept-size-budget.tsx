@@ -163,7 +163,7 @@ function CompareView() {
       <div className="rounded-md bg-muted p-3 text-xs space-y-1">
         <div><b>Excel</b> = Emp. List of "Dept. Wise Performance - Jan-Jun 2026.xlsx".</div>
         <div><b>System</b> = people active in DRM who joined on or before {data.cutoff}. Many profiles with the same Att ID count as one person ({t.multiProfile} such people).</div>
-        <div>DRM has no leaving date, so people who left are inactive now and cannot be counted "as of June" — they are listed below instead. Lahore / Lahore Gulberg / DHA Raya are shown as DHA Raya.</div>
+        <div>DRM has no leaving date, so people who left are inactive now and cannot be counted "as of June" — they are listed below instead. Lahore / Lahore Gulberg / DHA Raya are shown together as Lahore.</div>
       </div>
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         {[

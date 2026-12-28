@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { Link } from "wouter";
-import { CalendarIcon, Search, Loader2, LogIn, LogOut, CheckCircle2 } from "lucide-react";
+import { CalendarIcon, Search, Loader2, LogIn, LogOut, CheckCircle2, PartyPopper } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Button } from "@/components/ui/button";
 import { Calendar } from "@/components/ui/calendar";
@@ -18,6 +18,55 @@ import {
 
 import { isManagerialRole } from "@/lib/role-utils";
 import { RoleGroupedUserSelect } from "@/components/role-grouped-user-select";
+import { TableRowsSkeleton } from "@/components/skeletons";
+
+const hmText = (min: number) => `${Math.floor((min || 0) / 60)}:${String((min || 0) % 60).padStart(2, "0")}`;
+const rs = (n: number | null | undefined) => `Rs ${Math.round(Number(n) || 0).toLocaleString()}`;
+
+/** Monthly Details: how the month's late / leaves become salary cutting (same formula as Salary Create). */
+function MonthCalcLine({ c }: { c: any }) {
+  if (!c) return null;
+  if (!c.monthProcessed) {
+    return <span className="text-slate-400">This month's attendance is not processed yet — totals and salary cutting appear after processing.</span>;
+  }
+  const sal = c.salary;
+  const parts: string[] = [];
+  parts.push(`Late total ${hmText(c.lateTotalMin)} (${c.lateTotalMin} min)`);
+  if (!sal) {
+    parts.push(`Leaves ${c.leaves}`);
+    return (
+      <span>
+        {parts.join(" · ")} · <span className="text-slate-400">No salary on this profile (salary distribution / child account), so no cutting here.</span>
+      </span>
+    );
+  }
+  const lateLine =
+    `${c.lateTotalMin} min − ${sal.relaxationMin} relaxation` +
+    (sal.lateWithoutInformMin ? ` + ${sal.lateWithoutInformMin} late without inform` : "") +
+    ` = ${Math.max(0, sal.cuttingMin)} min × Rs ${sal.perMinute}/min`;
+  const lateCutNote = c.leaves <= 1 && sal.cuttingMin > 0
+    ? " → Rs 0 (old rule: late is cut only when leaves are more than 1)"
+    : ` → ${rs(sal.lateCutRs)}`;
+  return (
+    <div className="space-y-0.5">
+      <div>
+        <b>Salary</b> {rs(sal.netSalary)} · per day {rs(sal.perDay)} (÷30) · per minute Rs {sal.perMinute} (÷30÷8÷60)
+      </div>
+      <div><b>Late cutting:</b> {lateLine}{lateCutNote}</div>
+      <div>
+        <b>Leaves:</b> {c.leaves} (absent days) − {sal.paidLeave} paid = {sal.unpaidLeave} unpaid × {rs(sal.perDay)} → {rs(sal.leaveCutRs)}
+      </div>
+      <div>
+        <b>Total cutting</b> {rs(sal.totalCutting)} · <b>Salary after cutting</b> {rs(sal.salaryAfterCutting)}
+        {c.isSales && (
+          sal.commission
+            ? <> · <b>Commission</b> {rs(sal.commission.total)} (VAS {rs(sal.commission.vas)}, 5% {rs(sal.commission.bonus5)}, Alibaba {rs(sal.commission.alibaba)}, Project {rs(sal.commission.project)}, PPP {rs(sal.commission.ppp)}, Posting {rs(sal.commission.posting)})</>
+            : <> · <b>Commission</b> <span className="text-slate-400">added at Salary Create</span></>
+        )}
+      </div>
+    </div>
+  );
+}
 
 const SELF_ATTENDANCE_VALUE = "__self__";
 
@@ -31,17 +80,30 @@ export default function AttendanceManagement() {
   const [startDate, setStartDate] = useState<Date | undefined>();
   const [endDate, setEndDate] = useState<Date | undefined>();
   const [selectedUserId, setSelectedUserId] = useState<string>(user?.userId || "");
-  const [paymentStatuses, setPaymentStatuses] = useState<Record<number, boolean>>({});
+  const [paymentStatuses, setPaymentStatuses] = useState<Record<string, boolean>>({});
   const [dailyPage, setDailyPage] = useState(1);
   const [dailyPageSize, setDailyPageSize] = useState(25);
 
-  const handlePaymentToggle = (idx: number) => {
-    setPaymentStatuses(prev => ({ ...prev, [idx]: !prev[idx] }));
-  };
 
   const isManager = isManagerialRole(user?.roleId);
   const { toast } = useToast();
   const queryClient = useQueryClient();
+
+  // The employee confirms a salary slip was received (saved; old-DRM "Pay Received" also counts).
+  const markReceived = useMutation({
+    mutationFn: async (slipId: string) => {
+      const res = await apiRequest("POST", `/api/attendance/salary/${encodeURIComponent(slipId)}/received`);
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body?.error || "Failed to mark received");
+      return slipId;
+    },
+    onSuccess: (slipId) => {
+      setPaymentStatuses((prev) => ({ ...prev, [slipId]: true }));
+      queryClient.invalidateQueries({ queryKey: ["/api/attendance/salary"] });
+      toast({ title: "Marked as received" });
+    },
+    onError: (e: Error) => toast({ title: "Could not mark received", description: e.message, variant: "destructive" }),
+  });
 
   // Today's check-in/check-out status — always for the logged-in user
   // themselves, independent of whichever employee a manager has selected
@@ -54,6 +116,16 @@ export default function AttendanceManagement() {
     },
   });
   const selfCheckInEnabled = attendanceSettings?.selfCheckInEnabled === true;
+
+  // Public holidays from today to 4 days ahead (banner under "Today").
+  const { data: upcomingHolidays = [] } = useQuery<{ name: string; tentative: boolean; startDate: string; endDate: string; daysLeft: number }[]>({
+    queryKey: ["/api/hr/holidays/upcoming"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/hr/holidays/upcoming");
+      return res.json();
+    },
+    staleTime: 30 * 60 * 1000,
+  });
 
   const { data: todayData, isLoading: isLoadingToday } = useQuery<{ record: any | null }>({
     queryKey: ["/api/attendance/today"],
@@ -184,7 +256,10 @@ export default function AttendanceManagement() {
     salaryData?.userName ||
     user?.fullName ||
     "User";
-  const summary = summaryData?.summary ? (Array.isArray(summaryData.summary) ? summaryData.summary : [summaryData.summary]) : [];
+  // Every profile of the person (main + child accounts) when the API sends them.
+  const summary = Array.isArray(summaryData?.summaries) && summaryData.summaries.length
+    ? summaryData.summaries
+    : summaryData?.summary ? (Array.isArray(summaryData.summary) ? summaryData.summary : [summaryData.summary]) : [];
   const salaryDetails = salaryData?.salaryDetails ? (Array.isArray(salaryData.salaryDetails) ? salaryData.salaryDetails : [salaryData.salaryDetails]) : [];
 
   return (
@@ -210,7 +285,7 @@ export default function AttendanceManagement() {
 
       {/* Check-In / Check-Out Card */}
       <div className="bg-white p-5 rounded-[4px] shadow-sm border border-slate-100 mb-4 flex items-center justify-between gap-4 dark:bg-zinc-900 dark:border-zinc-800">
-        <div>
+        <div className="min-w-0 flex-1">
           <p className="text-[13px] font-semibold text-slate-600 dark:text-zinc-300">Today, {format(new Date(), 'dd MMM yyyy')}</p>
           {!selfCheckInEnabled ? (
             <p className="text-[12px] text-slate-500 mt-1 dark:text-zinc-400 max-w-xl">
@@ -230,6 +305,29 @@ export default function AttendanceManagement() {
           ) : (
             <p className="text-[12px] text-slate-500 mt-1 dark:text-zinc-400">You haven't checked in today.</p>
           )}
+          {upcomingHolidays.map((h) => {
+            const dayLabel = (iso: string) => format(new Date(`${iso}T00:00:00`), "EEE, dd MMM");
+            const when = h.startDate === h.endDate ? dayLabel(h.startDate) : `${dayLabel(h.startDate)} – ${dayLabel(h.endDate)}`;
+            const countdown = h.daysLeft <= 0 ? "Today" : h.daysLeft === 1 ? "Tomorrow" : `In ${h.daysLeft} days`;
+            return (
+              <div key={`${h.name}-${h.startDate}`}
+                className="mt-3 flex items-center gap-3 rounded-md border border-emerald-200 bg-gradient-to-r from-emerald-50 via-teal-50 to-white px-3 py-2.5 dark:border-emerald-900 dark:from-emerald-950/60 dark:via-teal-950/40 dark:to-zinc-900">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-white shadow-sm">
+                  <PartyPopper className="h-[18px] w-[18px]" aria-hidden />
+                </span>
+                <div className="min-w-0">
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-400">
+                    {h.daysLeft <= 0 ? "Public holiday today" : "Upcoming public holiday"}
+                  </p>
+                  <p className="text-[13px] font-semibold text-slate-800 dark:text-zinc-100">{h.name}</p>
+                  <p className="text-[12px] text-slate-500 dark:text-zinc-400">
+                    {when}{h.tentative && " · date depends on moon sighting"}
+                  </p>
+                </div>
+                <span className="ml-auto shrink-0 rounded-full bg-emerald-600 px-3 py-1 text-[11px] font-bold text-white">{countdown}</span>
+              </div>
+            );
+          })}
         </div>
         <div className="flex items-center gap-2 shrink-0">
           {!selfCheckInEnabled ? (
@@ -459,33 +557,49 @@ export default function AttendanceManagement() {
                   <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Total Days</th>
                   <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Working Days</th>
                   <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Present</th>
-                  <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Late</th>
+                  <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Late Days</th>
+                  <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Late Time</th>
                   <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Half Day</th>
                   <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Leave</th>
                   <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Absent</th>
+                  <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Cutting</th>
                 </tr>
               </thead>
               <tbody>
                 {isLoadingSummary ? (
-                   <tr><td colSpan={8} className="py-10 text-center"><Loader2 className="h-6 w-6 animate-spin mx-auto text-slate-300" /></td></tr>
+                   <TableRowsSkeleton rows={4} cols={10} />
                 ) : isErrorSummary ? (
-                  <tr><td colSpan={8} className="py-10 text-center text-red-500">{(errorSummary as Error)?.message || "Failed to load summary."}</td></tr>
+                  <tr><td colSpan={10} className="py-10 text-center text-red-500">{(errorSummary as Error)?.message || "Failed to load summary."}</td></tr>
                 ) : summary.length === 0 ? (
-                  <tr><td colSpan={8} className="py-10 text-center text-slate-400">No summary found.</td></tr>
+                  <tr><td colSpan={10} className="py-10 text-center text-slate-400">No summary found.</td></tr>
                 ) : (
                   summary.map((s: any, idx: number) => (
-                    <tr key={idx} className="border-b border-slate-50 hover:bg-slate-50/50 dark:hover:bg-zinc-800 transition-colors bg-slate-50/30 dark:bg-zinc-900 dark:border-zinc-800">
+                    <Fragment key={idx}>
+                    <tr className="border-b border-slate-50 hover:bg-slate-50/50 dark:hover:bg-zinc-800 transition-colors bg-slate-50/30 dark:bg-zinc-900 dark:border-zinc-800">
                       <td className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">
                         {s.userName || displayUserName}
+                        {s.isMainProfile === false && (
+                          <span className="ml-2 rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:bg-sky-950 dark:text-sky-300">Child profile</span>
+                        )}
                       </td>
                       <td className="py-4 px-3 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{s.totalDays ?? 0}</td>
                       <td className="py-4 px-3 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{s.workingDays ?? 0}</td>
                       <td className="py-4 px-3 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{s.present ?? 0}</td>
                       <td className="py-4 px-3 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{s.late ?? 0}</td>
+                      <td className="py-4 px-3 text-[13px] font-semibold text-[#1e3a5f] dark:text-zinc-100">{s.calc ? hmText(s.calc.lateTotalMin) : "—"}</td>
                       <td className="py-4 px-3 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{s.halfDay ?? 0}</td>
                       <td className="py-4 px-3 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{s.leave ?? 0}</td>
                       <td className="py-4 px-3 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{s.absent ?? 0}</td>
+                      <td className="py-4 px-3 text-[13px] font-semibold text-red-600">{s.calc?.salary ? rs(s.calc.salary.totalCutting) : "—"}</td>
                     </tr>
+                    {s.calc && (
+                      <tr className="border-b border-slate-100 dark:border-zinc-800">
+                        <td colSpan={10} className="px-3 pb-3 pt-0 text-[12px] text-slate-600 dark:text-zinc-400">
+                          <MonthCalcLine c={s.calc} />
+                        </td>
+                      </tr>
+                    )}
+                    </Fragment>
                   ))
                 )}
               </tbody>
@@ -523,9 +637,19 @@ export default function AttendanceManagement() {
                 ) : (
                   salaryDetails.map((sd: any, idx: number) => (
                     <tr key={idx} className="border-b border-slate-50 hover:bg-slate-50/50 transition-colors bg-white dark:bg-zinc-900 dark:border-zinc-800">
-                      <td className="py-4 px-4 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{sd.userName || displayUserName}</td>
                       <td className="py-4 px-4 text-[13px] text-[#1e3a5f] dark:text-zinc-100">
-                        {sd.periodLabel || (
+                        {sd.userName || displayUserName}
+                        {sd.isMainProfile === false && (
+                          <span className="ml-2 rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:bg-sky-950 dark:text-sky-300">Child profile</span>
+                        )}
+                      </td>
+                      <td className="py-4 px-4 text-[13px] text-[#1e3a5f] dark:text-zinc-100">
+                        {sd.salaryMonth ? (
+                          <>
+                            <span className="font-semibold">{sd.salaryMonth}</span>
+                            {sd.periodLabel && <span className="block text-[11px] text-slate-400">Slip {sd.periodLabel}</span>}
+                          </>
+                        ) : sd.periodLabel || (
                           <>
                             {startDate ? format(startDate, 'dd MMM') : format(new Date(new Date().getFullYear(), new Date().getMonth(), 1), 'dd MMM')}
                             {' – '}
@@ -543,14 +667,21 @@ export default function AttendanceManagement() {
                       <td className="py-4 px-4 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{Number(sd.totalCutting || 0).toLocaleString()}</td>
                       <td className="py-4 px-4 text-[13px] text-[#1e3a5f] font-bold dark:text-zinc-100">{Number(sd.totalSalary || 0).toLocaleString()}</td>
                       <td className="py-4 px-4 text-left">
-                        <button
-                          onClick={() => handlePaymentToggle(idx)}
-                          className={`px-3 py-1.5 rounded-[4px] text-[11px] font-bold text-white transition-colors cursor-pointer border-none shadow-sm ${
-                            paymentStatuses[idx] ? "bg-[#059669] hover:bg-[#047857]" : "bg-amber-500 hover:bg-amber-600"
-                          }`}
-                        >
-                          {sd.paymentStatus === "paid" || paymentStatuses[idx] ? "Pay Received" : "Mark Received"}
-                        </button>
+                        {sd.paymentStatus === "paid" || (sd.slipId && paymentStatuses[sd.slipId]) ? (
+                          <span className="inline-flex items-center gap-1 text-[12px] font-semibold text-[#059669]">
+                            <CheckCircle2 className="h-3.5 w-3.5" /> Pay Received
+                          </span>
+                        ) : sd.slipId && sd.canMark ? (
+                          <button
+                            onClick={() => markReceived.mutate(sd.slipId)}
+                            disabled={markReceived.isPending}
+                            className="px-3 py-1.5 rounded-[4px] text-[11px] font-bold text-white transition-colors cursor-pointer border-none shadow-sm bg-amber-500 hover:bg-amber-600 disabled:opacity-60"
+                          >
+                            Mark Received
+                          </button>
+                        ) : (
+                          <span className="text-[12px] font-semibold text-amber-600">Not received</span>
+                        )}
                       </td>
                     </tr>
                   ))

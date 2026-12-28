@@ -138,8 +138,19 @@ function matchGmPackageFromQuotationItem(
 
   const rawDetail = String(item.detail || "").trim();
   const normalized = normalizeQuotationPackageLabel(rawDetail);
+  const unitUsdForName = Number(item.unitPrice);
   if (normalized) {
-    const exact = packages.find((p) => normalizeQuotationPackageLabel(p.name) === normalized);
+    // "KAP" and "KAP-Package" both normalize to "kap" (KAP $9999, KAP-Package $10999).
+    // When several packages share the name, the quotation's unit price decides
+    // (quotation 10218: "KAP" at $10999 → KAP-Package, not KAP $9999). (2026-12-28)
+    const exactAll = packages.filter((p) => normalizeQuotationPackageLabel(p.name) === normalized);
+    if (exactAll.length > 1 && unitUsdForName > 0) {
+      const byPrice = exactAll.find(
+        (p) => (p.orderDollar ?? p.priceUsd) === unitUsdForName || p.priceUsd === unitUsdForName,
+      );
+      if (byPrice) return byPrice;
+    }
+    const exact = exactAll[0];
     if (exact) return exact;
     const byNameLen = [...packages].sort((a, b) => b.name.length - a.name.length);
     for (const pkg of byNameLen) {
@@ -538,6 +549,21 @@ export default function GmPoolAddGm() {
     isServiceDeptRole && Boolean(companyProfile?.lastGm?.memberId);
   const rcRenewalFlow = serviceRenewalRc || serviceRcFromExistingGm || linkedRenewalRc;
 
+  const { data: packagesData, isLoading: loadingPackages } = useQuery<{ packages: GmPackage[] }>({
+    queryKey: ["gm-packages"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/gm-packages");
+      return res.json();
+    },
+    staleTime: 5 * 60 * 1000,
+  });
+
+  // KWA is a top-up on a running account: any number can be added for the same company /
+  // Member ID, so the active-GM and Member ID duplicate blocks do not apply to it.
+  const formPackageName =
+    (packagesData?.packages?.length ? packagesData.packages : fallbackPackages).find((p) => p.id === form.packageId)?.name || "";
+  const isKwaGm = form.type.trim().toLowerCase() === "kwa" || /kwa/i.test(formPackageName);
+
   const { data: gmDupCheckData } = useQuery<{ memberIdExists?: boolean; orderIdExists?: boolean; companyExists?: boolean; lastExpiry?: string | null; dropoutOnly?: boolean; ncAllowed?: boolean }>({
     queryKey: [
       "check-gm-duplicates",
@@ -547,6 +573,7 @@ export default function GmPoolAddGm() {
       companySelection.id,
       editRow?.id,
       form.type,
+      formPackageName,
       serviceRenewalRc,
       rcRenewalFlow,
     ],
@@ -558,6 +585,7 @@ export default function GmPoolAddGm() {
       const cid = companySelection.id || linkedCustomerId;
       if (cid) params.set("customerId", cid);
       if (form.type) params.set("entryType", form.type);
+      if (formPackageName) params.set("packageName", formPackageName);
       // Editing/resubmitting re-sends this same entry's own Member Id/Order Id —
       // exclude it so it doesn't permanently "collide with itself".
       if (editRow?.id) params.set("excludeId", editRow.id);
@@ -597,26 +625,27 @@ export default function GmPoolAddGm() {
     // Editing/resubmitting never changes the company (the field is locked) —
     // this company obviously already exists as a customer, so the check is moot.
     if (editRow) return false;
-    if (gmDupCheckData?.companyExists && !rcRenewalFlow) return true;
+    if (gmDupCheckData?.companyExists && !rcRenewalFlow && !isKwaGm) return true;
     if (companySelection.id) return false;
     if (!companyNameToValidate || companyNameToValidate.length < 2) return false;
     if (duplicateCheckData?.hasMatches || (duplicateCheckData?.duplicates && duplicateCheckData.duplicates.length > 0)) {
       return true;
     }
     return false;
-  }, [editRow, companySelection.id, gmDupCheckData?.companyExists, companyNameToValidate, duplicateCheckData, rcRenewalFlow]);
+  }, [editRow, companySelection.id, gmDupCheckData?.companyExists, companyNameToValidate, duplicateCheckData, rcRenewalFlow, isKwaGm]);
 
   const companyDuplicateMessage = useMemo(() => {
-    if (gmDupCheckData?.companyExists && !rcRenewalFlow) return "This company already has an active GM entry.";
+    if (gmDupCheckData?.companyExists && !rcRenewalFlow && !isKwaGm) return "This company already has an active GM entry.";
     if (!companySelection.id) return "A customer with this name already exists — search and select them instead.";
     return "Company already exists.";
-  }, [gmDupCheckData?.companyExists, companySelection.id, rcRenewalFlow]);
+  }, [gmDupCheckData?.companyExists, companySelection.id, rcRenewalFlow, isKwaGm]);
 
   const isMemberIdDuplicate = useMemo(() => {
     if (rcRenewalFlow && isRcGmEntryType(form.type)) return false;
+    if (isKwaGm) return false;
     if (!memberIdInput) return false;
     return !!gmDupCheckData?.memberIdExists;
-  }, [memberIdInput, gmDupCheckData?.memberIdExists, rcRenewalFlow, form.type]);
+  }, [memberIdInput, gmDupCheckData?.memberIdExists, rcRenewalFlow, form.type, isKwaGm]);
 
   const isOrderIdDuplicate = useMemo(() => {
     if (rcRenewalFlow && isRcGmEntryType(form.type)) return false;
@@ -628,15 +657,6 @@ export default function GmPoolAddGm() {
   const isSalesExecutive = userRole === "sales_executive";
   const isSuperHod = userRole === "super_hod";
   const isSalesManager = userRole === "sales_manager";
-
-  const { data: packagesData, isLoading: loadingPackages } = useQuery<{ packages: GmPackage[] }>({
-    queryKey: ["gm-packages"],
-    queryFn: async () => {
-      const res = await apiRequest("GET", "/api/gm-packages");
-      return res.json();
-    },
-    staleTime: 5 * 60 * 1000,
-  });
 
   const { data, isLoading, isError } = useQuery<GmPoolResponse>({
     queryKey: ["/api/gm-pool", page, pageSize, search, companySelection.id],
@@ -658,13 +678,12 @@ export default function GmPoolAddGm() {
   // "active"). Without this, a company whose only GM was ever Rejected or
   // Withdrawn could never get a new GM again from this form.
   const hasActiveGmForSelectedCompany = useMemo(() => {
-    if (rcRenewalFlow) return false;
-    if (!companySelection.id || !data?.data) return false;
-    return data.data.some((row) => {
-      const s = (row.status || "").toLowerCase().trim();
-      return s !== "rejected" && s !== "cancelled" && s !== "withdrawn";
-    });
-  }, [companySelection.id, data?.data, rcRenewalFlow]);
+    if (rcRenewalFlow || isKwaGm) return false;
+    // Expired GMs do not block (NC after 1 year / Renewal within a year): use the
+    // server's expiry-aware active check (GM_ACTIVE_SQL) instead of any past row.
+    if (!companySelection.id) return false;
+    return !!gmDupCheckData?.companyExists;
+  }, [companySelection.id, gmDupCheckData?.companyExists, rcRenewalFlow, isKwaGm]);
 
   useEffect(() => {
     if (!linkedRenewalRc || !linkedCustomerId || companySelection.id) return;

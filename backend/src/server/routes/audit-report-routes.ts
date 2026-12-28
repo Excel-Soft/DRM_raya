@@ -154,12 +154,12 @@ const PL_PEOPLE_SQL = `
 
 /**
  * Office location for the Dept. Size report. Lahore Gulberg is closed and its people moved to
- * DHA Raya, so every Lahore spelling (Lahore, Lahore Gulberg/Gulburg, DHA Raya) = "DHA Raya".
+ * DHA Raya, so every Lahore spelling (Lahore, Lahore Gulberg/Gulburg, DHA Raya) = "Lahore" (2026-12-24, user).
  */
 function normLocation(v: unknown): string {
   const s = String(v ?? "").trim();
   if (!s) return "Not set";
-  if (/lahore|gul[bp]|dha|raya/i.test(s)) return "DHA Raya";
+  if (/lahore|gul[bp]|dha|raya/i.test(s)) return "Lahore";
   return s.replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
@@ -170,6 +170,7 @@ function normLocation(v: unknown): string {
  */
 function plLocation(v: unknown): string {
   if (/gul[bp]/i.test(String(v ?? ""))) return "Lahore Gulberg";
+  if (/lahore|dha|raya/i.test(String(v ?? ""))) return "DHA Raya";
   return normLocation(v);
 }
 
@@ -201,14 +202,30 @@ function personCostHeads(o: {
   return out;
 }
 
-async function buildDeptWise(start: string, end: string, opts: { mainAccountOnly?: boolean } = {}) {
+/** Office group for the Dept. Wise office filter (2026-12-24): every Lahore spelling (Lahore,
+ *  Gulberg/Gulburg, DHA Raya) = Lahore; Sialkot-Webexcels / Sialkot-Welc = Sialkot. */
+const OFFICE_GROUP_SQL = (x: string) => `CASE WHEN ${x} ~* 'lahore|raya|gul[bp]|dha' THEN 'Lahore'
+  WHEN ${x} ~* 'sialkot' THEN 'Sialkot' WHEN ${x} ~* 'gujranwala' THEN 'Gujranwala'
+  WHEN ${x} ~* 'wazirabad' THEN 'Wazirabad' WHEN ${x} ~* 'karachi' THEN 'Karachi'
+  ELSE coalesce(nullif(initcap(btrim(${x})), ''), 'Not set') END`;
+function officeGroup(v: unknown): string {
+  const s = String(v ?? "").trim();
+  if (/lahore|raya|gul[bp]|dha/i.test(s)) return "Lahore";
+  for (const o of ["Sialkot", "Gujranwala", "Wazirabad", "Karachi"]) if (new RegExp(o, "i").test(s)) return o;
+  return s ? s.replace(/\b\w/g, (c) => c.toUpperCase()) : "Not set";
+}
+
+async function buildDeptWise(start: string, end: string, opts: { mainAccountOnly?: boolean; office?: string } = {}) {
     const client = await pool.connect();
     try {
       await client.query("BEGIN READ ONLY");
       await client.query("SET LOCAL statement_timeout = '30s'");
       const range = [start, end];
+      const office = String(opts.office || "").trim();
+      // Office filter: invoices by the creator's branch, expenses by their office ('' = all).
+      const rangeOffice = [start, end, office];
 
-      const [deptRes, peopleRes, commRes, gmRes, vasRes, invRes, expRes, rewardRes] = await Promise.all([
+      const [deptRes, peopleRes, commRes, gmRes, vasRes, invRes, expRes, rewardRes, officeRes] = await Promise.all([
         client.query(`SELECT name, sort_order, office_share, vas_revenue, sales_metrics, project_departments
                         FROM drm.audit_report_departments ORDER BY sort_order, name`),
         // One person = all active accounts sharing an attendance ID.
@@ -223,13 +240,13 @@ async function buildDeptWise(start: string, end: string, opts: { mainAccountOnly
                AND nullif(btrim(u.attendance_id), '') IS NOT NULL AND btrim(u.attendance_id) NOT IN ('0', '-')
           )
           SELECT a.att,
-                 (array_agg(a.full_name ORDER BY (coalesce(a.username, '') ~ '_uid'), a.full_name))[1] AS name,
-                 (array_agg(a.branch ORDER BY (coalesce(a.username, '') ~ '_uid')))[1] AS branch,
+                 (array_agg(a.full_name ORDER BY (a.full_name ~ '\\(\\s*[A-Za-z]{1,3}\\s*\\)\\s*$'), (coalesce(a.username, '') ~ '_uid'), a.full_name))[1] AS name,
+                 (array_agg(a.branch ORDER BY (a.full_name ~ '\\(\\s*[A-Za-z]{1,3}\\s*\\)\\s*$'), (coalesce(a.username, '') ~ '_uid')))[1] AS branch,
                  min(a.join_date) FILTER (WHERE a.join_date ~ '^\\d{4}-\\d{2}-\\d{2}') AS join_date,
                  sum(a.gross)::float8 AS gross,
                  count(*)::int AS accounts,
                  NULL::text AS account_names,
-                 coalesce(d.department, (array_agg(a.fd ORDER BY (coalesce(a.username, '') ~ '_uid')) FILTER (WHERE a.fd IS NOT NULL))[1], '${UNASSIGNED}') AS department
+                 coalesce(d.department, (array_agg(a.fd ORDER BY (a.full_name ~ '\\(\\s*[A-Za-z]{1,3}\\s*\\)\\s*$'), (coalesce(a.username, '') ~ '_uid')) FILTER (WHERE a.fd IS NOT NULL))[1], '${UNASSIGNED}') AS department
             FROM acc a
             LEFT JOIN drm.audit_report_employee_departments d ON d.attendance_id = a.att
            GROUP BY a.att, d.department`),
@@ -297,7 +314,9 @@ async function buildDeptWise(start: string, end: string, opts: { mainAccountOnly
             ) ss
            WHERE coalesce(i.is_deleted, false) = false AND i.paid_at >= $1::date AND i.paid_at < $2::date + 1
              AND ss.pd IS NOT NULL
-           GROUP BY 1`, range),
+             AND ($3::text = '' OR i.created_by_user_id IN (
+                   SELECT cu.id FROM drm.users cu WHERE ${OFFICE_GROUP_SQL("cu.branch")} = $3::text))
+           GROUP BY 1`, rangeOffice),
         // Office expenses by head, with the admin's category for the head.
         client.query(`
           SELECT o.expense_head AS head_id, a.code, a.name, h.category,
@@ -306,7 +325,8 @@ async function buildDeptWise(start: string, end: string, opts: { mainAccountOnly
             LEFT JOIN drm.account_heads a ON a.id::text = o.expense_head
             LEFT JOIN drm.audit_report_expense_heads h ON h.account_head_id = o.expense_head
            WHERE o.expense_date >= $1::date AND o.expense_date < $2::date + 1
-           GROUP BY 1, 2, 3, 4`, range),
+             AND ($3::text = '' OR ${OFFICE_GROUP_SQL("o.office")} = $3::text)
+           GROUP BY 1, 2, 3, 4`, rangeOffice),
         // Rewards paid on the old DRM salary sheet (sheet made early the next month).
         client.query(`
           SELECT btrim(lu.att_id::text) AS att,
@@ -317,6 +337,13 @@ async function buildDeptWise(start: string, end: string, opts: { mainAccountOnly
              AND date_trunc('month', left(s.create_date::text, 10)::date - 5) >= date_trunc('month', $1::date)
              AND date_trunc('month', left(s.create_date::text, 10)::date - 5) <= $2::date
            GROUP BY 1`, range),
+        // Offices for the filter: people's branches + expense offices.
+        client.query(`
+          SELECT DISTINCT ${OFFICE_GROUP_SQL("x")} AS office FROM (
+            SELECT branch AS x FROM drm.users WHERE is_active = true AND nullif(btrim(branch), '') IS NOT NULL
+               AND nullif(btrim(attendance_id), '') IS NOT NULL AND btrim(attendance_id) NOT IN ('0', '-')
+            UNION SELECT DISTINCT office FROM drm.office_expenses WHERE nullif(btrim(office), '') IS NOT NULL
+          ) s ORDER BY 1`),
       ]);
       await client.query("COMMIT");
 
@@ -353,8 +380,8 @@ async function buildDeptWise(start: string, end: string, opts: { mainAccountOnly
         return { headId: r.head_id, code: r.code, name: r.name, category: cat, autoExcluded: !r.category && cat === "EXCLUDE", amount: round(amount), entries: r.entries };
       }).sort((a: any, b: any) => b.amount - a.amount);
 
-      // People
-      const people = peopleRes.rows.map((r: any) => {
+      // People (only the selected office's people when an office is picked)
+      const people = peopleRes.rows.filter((r: any) => !office || officeGroup(r.branch) === office).map((r: any) => {
         const join = parseJoin(r.join_date);
         const effFrom = join && join > from ? join : from;
         const months = monthsBetween(effFrom, to);
@@ -452,15 +479,17 @@ async function buildDeptWise(start: string, end: string, opts: { mainAccountOnly
         };
       }).filter((d) => d.teamSize > 0 || d.revenue > 0 || d.ownExpenses > 0);
 
+      const totalKeys = ["teamSize", "grossMonthly", "salaries", "commission", "reward", "ownExpenses", "officeShare", "invoiceEarned", "vasEarned", "extraDiscount", "broughtIn", "revenue", "cost", "net"];
+      // Zeros to start, so an office with no team (e.g. Gujranwala) still has totals.
       const totals = departments.reduce((t: any, d) => {
-        for (const k of ["teamSize", "grossMonthly", "salaries", "commission", "reward", "ownExpenses", "officeShare", "invoiceEarned", "vasEarned", "extraDiscount", "broughtIn", "revenue", "cost", "net"]) {
-          t[k] = round((t[k] || 0) + (d as any)[k]);
-        }
+        for (const k of totalKeys) t[k] = round((t[k] || 0) + (d as any)[k]);
         return t;
-      }, {});
+      }, Object.fromEntries(totalKeys.map((k) => [k, 0])));
 
       return {
         range: { start, end, months: rangeMonths },
+        office: office || null,
+        offices: officeRes.rows.map((r: any) => String(r.office)),
         adminHeads: adminHeadsList.map((h) => ({ name: h.name, amount: round(h.amount) })),
         deptHeads: Object.fromEntries(Array.from(deptHeadMap.keys()).map((k) => [k, deptHeadsFor(k).map((h) => ({ name: h.name, amount: round(h.amount) }))])),
         adminExpenses: round(adminTotal),
@@ -488,7 +517,8 @@ export function registerAuditReportRoutes(app: Express) {
       return res.status(400).json({ error: "start and end dates (YYYY-MM-DD) are required" });
     }
     try {
-      res.json(await buildDeptWise(start, end));
+      const office = String(req.query.office || "").trim().slice(0, 40);
+      res.json(await buildDeptWise(start, end, { office }));
     } catch (error) {
       console.error("[audit-reports] dept-wise error", error);
       res.status(500).json({ error: "Failed to build the report" });
@@ -527,11 +557,11 @@ export function registerAuditReportRoutes(app: Express) {
                AND nullif(btrim(u.attendance_id), '') IS NOT NULL AND btrim(u.attendance_id) NOT IN ('0', '-')
           )
           SELECT a.att,
-                 (array_agg(a.full_name ORDER BY (coalesce(a.username, '') ~ '_uid'), a.full_name))[1] AS name,
-                 (array_agg(a.branch ORDER BY (coalesce(a.username, '') ~ '_uid')))[1] AS branch,
+                 (array_agg(a.full_name ORDER BY (a.full_name ~ '\\(\\s*[A-Za-z]{1,3}\\s*\\)\\s*$'), (coalesce(a.username, '') ~ '_uid'), a.full_name))[1] AS name,
+                 (array_agg(a.branch ORDER BY (a.full_name ~ '\\(\\s*[A-Za-z]{1,3}\\s*\\)\\s*$'), (coalesce(a.username, '') ~ '_uid')))[1] AS branch,
                  sum(a.gross)::float8 AS gross,
                  min(a.jd) AS join_date,
-                 coalesce(d.department, (array_agg(a.fd ORDER BY (coalesce(a.username, '') ~ '_uid')) FILTER (WHERE a.fd IS NOT NULL))[1], '${UNASSIGNED}') AS department,
+                 coalesce(d.department, (array_agg(a.fd ORDER BY (a.full_name ~ '\\(\\s*[A-Za-z]{1,3}\\s*\\)\\s*$'), (coalesce(a.username, '') ~ '_uid')) FILTER (WHERE a.fd IS NOT NULL))[1], '${UNASSIGNED}') AS department,
                  l.location
             FROM acc a
             LEFT JOIN drm.audit_report_employee_departments d ON d.attendance_id = a.att
@@ -647,8 +677,8 @@ export function registerAuditReportRoutes(app: Express) {
            WHERE nullif(btrim(u.attendance_id), '') IS NOT NULL AND btrim(u.attendance_id) NOT IN ('0', '-')
         )
         SELECT a.att,
-               (array_agg(a.full_name ORDER BY a.is_active DESC, (coalesce(a.username, '') ~ '_uid'), a.full_name))[1] AS name,
-               (array_agg(a.branch ORDER BY a.is_active DESC, (coalesce(a.username, '') ~ '_uid')))[1] AS branch,
+               (array_agg(a.full_name ORDER BY a.is_active DESC, (a.full_name ~ '\\(\\s*[A-Za-z]{1,3}\\s*\\)\\s*$'), (coalesce(a.username, '') ~ '_uid'), a.full_name))[1] AS name,
+               (array_agg(a.branch ORDER BY a.is_active DESC, (a.full_name ~ '\\(\\s*[A-Za-z]{1,3}\\s*\\)\\s*$'), (coalesce(a.username, '') ~ '_uid')))[1] AS branch,
                bool_or(a.is_active) AS active,
                count(*) FILTER (WHERE a.is_active)::int AS profiles,
                min(a.jd) AS join_date,

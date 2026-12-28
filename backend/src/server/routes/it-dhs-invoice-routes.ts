@@ -13,6 +13,12 @@
  * lines PKR); grossPkr is the line before discount.
  * accountStatus: Approved (Accounts Paid), Pending, Rejected (Not Pay / HOD Cancel / Cancelled).
  * Viewers: IT Manager, HOD, Admin (same as the IT Quotation Report).
+ *
+ * basis=paid (2026-12-24): money RECEIVED in the range instead of invoices made — one row per
+ * payment x Domain Hosting line, dated by the payment, amount = payment x the line's share of
+ * its invoice (line PKR / all lines PKR), the same split as Audit → Expense Report, so the
+ * month totals match its IT Department. Old DRM webxl_payments + new-app ledger 'Invoice
+ * Payment' credits not copied from it; Free / Delay payments are not money and are left out.
  */
 import type { Express } from "express";
 import { pool } from "../db";
@@ -89,7 +95,7 @@ x as (
 r as (
   select x.*,
          case when t.lines_pkr > 0 then least(1, t.inv_pkr / t.lines_pkr) else 1 end as ratio,
-         t.inv_pkr, t.item_count
+         t.inv_pkr, t.item_count, t.lines_pkr
     from x
     join drm.invoices i on i.id = x.invoice_id
    cross join lateral (select
@@ -145,6 +151,7 @@ select r.invoice_id as "invoiceId", r.invoice_number as "invoiceNumber", to_char
        round(r.usd * r.ratio, 2)::float as usd, round(r.pkr * r.ratio)::float as pkr, round(r.pkr)::float as "grossPkr",
        r.account_status as "accountStatus",
        round(r.inv_pkr)::float as "invoicePkr", r.item_count::int as "invoiceItems",
+       coalesce(r.lines_pkr, 0)::float as "invoiceLinesPkr",
        (count(*) over (partition by r.invoice_id))::int as "invoiceDhsLines",
        coalesce(nullif(btrim(u.full_name), ''), u.name, u.username) as "createdBy",
        case when r.legacy_flag = '1' or initcap(btrim(coalesce(r.quotation_type, ''))) = 'Renewal'
@@ -167,6 +174,63 @@ select r.invoice_id as "invoiceId", r.invoice_number as "invoiceNumber", to_char
  order by r.created_at desc, r.invoice_number, r.ord
 `;
 
+/** Payments received in [$1, $2] (Pakistan dates). key: L:<old invoice id> or I:<new-app invoice id>. */
+const PAYMENTS_SQL = `
+  select 'L:' || btrim(p.invoice_id::text) as key, left(p.create_date::text, 10) as paid_on,
+         coalesce(substring(replace(p.amount::text, ',', '') from '-?[0-9]+(?:[.][0-9]+)?')::numeric, 0)::float as amount,
+         case lower(btrim(coalesce(p.method::text, ''))) when 'cash' then 'Cash' when 'bank transfar' then 'Bank Transfer'
+              when '' then 'Not set' else initcap(btrim(p.method::text)) end as method,
+         nullif(nullif(btrim(p.receipt_number::text), ''), '0') as receipt,
+         (select case when i.create_date::text ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}' and left(i.create_date::text, 4) <> '0000'
+                      then left(i.create_date::text, 10) end
+            from legacy_archive.webxl_invoice i where i.invoice_id::text = p.invoice_id::text limit 1) as inv_on
+    from legacy_archive.webxl_payments p
+   where p.create_date::text ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}' and left(p.create_date::text, 4) <> '0000'
+     and left(p.create_date::text, 10)::date between $1::date and $2::date
+     and lower(btrim(coalesce(p.method::text, ''))) not in ('free', 'delay')
+  union all
+  select 'I:' || le.reference_id::text,
+         to_char(((coalesce(le.date, le.entry_date, le.created_at) at time zone current_setting('TimeZone')) at time zone 'Asia/Karachi')::date, 'YYYY-MM-DD'),
+         le.amount::float,
+         case when coalesce(inv.payment_method, '') ~* 'cash' then 'Cash'
+              when coalesce(inv.payment_method, '') ~* 'bank|transf|online' then 'Bank Transfer'
+              when coalesce(btrim(inv.payment_method), '') = '' then 'Not set' else initcap(btrim(inv.payment_method)) end,
+         nullif(nullif(btrim(le.receipt_number::text), ''), '0'),
+         to_char(((inv.created_at at time zone current_setting('TimeZone')) at time zone 'Asia/Karachi')::date, 'YYYY-MM-DD')
+    from drm.ledger_entries le
+    join drm.invoices inv on inv.id::text = le.reference_id::text
+   where le.reference_type = 'Invoice' and le.category = 'Invoice Payment' and le.entry_type = 'Credit'
+     and le.reversal_of_id is null
+     and coalesce(inv.payment_method, '') !~* '^\\s*(free|delay)\\s*$'
+     and not exists (select 1 from migration_meta.migration_legacy_ids lm
+                      where lm.modern_table = 'ledger_entries' and lm.modern_id = le.id::text)
+     and ((coalesce(le.date, le.entry_date, le.created_at) at time zone current_setting('TimeZone')) at time zone 'Asia/Karachi')::date
+         between $1::date and $2::date`;
+
+/** Invoice lines -> one row per payment received in the range (see basis=paid above). */
+function linesByPayment(lines: any[], payments: any[]) {
+  const byKey = new Map<string, any[]>();
+  const add = (k: string, r: any) => byKey.set(k, [...(byKey.get(k) ?? []), r]);
+  for (const r of lines) {
+    add(`I:${r.invoiceId}`, r);
+    const m = /^LEG-0*(\d+)$/.exec(String(r.invoiceNumber || ""));
+    if (m) add(`L:${m[1]}`, r);
+  }
+  const out: any[] = [];
+  for (const p of payments) {
+    for (const r of byKey.get(p.key) ?? []) {
+      const share = r.invoiceLinesPkr > 0 ? Math.min(1, r.grossPkr / r.invoiceLinesPkr) : 1 / Math.max(1, r.invoiceItems || 1);
+      out.push({
+        ...r,
+        invoiceDate: r.date, date: p.paid_on,
+        pkr: Math.round(p.amount * share), usd: 0,
+        paidAmount: p.amount, paidShare: Math.round(share * 1000) / 1000, paidMethod: p.method, paidReceipt: p.receipt,
+      });
+    }
+  }
+  return out.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : String(a.invoiceNumber).localeCompare(String(b.invoiceNumber))));
+}
+
 export function registerItDhsInvoiceRoutes(app: Express) {
   app.get("/api/reports/it-dhs-invoices", async (req, res) => {
     const u = req.user as any;
@@ -183,10 +247,21 @@ export function registerItDhsInvoiceRoutes(app: Express) {
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
-      await client.query("SET LOCAL statement_timeout = '30s'");
+      await client.query(`SET LOCAL statement_timeout = '${String(req.query.basis ?? "") === "paid" ? 45 : 30}s'`);
       // JIT compiling this query costs ~3.5s; the query itself runs in under 1s.
       await client.query("SET LOCAL jit = off");
-      const { rows } = await client.query(DHS_INVOICES_SQL, [start, end]);
+      let rows: any[];
+      if (String(req.query.basis ?? "") === "paid") {
+        // A payment can be for an older invoice: load lines from the oldest paid invoice (less a
+        // week for date-basis slack; the whole history takes ~25s, a few months well under 5s).
+        const pays = (await client.query(PAYMENTS_SQL, [start, end])).rows;
+        const oldest = pays.map((p: any) => p.inv_on).filter(Boolean).sort()[0] ?? start;
+        const from = new Date(Date.parse(`${oldest < start ? oldest : start}T00:00:00Z`) - 7 * 864e5).toISOString().slice(0, 10);
+        const lines = pays.length ? (await client.query(DHS_INVOICES_SQL, [from, end])).rows : [];
+        rows = linesByPayment(lines, pays);
+      } else {
+        rows = (await client.query(DHS_INVOICES_SQL, [start, end])).rows;
+      }
       await client.query("COMMIT");
       res.json({ rows });
     } catch (e: any) {

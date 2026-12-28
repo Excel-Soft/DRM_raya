@@ -301,6 +301,11 @@ export function registerLoanRoutes(app: Express) {
       res.status(201).json(record);
     } catch (error) {
       console.error("[LOAN] Error creating loan request:", error);
+      // Amount / instalment rule failures from LoanRepository.create: show the real reason.
+      const msg = error instanceof Error ? error.message : "";
+      if (/must be greater than zero|cannot be negative|cannot exceed total amount/.test(msg)) {
+        return res.status(400).json({ error: msg });
+      }
       res.status(500).json({ error: "Failed to create loan request" });
     }
   });
@@ -360,6 +365,11 @@ export function registerLoanRoutes(app: Express) {
       res.status(201).json(record);
     } catch (error) {
       console.error("[LOAN_ADMIN] Error creating loan request:", error);
+      // Amount / instalment rule failures from LoanRepository.create: show the real reason.
+      const msg = error instanceof Error ? error.message : "";
+      if (/must be greater than zero|cannot be negative|cannot exceed total amount/.test(msg)) {
+        return res.status(400).json({ error: msg });
+      }
       res.status(500).json({ error: "Failed to create loan request" });
     }
   });

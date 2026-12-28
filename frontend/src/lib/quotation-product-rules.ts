@@ -87,10 +87,12 @@ export function computeLineItemUsd(
 
 export const QUOTATION_TYPE_OPTIONS = ["New", "Renewal", "Ec", "Rc-Up", "Kwa", "Psa"] as const;
 
-/** Legacy PHP: quote without a per-service follow-up (Alibaba-related catalog). */
-export function isQuotableWithoutFollowUp(productName: string): boolean {
-  const name = String(productName || "").toLowerCase();
-  if (!name) return false;
-  const keys = ["alibaba", "product posting", "minisite", "listing page", "verified supplier"];
-  return keys.some((k) => name.includes(k));
+/**
+ * No product may be quoted without a follow-up (user decision 2026-12-23): the old
+ * exemption for Alibaba Product Posting / Minisite / Listing Page / Verified Supplier is
+ * removed. The automatic Listing Page / Minisite invoices of a New GM do not use
+ * quotations (gm-invoice-generation.service.ts), so they are unaffected.
+ */
+export function isQuotableWithoutFollowUp(_productName: string): boolean {
+  return false;
 }

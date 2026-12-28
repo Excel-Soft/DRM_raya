@@ -8,6 +8,7 @@ import { ActivityLogService } from "./services/activity-service";
 import { sendApiError, sendError, ApiError } from "../utils/api-error";
 import { ValidationService } from "./services/validation.service";
 import { notifyFromSql, notifyUserIds } from "../utils/action-notify";
+import { leaveSeesAll, myTeamMemberIds } from "../utils/leave-team-scope";
 
 // Resolve the caller's effective (active) role from the auth payload.
 function callerRole(req: any): string {
@@ -72,7 +73,11 @@ export function registerLeaveRoutes(app: Express) {
         return res.status(403).json({ error: "You are not authorized to view all leave requests." });
       }
       const requests = await leaveRequestRepository.findAll();
-      res.json(requests);
+      // Managers see only their own team's leaves (drm.user_team_members); admin / HOD /
+      // Account Manager see everyone. (2026-12-28)
+      if (leaveSeesAll(req)) return res.json(requests);
+      const team = await myTeamMemberIds(req);
+      res.json(requests.filter((r: any) => team.has(String(r.userId ?? r.user_id ?? ""))));
     } catch (error) {
       console.error("Error fetching all leave requests:", error);
       res.status(500).json({ error: "Failed to fetch leave requests" });

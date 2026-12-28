@@ -2,6 +2,7 @@ import { FormEvent, useState, useEffect } from "react";
 import { useLocation } from "wouter";
 import { Loader2, ArrowLeft, Eye, EyeOff } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
+import { markUserActivity } from "@/hooks/use-idle-logout";
 
 const api = {
   async login(body: { email: string; password: string }) {
@@ -135,6 +136,8 @@ export default function AuthPage() {
       } else if (mode === "login") {
         const { token, user } = await api.login({ email, password });
         sessionStorage.setItem("token", token);
+        // Fresh login: restart the 45-minute idle clock (use-idle-logout).
+        markUserActivity();
         // A fresh login is never an impersonation (stale flag made the role switcher
         // list every role and "Stop Impersonation" for normal users).
         sessionStorage.removeItem("isImpersonating");
@@ -183,6 +186,7 @@ export default function AuthPage() {
           lead_executive: "/dashboard/lead-executive",
           marketing_manager: "/dashboard/marketing-manager",
           complaint_manager: "/dashboard/complaint-manager",
+          expense_editor: "/office/expenses",
         };
         const destination = ROLE_DASHBOARDS[role] || "/dashboard";
         setLocation(destination);

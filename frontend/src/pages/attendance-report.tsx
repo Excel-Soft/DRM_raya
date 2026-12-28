@@ -28,6 +28,35 @@ const DIRECT_SAVE_ROLES = ["admin", "super_hod", "hod", "account_manager"];
 const TIME_RE = /^([01]?\d|2[0-3]):[0-5]\d$/;
 const LATE_RE = /^\d{1,3}:[0-5]?\d$/;
 
+// Shift of the person on that day (same choice as the attendance engine).
+type DayShift = {
+  name: string; timeIn: string; timeOut: string; grace: number;
+  countLate: boolean; countEarly: boolean; is24h: boolean; offDay: boolean; holiday: string | null;
+};
+const toMin = (t: string) => { const [h, m] = t.split(":").map(Number); return h * 60 + m; };
+
+/**
+ * late/absent from Time In / Time Out and the shift, like the attendance engine:
+ * late = minutes after shift start beyond the grace + minutes left before shift end.
+ * Either time empty → "True" (absent / leave). Returns null while a time is half-typed.
+ */
+function autoLateAbsent(timeIn: string, timeOut: string, sh: DayShift | undefined): string | null {
+  const tin = timeIn.trim(), tout = timeOut.trim();
+  if (!tin || !tout) return "True";
+  if (!TIME_RE.test(tin) || !TIME_RE.test(tout) || !sh) return null;
+  if (sh.is24h || sh.holiday || sh.offDay || !sh.countLate) return "0:0";
+  const night = toMin(sh.timeOut) <= toMin(sh.timeIn);
+  const start = toMin(sh.timeIn);
+  const end = night ? toMin(sh.timeOut) + 1440 : toMin(sh.timeOut);
+  // night shift: a time well before the shift start belongs to the next morning
+  const rel = (t: string) => { const m = toMin(t); return night && m < start - 240 ? m + 1440 : m; };
+  const first = rel(tin), last = rel(tout);
+  let mins = 0;
+  if (first - start > sh.grace) mins += first - start - sh.grace;
+  if (sh.countEarly && end - last > 0) mins += end - last;
+  return `${Math.floor(mins / 60)}:${mins % 60}`;
+}
+
 type SalaryDistribution = {
   status: "success" | "error";
   message?: string;
@@ -64,6 +93,20 @@ export default function AttendanceReport() {
   const [fetchParams, setFetchParams] = useState<{ userId: string; startDate: string; endDate: string } | null>(null);
   const [page, setPage] = useState(1);
   const [editForm, setEditForm] = useState<EditForm | null>(null);
+  const { data: editShift } = useQuery<DayShift>({
+    queryKey: ["/api/attendance-process/shift", editForm?.userId, editForm?.date],
+    enabled: !!editForm?.userId && !!editForm?.date,
+    staleTime: 60_000,
+    queryFn: () => apiRequestJson("GET", `/api/attendance-process/shift?userId=${encodeURIComponent(editForm!.userId)}&date=${editForm!.date}`),
+  });
+  // Time In / Time Out edited → late/absent recalculated from the shift (still editable by hand)
+  const setTime = (field: "timeIn" | "timeOut", value: string) =>
+    setEditForm((f) => {
+      if (!f) return f;
+      const next = { ...f, [field]: value };
+      const late = autoLateAbsent(next.timeIn, next.timeOut, editShift);
+      return late == null ? next : { ...next, lateAbsent: late };
+    });
   const PAGE_SIZE = 50;
   const canSaveDirect = DIRECT_SAVE_ROLES.includes(normalizeRole(sessionStorage.getItem("userRole") || ""));
 
@@ -417,7 +460,7 @@ export default function AttendanceReport() {
                 <Input
                   value={editForm.timeIn}
                   placeholder="09:00"
-                  onChange={(e) => setEditForm((f) => (f ? { ...f, timeIn: e.target.value } : f))}
+                  onChange={(e) => setTime("timeIn", e.target.value)}
                   className="h-8 text-xs"
                 />
               </div>
@@ -426,7 +469,7 @@ export default function AttendanceReport() {
                 <Input
                   value={editForm.timeOut}
                   placeholder="18:00"
-                  onChange={(e) => setEditForm((f) => (f ? { ...f, timeOut: e.target.value } : f))}
+                  onChange={(e) => setTime("timeOut", e.target.value)}
                   className="h-8 text-xs"
                 />
               </div>
@@ -439,6 +482,13 @@ export default function AttendanceReport() {
                   className="h-8 text-xs"
                 />
               </div>
+              <p className="sm:col-span-2 text-[11px] text-slate-500 dark:text-zinc-400">
+                {editShift
+                  ? <>Shift: <b>{editShift.name}</b> {editShift.timeIn}–{editShift.timeOut}, grace {editShift.grace} min
+                      {editShift.holiday ? ` · Holiday: ${editShift.holiday}` : editShift.offDay ? " · Off day" : ""}
+                      {" "}— late/absent is calculated when you change Time In / Time Out; empty time = True (absent / leave).</>
+                  : "Loading shift…"}
+              </p>
               {!canSaveDirect && (
                 <div className="space-y-1 sm:col-span-2">
                   <Label className="text-xs font-semibold text-slate-500">

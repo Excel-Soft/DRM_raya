@@ -29,6 +29,7 @@ type Dept = {
 };
 type Report = {
   range: { start: string; end: string; months: number };
+  office?: string | null; offices?: string[];
   adminExpenses: number; notSetExpenses: number; headcount: number; perHeadOfficeShare: number;
   totals: Record<string, number>; departments: Dept[];
   expenseHeads: Array<{ headId: string; code: string; name: string; category: string | null; autoExcluded?: boolean; amount: number; entries: number }>;
@@ -189,6 +190,7 @@ export default function DeptWisePerformancePage() {
   const [start, setStart] = useState(ps[0].start);
   const [end, setEnd] = useState(ps[0].end);
   const [applied, setApplied] = useState({ start: ps[0].start, end: ps[0].end });
+  const [office, setOffice] = useState("all");
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [showFormula, setShowFormula] = useState(false);
@@ -202,9 +204,11 @@ export default function DeptWisePerformancePage() {
   const selPerson = selAtt ? pl.data?.people.find((x) => x.attendanceId === selAtt) || null : null;
 
   const { data, isLoading, error } = useQuery<Report>({
-    queryKey: ["/api/audit-reports/dept-wise", applied.start, applied.end],
+    queryKey: ["/api/audit-reports/dept-wise", applied.start, applied.end, office],
+    placeholderData: (prev) => prev,
     queryFn: async () => {
-      const res = await apiRequest("GET", `/api/audit-reports/dept-wise?start=${applied.start}&end=${applied.end}`);
+      const off = office === "all" ? "" : `&office=${encodeURIComponent(office)}`;
+      const res = await apiRequest("GET", `/api/audit-reports/dept-wise?start=${applied.start}&end=${applied.end}${off}`);
       return res.json();
     },
   });
@@ -223,6 +227,15 @@ export default function DeptWisePerformancePage() {
         <div className="flex flex-wrap items-end gap-2">
           <div><label className="text-xs text-muted-foreground">Start Date</label><Input type="date" value={start} onChange={(e) => setStart(e.target.value)} className="w-[160px]" /></div>
           <div><label className="text-xs text-muted-foreground">End Date</label><Input type="date" value={end} onChange={(e) => setEnd(e.target.value)} className="w-[160px]" /></div>
+          <div><label className="text-xs text-muted-foreground">Office</label>
+            <Select value={office} onValueChange={setOffice}>
+              <SelectTrigger className="w-[160px]"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All Offices</SelectItem>
+                {(data?.offices || ["Lahore", "Sialkot", "Gujranwala", "Wazirabad"]).map((o) => <SelectItem key={o} value={o}>{o}</SelectItem>)}
+              </SelectContent>
+            </Select>
+          </div>
           <Button onClick={() => setApplied({ start, end })} disabled={!start || !end || start > end}>View</Button>
           <Button variant="outline" onClick={() => data && downloadCsv(data)} disabled={!data}><Download className="w-4 h-4 mr-1" />Excel</Button>
           <Button variant="outline" onClick={() => setSettingsOpen(true)}><Settings className="w-4 h-4 mr-1" />Settings</Button>
@@ -267,7 +280,7 @@ export default function DeptWisePerformancePage() {
       <Card>
         <CardHeader className="flex flex-row items-center justify-between">
           <CardTitle className="text-base">
-            Departments {data && <span className="text-sm font-normal text-muted-foreground">· {data.range.start} to {data.range.end} ({data.range.months} months)</span>}
+            Departments {data && <span className="text-sm font-normal text-muted-foreground">· {data.office ? `${data.office} · ` : ""}{data.range.start} to {data.range.end} ({data.range.months} months)</span>}
           </CardTitle>
           <Button size="sm" variant="ghost" onClick={() => setShowFormula((v) => !v)}><Info className="w-4 h-4 mr-1" />How it is calculated</Button>
         </CardHeader>
@@ -279,6 +292,7 @@ export default function DeptWisePerformancePage() {
               <div><b>Brought In</b> = what customers paid on the team's GMs (PKR) + the team's paid VAS invoices. Click a person to see the full detail (cost by expense head, accounts sold, targets).</div>
               <div><b>Own Expenses</b> = office expenses on heads set to this department (e.g. Software Subscription → Software Development).</div>
               <div><b>Office Share</b> = Admin expenses ÷ people with a department × team size (Home staff not charged).</div>
+              <div><b>Office filter</b> = only that office's people (by branch); expenses by the office they were entered for; Invoice Earned by the invoice maker's branch. Lahore = Raya + Gulberg.</div>
               <div><b>Extra Disc. Used</b> = extra discount (PKR) of the team's approved GMs (Sales / AB).</div>
               <div><b>Invoice Earned</b> = paid invoices for the department's services (Posting: Alibaba Product Posting, D&D: design/web, IT: hosting/domain, Marketing: SEO/SMM, Software: AI, WELC: training).</div>
               <div><b>VAS Earned</b> = paid invoices made by the team (Sales / AB).</div>

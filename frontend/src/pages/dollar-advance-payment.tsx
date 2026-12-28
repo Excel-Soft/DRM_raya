@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
+import { useCustomerSearch } from "@/hooks/use-customer-search";
 import { ChevronDown, Loader2, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -89,11 +90,8 @@ export default function DollarAdvancePayment() {
     return () => document.removeEventListener("mousedown", handler);
   }, []);
 
-  const { data: allCustomers = [] } = useQuery<Customer[]>({
-    queryKey: ["/api/account/customers-list"],
-    queryFn: () => apiRequestJson<Customer[]>("GET", "/api/account/customers-list"),
-    staleTime: 60_000,
-  });
+  // Server-side search over all customers as the user types.
+  const { customers: allCustomers } = useCustomerSearch(companySearch);
 
   const filteredCustomers = companySearch.trim()
     ? allCustomers.filter(

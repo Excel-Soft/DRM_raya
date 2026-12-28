@@ -1,6 +1,7 @@
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { Trash2, Search, Pencil } from "lucide-react";
 import { useState, useMemo } from "react";
+import { useCustomerSearch } from "@/hooks/use-customer-search";
 import { format } from "date-fns";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest, queryClient, extractApiError, mutationRequest } from "@/lib/queryClient";
@@ -109,9 +110,8 @@ export default function AccountTempGm() {
     queryKey: ["/api/account/temp-gm"],
   });
 
-  const { data: customers = [] } = useQuery<Customer[]>({
-    queryKey: ["/api/account/customers-list"],
-  });
+  // Server-side search over all customers as the user types.
+  const { customers } = useCustomerSearch(companySearch);
 
   const { data: users = [] } = useQuery<User[]>({
     queryKey: ["/api/account/users-list"],

@@ -1002,7 +1002,8 @@ export class DashboardController {
     try {
       if (!req.user) return res.status(401).json({ success: false, message: "Not authenticated" });
       const page = Math.max(1, parseInt(String(req.query.page ?? "1"), 10));
-      const pageSize = Math.max(1, Math.min(100, parseInt(String(req.query.pageSize ?? "10"), 10)));
+      // Up to 500: the Sales Executive dashboard loads a date range at once and searches it in the browser.
+      const pageSize = Math.max(1, Math.min(500, parseInt(String(req.query.pageSize ?? "10"), 10)));
       const offset = (page - 1) * pageSize;
       const filter = req.query.filter ? String(req.query.filter) : undefined;
       const service = req.query.service ? String(req.query.service) : undefined;

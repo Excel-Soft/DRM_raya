@@ -1,4 +1,4 @@
-import { GM_ACTIVE_SQL, lastPackageGmInfo, type LastGmInfo } from "../utils/gm-active";
+import { GM_ACTIVE_SQL, GM_NOT_REJECTED_SQL, isKwaGmInput, isRenewalGmInput, lastPackageGmInfo, type LastGmInfo } from "../utils/gm-active";
 import { Router, type Express, type Request } from "express";
 import { pool, isDbAvailable, isNetworkOrDnsError, markDbUnavailable } from "../db";
 import { allocateInstallmentPaid, countCollectedInstallments, loadInstallmentReceiptsByGm } from "../utils/gm-installment-allocation";
@@ -76,6 +76,7 @@ import { transitionWorkflowStatus } from "./services/workflow-status.service.js"
 import { ApiError } from "../utils/api-error";
 import {
   assertCanCreateServiceRenewalGm,
+  assertCanCreateServiceKwaGm,
   canBypassActiveGmForServiceRenewal,
   isServiceRenewalWorkflowRole,
 } from "../utils/service-renewal-gm";
@@ -648,23 +649,27 @@ export function registerGmPoolRoutes(app: Express) {
           : "";
       const entryType =
         typeof req.query.entryType === "string" ? req.query.entryType.trim() : "";
+      const packageName =
+        typeof req.query.packageName === "string" ? req.query.packageName.trim() : "";
+      // KWA top-ups never collide on company / Member ID (any number per account).
+      const isKwa = isKwaGmInput(entryType, packageName);
+      // Renewal / EC / Rc-Up renew a running membership: an active GM is expected.
+      const isRenewal = isRenewalGmInput(entryType);
 
       let memberIdExists = false;
       let orderIdExists = false;
       let companyExists = false;
       let lastGm: LastGmInfo | null = null;
 
-      // Status values are stored capitalized ("Approved", "Rejected", ...), so the
-      // exclusion list must be compared case-insensitively — otherwise it silently
-      // excludes nothing at all and every rejected/withdrawn GM blocks re-adding.
-      const activeStatusClause = `lower(coalesce(status::text, '')) NOT IN ('rejected', 'cancelled', 'withdrawn')`;
+      // Order ID: a deleted or rejected / cancelled / withdrawn GM never blocks re-adding
+      // its order (GM_NOT_REJECTED_SQL, status compared case-insensitively).
       const excludeIdClause = excludeId ? ` AND id <> $2` : "";
 
       const renewalBypass =
         customerId &&
         (await canBypassActiveGmForServiceRenewal(req, customerId, entryType || "Renewal"));
 
-      if (memberId && !renewalBypass) {
+      if (memberId && !renewalBypass && !isKwa && !isRenewal) {
         const params = excludeId ? [memberId, excludeId] : [memberId];
         const check = await pool.query(
           `SELECT id FROM drm.gm_entries
@@ -681,14 +686,14 @@ export function registerGmPoolRoutes(app: Express) {
         const check = await pool.query(
           `SELECT id FROM drm.gm_entries
             WHERE lower(trim(order_id)) = lower(trim($1))
-              AND ${activeStatusClause}${excludeIdClause}
+              AND ${GM_NOT_REJECTED_SQL}${excludeIdClause}
             LIMIT 1`,
           params
         );
         orderIdExists = check.rows.length > 0;
       }
 
-      if (companyName) {
+      if (companyName && !isKwa) {
         let cleanCompany = companyName;
         if (cleanCompany.includes("•")) cleanCompany = cleanCompany.split("•")[0].trim();
         if (cleanCompany.includes("·")) cleanCompany = cleanCompany.split("·")[0].trim();
@@ -713,8 +718,8 @@ export function registerGmPoolRoutes(app: Express) {
             LIMIT 1`,
           params
         );
-        companyExists = check.rows.length > 0;
-        if (!companyExists) lastGm = await lastPackageGmInfo(pool, cleanCompany, customerId);
+        companyExists = check.rows.length > 0 && !isRenewal;
+        if (check.rows.length === 0) lastGm = await lastPackageGmInfo(pool, cleanCompany, customerId);
         if (
           companyExists &&
           customerId &&
@@ -1085,7 +1090,11 @@ export function registerGmPoolRoutes(app: Express) {
           });
         }
         try {
-          await assertCanCreateServiceRenewalGm(req, renewalCustomerId, parsed.type);
+          if (isKwaGmInput(parsed.type, parsed.packageName)) {
+            await assertCanCreateServiceKwaGm(req, renewalCustomerId);
+          } else {
+            await assertCanCreateServiceRenewalGm(req, renewalCustomerId, parsed.type);
+          }
         } catch (renewalErr) {
           if (renewalErr instanceof ApiError) {
             return res.status(renewalErr.status).json({
@@ -1128,6 +1137,9 @@ export function registerGmPoolRoutes(app: Express) {
       // this tracks whatever ID already exists for the company (customer or lead)
       // so we reuse it instead of minting a new one for every GM entry.
       let existingDrmId: string | null = null;
+      // KWA top-ups: any number for the same company / Member ID (Order ID must still be unique).
+      const isKwaGm = isKwaGmInput(parsed.type, parsed.packageName);
+      const isRenewalGm = isRenewalGmInput(parsed.type);
       if (parsed.companyName && !req.body.allowDuplicate) {
         if (await companyHasBlockingTempGm(pool, parsed.companyName)) {
           throw new ApiError(
@@ -1149,7 +1161,7 @@ export function registerGmPoolRoutes(app: Express) {
         const renewalBypass =
           parsed.companyId &&
           (await canBypassActiveGmForServiceRenewal(req, parsed.companyId, parsed.type));
-        if (existingGmCheck.rows.length > 0 && !isPrivileged && !renewalBypass) {
+        if (existingGmCheck.rows.length > 0 && !isPrivileged && !renewalBypass && !isKwaGm && !isRenewalGm) {
           throw new ApiError(400, "DUPLICATE_COMPANY", "Company already exists. Duplicate GM entries are not allowed.");
         }
         // Expired less than 1 year ago = Drop-out: must be added as Renewal, not New (NC).
@@ -1166,7 +1178,7 @@ export function registerGmPoolRoutes(app: Express) {
         parsed.companyId &&
         (await canBypassActiveGmForServiceRenewal(req, parsed.companyId, parsed.type));
 
-      if (parsed.memberId && !req.body.allowDuplicate && !renewalReuseBypass) {
+      if (parsed.memberId && !req.body.allowDuplicate && !renewalReuseBypass && !isKwaGm && !isRenewalGm) {
         const existingMemberCheck = await pool.query(
           `SELECT id FROM drm.gm_entries 
             WHERE lower(trim(member_id)) = lower(trim($1)) 
@@ -1183,7 +1195,7 @@ export function registerGmPoolRoutes(app: Express) {
         const existingOrderCheck = await pool.query(
           `SELECT id FROM drm.gm_entries 
             WHERE lower(trim(order_id)) = lower(trim($1)) 
-              AND lower(coalesce(status::text, '')) NOT IN ('rejected', 'cancelled', 'withdrawn')
+              AND ${GM_NOT_REJECTED_SQL}
             LIMIT 1`,
           [parsed.orderId]
         );
@@ -1357,15 +1369,14 @@ export function registerGmPoolRoutes(app: Express) {
       const duplicateCheck = await pool.query(
         `SELECT id FROM drm.gm_entries
           WHERE (customer_id = $1 OR lower(trim(company_name)) = lower(trim($2)))
-            AND coalesce(is_deleted, false) = false
-            AND lower(coalesce(status::text, '')) NOT IN ('rejected', 'cancelled', 'withdrawn')
+            AND ${GM_ACTIVE_SQL}
           LIMIT 1`,
         [finalCustomerId, parsed.companyName]
       );
       const renewalDupBypass =
         finalCustomerId &&
         (await canBypassActiveGmForServiceRenewal(req, finalCustomerId, parsed.type));
-      if ((duplicateCheck.rowCount ?? 0) > 0 && !renewalDupBypass) {
+      if ((duplicateCheck.rowCount ?? 0) > 0 && !renewalDupBypass && !isKwaGm && !isRenewalGm) {
         return res.status(400).json({ error: "Validation Error: A GM entry already exists for this customer or company." });
       }
 
@@ -1528,6 +1539,17 @@ export function registerGmPoolRoutes(app: Express) {
         // Server-side enforcement: Sales Exec can only edit before HOD approval,
         // or resubmit an entry the HOD rejected.
         const userRole = (req.user as any).roleId?.toLowerCase() || "";
+        // Service executive / manager (allowed GM_EDIT only to resubmit what they created):
+        // own entry only, and only while it waits for the HOD or after the HOD rejected it.
+        const activeRole = normalizeRole(String((req.user as any).activeRoleId ?? (req.user as any).roleId ?? ""));
+        if (activeRole === "service_executive" || activeRole === "service_manager") {
+          if (!entry || String(entry.created_by ?? "") !== String((req.user as any).userId ?? "")) {
+            return res.status(403).json({ error: "You can only edit GM entries you created." });
+          }
+          if (currentStatus && currentStatus !== "pending_hod" && !isResubmission) {
+            return res.status(403).json({ error: "You cannot edit this entry after HOD approval. Use 'Request Update' instead." });
+          }
+        }
         if (userRole === "sales_executive") {
           if (entry && currentStatus && currentStatus !== "pending_hod" && !isResubmission) {
             return res.status(403).json({ error: "You cannot edit this entry after HOD approval. Use 'Request Update' instead." });
@@ -1546,7 +1568,20 @@ export function registerGmPoolRoutes(app: Express) {
         fields.push(`entry_type = $${fields.length + 1}`);
         values.push(parsed.type);
       }
-      if (parsed.orderDollar !== undefined) {
+      // amount_usd / amount = order AFTER the Alibaba discount (as POST /gm stores it; the HOD
+      // screen and reports read it). The Add GM edit form sends orderDollar = package price and
+      // finalOrderDollar = after AB: storing the package price here showed the HOD the old
+      // package amount and a wrong Extra PKR on resubmitted GMs (WINSTON INDUSTRY, 2026-12-28).
+      if (parsed.finalOrderDollar !== undefined) {
+        fields.push(`amount_usd = $${fields.length + 1}`);
+        values.push(parsed.finalOrderDollar);
+        fields.push(`amount = $${fields.length + 1}`);
+        values.push(parsed.finalOrderDollar);
+        if (parsed.orderDollar !== undefined) {
+          fields.push(`package_price_usd = $${fields.length + 1}`);
+          values.push(parsed.orderDollar);
+        }
+      } else if (parsed.orderDollar !== undefined) {
         fields.push(`amount_usd = $${fields.length + 1}`);
         values.push(parsed.orderDollar);
       }

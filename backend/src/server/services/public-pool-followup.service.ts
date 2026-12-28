@@ -13,6 +13,29 @@ import { pool } from "../db";
 
 export const OPEN_SERVICE_DAYS = 60;
 
+/**
+ * Reserved clients (user decision 2026-12-28): a company added through Add Client
+ * by one of these users is booked for that user on EVERY service — nobody else
+ * (admins included) may add a follow-up on it. Value = display name for the message.
+ */
+const RESERVED_CLIENT_CREATORS: Record<string, string> = {
+  "ece1f8fa-c068-4c05-b9b1-c6e2a945632c": "Muhammad Junaid Aazar",
+};
+
+/** Message when `userId` may not follow up this customer, else null. */
+export async function reservedClientFollowupBlock(customerId: string, userId: string | null | undefined): Promise<string | null> {
+  const ids = Object.keys(RESERVED_CLIENT_CREATORS);
+  if (!customerId || !ids.length) return null;
+  const { rows } = await pool.query<{ created_by: string }>(
+    `select created_by::text from drm.customers where id::text = $1 and created_by::text = any($2::text[])`,
+    [String(customerId), ids],
+  );
+  const creator = rows[0]?.created_by;
+  if (!creator) return null;
+  if (userId && String(userId).toLowerCase() === creator.toLowerCase()) return null;
+  return "Already booked — this client is reserved. No one else can add a follow-up on any service.";
+}
+
 const norm = (expr: string) => `lower(btrim(regexp_replace(${expr}, '\\s*package\\s*$', '', 'i')))`;
 
 export function normServiceName(name: string): string {
