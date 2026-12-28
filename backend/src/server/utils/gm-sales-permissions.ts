@@ -126,6 +126,13 @@ export function resolveAllowedRoles(
       }
       base.push(...config.gmCreateOverrideRoles);
       break;
+    case GM_SALES_ACTION_KEYS.GM_EDIT:
+      // A service executive/manager who may create a GM must also be able to fix and resubmit
+      // it after an HOD rejection; PATCH /api/gm-pool/:id limits them to their own entries.
+      if (config.serviceExecutiveCanCreateGM) {
+        base.push(ROLES.SERVICE_EXECUTIVE, ROLES.SERVICE_MANAGER);
+      }
+      break;
     case GM_SALES_ACTION_KEYS.GM_CREATE_ACCOUNT:
       base.push(...config.accountGmAllowedInitiatorRoles);
       base.push(...config.gmCreateOverrideRoles);

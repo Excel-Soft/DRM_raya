@@ -1539,6 +1539,17 @@ export function registerGmPoolRoutes(app: Express) {
         // Server-side enforcement: Sales Exec can only edit before HOD approval,
         // or resubmit an entry the HOD rejected.
         const userRole = (req.user as any).roleId?.toLowerCase() || "";
+        // Service executive / manager (allowed GM_EDIT only to resubmit what they created):
+        // own entry only, and only while it waits for the HOD or after the HOD rejected it.
+        const activeRole = normalizeRole(String((req.user as any).activeRoleId ?? (req.user as any).roleId ?? ""));
+        if (activeRole === "service_executive" || activeRole === "service_manager") {
+          if (!entry || String(entry.created_by ?? "") !== String((req.user as any).userId ?? "")) {
+            return res.status(403).json({ error: "You can only edit GM entries you created." });
+          }
+          if (currentStatus && currentStatus !== "pending_hod" && !isResubmission) {
+            return res.status(403).json({ error: "You cannot edit this entry after HOD approval. Use 'Request Update' instead." });
+          }
+        }
         if (userRole === "sales_executive") {
           if (entry && currentStatus && currentStatus !== "pending_hod" && !isResubmission) {
             return res.status(403).json({ error: "You cannot edit this entry after HOD approval. Use 'Request Update' instead." });
@@ -1557,7 +1568,20 @@ export function registerGmPoolRoutes(app: Express) {
         fields.push(`entry_type = $${fields.length + 1}`);
         values.push(parsed.type);
       }
-      if (parsed.orderDollar !== undefined) {
+      // amount_usd / amount = order AFTER the Alibaba discount (as POST /gm stores it; the HOD
+      // screen and reports read it). The Add GM edit form sends orderDollar = package price and
+      // finalOrderDollar = after AB: storing the package price here showed the HOD the old
+      // package amount and a wrong Extra PKR on resubmitted GMs (WINSTON INDUSTRY, 2026-12-28).
+      if (parsed.finalOrderDollar !== undefined) {
+        fields.push(`amount_usd = $${fields.length + 1}`);
+        values.push(parsed.finalOrderDollar);
+        fields.push(`amount = $${fields.length + 1}`);
+        values.push(parsed.finalOrderDollar);
+        if (parsed.orderDollar !== undefined) {
+          fields.push(`package_price_usd = $${fields.length + 1}`);
+          values.push(parsed.orderDollar);
+        }
+      } else if (parsed.orderDollar !== undefined) {
         fields.push(`amount_usd = $${fields.length + 1}`);
         values.push(parsed.orderDollar);
       }
