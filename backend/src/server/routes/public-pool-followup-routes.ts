@@ -103,7 +103,8 @@ export function registerPublicPoolFollowupRoutes(app: Express) {
                 c.email, c.phone, coalesce(u.full_name, u.name) AS assigned_to
            FROM drm.customers c
            LEFT JOIN drm.users u ON c.owner_user_id = u.id
-          WHERE ($2 <> '' AND lower(c.company_name) ~ $2) OR c.drm_id ILIKE $1 OR c.drm_id ILIKE ('pk' || $1)
+          WHERE coalesce(c.is_deleted, false) = false
+            AND (($2 <> '' AND lower(c.company_name) ~ $2) OR c.drm_id ILIKE $1 OR c.drm_id ILIKE ('pk' || $1))
           ORDER BY c.created_at DESC
           LIMIT 20`,
         [idPrefix, wordRe],
