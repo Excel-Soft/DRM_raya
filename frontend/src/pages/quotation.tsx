@@ -565,7 +565,11 @@ export default function QuotationPage() {
       pkrTotal = Math.max(pkrTotal - discountVal, 0);
     }
 
-    return { subAmount, gstAmount, totalAmount, grandTotal, pkrTotal, calculatedAmount: amount };
+    // Discount larger than the quotation: PKR total shows 0 here but the invoice went negative.
+    const discountTooHigh = form.discountType === "PERCENT"
+      ? discountVal > 100
+      : discountVal > amount * Number(form.dollarRate || 280) + 0.01;
+    return { subAmount, gstAmount, totalAmount, grandTotal, pkrTotal, calculatedAmount: amount, discountTooHigh };
   }, [form, getProductById]);
 
   useEffect(() => {
@@ -608,6 +612,16 @@ export default function QuotationPage() {
       const validItems = form.items.filter((it) => it.productId);
       if (validItems.length === 0) {
         toast({ title: "Add a product", description: "Please add at least one product line.", variant: "destructive" });
+        return;
+      }
+      if (computed.discountTooHigh) {
+        toast({
+          title: "Discount too high",
+          description: form.discountType === "PERCENT"
+            ? "Discount cannot be more than 100%."
+            : `Discount (${Math.round(Number(form.discountValue)).toLocaleString("en-PK")} PKR) is more than the quotation amount (${Math.round(computed.calculatedAmount * Number(form.dollarRate || 280)).toLocaleString("en-PK")} PKR). Lower the discount.`,
+          variant: "destructive",
+        });
         return;
       }
       if (hasAnyPackage && !form.quotationType) {
@@ -854,10 +868,12 @@ export default function QuotationPage() {
                       />
                     )}
                   </td>
-                  <td className="px-2 py-2 min-w-[200px]">
+                  <td className="px-2 py-2 min-w-[320px]">
                     <Textarea 
                       readOnly={viewOnly}
-                      className={`min-h-[40px] h-10 resize-none ${viewOnly ? "bg-slate-50" : ""}`}
+                      rows={Math.min(8, Math.max(2, String(item.detail || "").split("\n").length + Math.floor(String(item.detail || "").length / 45)))}
+                      title="Drag the bottom-right corner to make this box bigger"
+                      className={`min-h-[56px] resize-y ${viewOnly ? "bg-slate-50" : ""}`}
                       value={item.detail} 
                       onChange={(e) => updateItem(idx, { detail: e.target.value })} 
                     />
@@ -1092,7 +1108,8 @@ export default function QuotationPage() {
                 In Amount
               </label>
             </div>
-            <Input readOnly={viewOnly} type="number" className={`mt-2 ${viewOnly ? "bg-slate-50" : ""}`} value={form.discountValue} onChange={e => setForm({...form, discountValue: Number(e.target.value)})} />
+            <Input readOnly={viewOnly} type="number" min={0} className={`mt-2 ${viewOnly ? "bg-slate-50" : ""} ${computed.discountTooHigh ? "border-destructive" : ""}`} value={form.discountValue} onChange={e => setForm({...form, discountValue: Number(e.target.value)})} />
+            {computed.discountTooHigh && <p className="text-xs text-destructive">Discount is more than the quotation amount.</p>}
           </div>
           <div className="space-y-1">
             <label className="text-sm font-medium text-slate-600">$Grand Total</label>
