@@ -25,6 +25,7 @@ import { opportunitiesRepository } from "../repositories/opportunities.repositor
 import { countSalesStagesLikeOldDrm } from "../services/sales-stage-counts.service";
 import { appointmentsRepository } from "../repositories/appointments.repository";
 import { servicesRepository } from "../repositories/services.repository";
+import { reservedClientFollowupBlock } from "../services/public-pool-followup.service";
 const SERVICE_EXEC_GM_WITH_LEGACY_SQL = `
   SELECT g.id, coalesce(g.sales_person_id, g.created_by)::text AS user_id, g.created_at,
          -- Old DRM (MySQL) matched renwal = 0 for a blank renwal too, so a migrated
@@ -703,6 +704,11 @@ export function registerServiceExecutiveRoutes(app: Express) {
         if (!reservationCodes.has(reservationNormalized)) {
           return res.status(400).json({ error: "Invalid reservationType", allowed: Array.from(reservationCodes) });
         }
+      }
+
+      {
+        const reservedMsg = await reservedClientFollowupBlock(parsed.customerId, req.user!.userId || (req.user as any)?.id);
+        if (reservedMsg) return res.status(409).json({ error: reservedMsg, code: "CLIENT_RESERVED" });
       }
 
       // Scope check: this executive must legitimately be connected to the

@@ -32,6 +32,7 @@ import {
 import {
   normServiceName,
   serviceLocksForCustomer,
+  reservedClientFollowupBlock,
 } from "../services/public-pool-followup.service";
 import { sendError, ApiError } from "../utils/api-error";
 import { recordAssignment, getAssignmentHistory } from "../utils/assignment-history";
@@ -4368,6 +4369,9 @@ export function registerSalesRoutes(app: Express) {
         talkTimeMinutes: d.talkTimeMinutes ?? null,
         attachments: d.attachments ?? [],
       }));
+
+      const reservedMsg = await reservedClientFollowupBlock(parsed.customerId, getRequestUserId(req));
+      if (reservedMsg) return res.status(409).json({ error: reservedMsg, code: "CLIENT_RESERVED" });
 
       const client = await pool.connect();
       try {
