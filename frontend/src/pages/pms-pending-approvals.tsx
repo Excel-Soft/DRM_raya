@@ -72,7 +72,8 @@ export default function PmsPendingApprovals() {
     // file input only read file.name and sent that string as "documentUrl",
     // so nothing was ever really uploaded and no downstream "view document"
     // link could ever work; this now sends the real file.
-    const [documentFile, setDocumentFile] = useState<File | null>(null);
+    // Several files can be picked at once (logo, banner, certificates).
+    const [documentFiles, setDocumentFiles] = useState<File[]>([]);
     const [pageSize, setPageSize] = useState(10);
     const [currentPage, setCurrentPage] = useState(1);
 
@@ -100,7 +101,7 @@ export default function PmsPendingApprovals() {
                 categories: "",
                 detailNotes: "",
             });
-            setDocumentFile(null);
+            setDocumentFiles([]);
         },
         onError: (error: any) => {
             toast({ title: "Failed to upload document", description: error.message, variant: "destructive" });
@@ -124,7 +125,7 @@ export default function PmsPendingApprovals() {
             categories: project?.categories || "",
             detailNotes: project?.detailNotes || "",
         });
-        setDocumentFile(null);
+        setDocumentFiles([]);
         setIsUploadOpen(true);
     };
 
@@ -132,7 +133,7 @@ export default function PmsPendingApprovals() {
         e.preventDefault();
         const formData = new FormData();
         Object.entries(uploadFormData).forEach(([key, value]) => formData.append(key, value));
-        if (documentFile) formData.append("document", documentFile);
+        documentFiles.forEach((f) => formData.append("document", f));
         uploadMutation.mutate(formData);
     };
 
@@ -599,15 +600,19 @@ export default function PmsPendingApprovals() {
                                             Choose files
                                             <input
                                                 type="file"
+                                                multiple
                                                 className="hidden"
                                                 onChange={(e) => {
-                                                    const file = e.target.files?.[0] ?? null;
-                                                    setDocumentFile(file);
+                                                    setDocumentFiles(Array.from(e.target.files ?? []).slice(0, 20));
                                                 }}
                                             />
                                         </label>
-                                        <span className="text-[12px] text-gray-400">
-                                            {documentFile?.name || "No file chosen"}
+                                        <span className="text-[12px] text-gray-400 truncate" title={documentFiles.map((f) => f.name).join(", ")}>
+                                            {documentFiles.length === 0
+                                                ? "No file chosen"
+                                                : documentFiles.length === 1
+                                                    ? documentFiles[0].name
+                                                    : `${documentFiles.length} files: ${documentFiles.map((f) => f.name).join(", ")}`}
                                         </span>
                                     </div>
                                 </div>

@@ -26,7 +26,7 @@ const storage = multer.diskStorage({
 const upload = multer({
     storage,
     limits: { fileSize: 15 * 1024 * 1024 }, // 15MB
-}).single("document");
+}).array("document", 20); // several files at once (logo, banner, certificates …)
 
 // POST /api/projects/:id/documents - Upload document and project details
 router.post("/:id/documents", (req, res, next) => {
@@ -126,7 +126,10 @@ router.post("/:id/documents", (req, res, next) => {
         // Real uploaded file takes priority; documentUrl/evidenceUrl strings stay
         // as a fallback for any caller that still posts a URL directly instead
         // of a file (kept for backward compatibility, not used by this page anymore).
-        const docUrl = req.file ? `/uploads/project-documents/${req.file.filename}` : (documentUrl || evidenceUrl || 'uploaded-document');
+        const uploaded: any[] = Array.isArray(req.files) ? req.files : req.file ? [req.file] : [];
+        const docUrls: string[] = uploaded.length
+            ? uploaded.map((f) => `/uploads/project-documents/${f.filename}`)
+            : [documentUrl || evidenceUrl || 'uploaded-document'];
 
         // Everything below writes state that must land together: a project_documents
         // row with no matching product_posting_workflows row is exactly the silent
@@ -176,10 +179,13 @@ router.post("/:id/documents", (req, res, next) => {
                 ]);
             }
 
-            await client.query(`
-                INSERT INTO drm.project_documents (project_id, document_url, uploaded_by_user_id, status, created_at, updated_at)
-                VALUES ($1, $2, $3, 'PENDING', now(), now())
-            `, [id, docUrl, req.user.userId]);
+            // One project_documents row per file (all of the same upload share created_at).
+            for (const docUrl of docUrls) {
+                await client.query(`
+                    INSERT INTO drm.project_documents (project_id, document_url, uploaded_by_user_id, status, created_at, updated_at)
+                    VALUES ($1, $2, $3, 'PENDING', now(), now())
+                `, [id, docUrl, req.user.userId]);
+            }
 
             // All departments (P&P, D&D, IT, SEO/SMM, etc.) now rely on the product_posting_workflows 
             // table for document upload/rejection history and manager queues.
@@ -280,6 +286,16 @@ router.put("/documents/:id/verify", async (req: any, res: any) => {
         }
         
         const projectId = docRes.rows[0].project_id;
+
+        // The decision is for the project's upload: the other files still pending on this
+        // project (several files can be uploaded at once) get the same status.
+        if (docRes.rows[0].id) {
+            await pool.query(
+                `UPDATE drm.project_documents SET status = $1, updated_at = now()
+                  WHERE project_id = $2 AND status = 'PENDING' AND id::text <> $3`,
+                [status, projectId, String(docRes.rows[0].id)]
+            );
+        }
         
         if (status === 'REJECTED') {
             const wfRes = await pool.query(
