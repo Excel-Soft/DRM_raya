@@ -3299,6 +3299,13 @@ export function registerAccountRoutes(app: Express) {
 
       await ensureInvoiceQuotationLink();
       const validated = insertInvoiceSchema.parse(req.body);
+      // A discount bigger than the items made INV-00069 negative (-289,000 PKR). (2026-12-24)
+      if (Number(validated.total) < 0) {
+        return res.status(400).json({
+          error: "NEGATIVE_TOTAL",
+          message: "Invoice total cannot be negative: the discount is more than the items. Lower the discount (fix the quotation first if it came from one).",
+        });
+      }
 
       let invoice;
       let attempt = 0;
@@ -3667,8 +3674,25 @@ export function registerAccountRoutes(app: Express) {
   // ===== Temporary GM Entries Routes =====
 
   // GET /api/account/customers-list - Return real customers for dropdown
-  app.get("/api/account/customers-list", async (_req, res) => {
+  // ?q= searches all ~234k customers (company / DRM id / person), exact DRM id first.
+  // Without q only the first 500 by name come back — pickers must pass q, or companies
+  // outside that slice can never be found (e.g. "pkDeuk11831" on Add KWA, 2026-12-23).
+  app.get("/api/account/customers-list", async (req, res) => {
     try {
+      const q = String(req.query.q ?? "").trim();
+      if (q.length >= 2) {
+        const like = `%${q.replace(/[\\%_]/g, (m) => "\\" + m)}%`;
+        const result = await pool.query(
+          `SELECT id, company_name, person_name, drm_id
+           FROM drm.customers
+           WHERE coalesce(is_deleted, false) = false
+             AND (company_name ILIKE $1 OR drm_id ILIKE $1 OR person_name ILIKE $1)
+           ORDER BY (lower(drm_id) = lower($2)) DESC, (company_name ILIKE $3) DESC, company_name
+           LIMIT 50`,
+          [like, q, `${q.replace(/[\\%_]/g, (m) => "\\" + m)}%`],
+        );
+        return res.json(result.rows);
+      }
       const result = await pool.query(
         `SELECT id, company_name, person_name, drm_id
          FROM drm.customers

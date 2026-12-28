@@ -359,6 +359,24 @@ async function markFollowupsConverted(
   );
 }
 
+/**
+ * A discount larger than the quotation made the PKR total 0 on screen (it is clamped) but
+ * the invoice made from it came out negative (quotation 6064: qty edited 1500 -> 200, the
+ * 345,000 PKR discount kept, invoice -289,000). Refuse it at save time. (2026-12-24)
+ */
+function discountError(parsed: ParsedQuotation): string | null {
+  const { amount, dollarRate } = computeTotals(parsed);
+  const type = String(parsed.pkrDiscountType || parsed.discountType || "AMOUNT").toUpperCase();
+  const value = Number(parsed.pkrDiscountValue ?? parsed.discountValue ?? 0);
+  if (type === "PERCENT" || type === "PERCENTAGE") {
+    return value > 100 ? "Discount cannot be more than 100%." : null;
+  }
+  const pkr = Math.round(amount * dollarRate * 100) / 100;
+  return value > pkr + 0.01
+    ? `Discount (${Math.round(value).toLocaleString("en-PK")} PKR) is more than the quotation amount (${Math.round(pkr).toLocaleString("en-PK")} PKR). Lower the discount.`
+    : null;
+}
+
 function computeTotals(parsed: ParsedQuotation) {
   const itemsWithTotal = parsed.items.map((item) => {
     const unit = Number(item.unitPrice);
@@ -1789,6 +1807,8 @@ export function registerQuotationRoutes(app: Express) {
           fields: parsed.error.flatten().fieldErrors,
         });
       }
+      const discErr = discountError(parsed.data);
+      if (discErr) return res.status(400).json({ error: "DISCOUNT_TOO_HIGH", message: discErr });
 
       const client = await pool.connect();
       try {
@@ -1861,6 +1881,8 @@ export function registerQuotationRoutes(app: Express) {
           fields: parsed.error.flatten().fieldErrors,
         });
       }
+      const discErr = discountError(parsed.data);
+      if (discErr) return res.status(400).json({ error: "DISCOUNT_TOO_HIGH", message: discErr });
 
       const client = await pool.connect();
       try {

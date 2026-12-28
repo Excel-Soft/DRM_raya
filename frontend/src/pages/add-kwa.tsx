@@ -9,6 +9,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { PlusCircle, Search } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useCustomerSearch } from "@/hooks/use-customer-search";
 import { apiRequest } from "@/lib/queryClient";
 import { groupUsersByRoleTitle } from "@/lib/user-role-groups";
 import { RoleGroupedUserSelect } from "@/components/role-grouped-user-select";
@@ -45,13 +46,6 @@ export default function AddKwa() {
     else if (tablePageButtons[tablePageButtons.length - 1] !== "gap") tablePageButtons.push("gap");
   }
 
-  // Real customers for the Company Name autocomplete — same
-  // /api/account/customers-list endpoint and search-dropdown convention used
-  // by the Temp GM form.
-  const { data: customers = [] } = useQuery<any[]>({
-    queryKey: ["/api/account/customers-list"],
-  });
-
   // Real users for the Person dropdown — same role-grouping convention used
   // elsewhere (KWA History, Target System, BV Report Select User pickers).
   const { data: users = [] } = useQuery<any[]>({
@@ -80,6 +74,8 @@ export default function AddKwa() {
 
   // Form State
   const [company, setCompany] = useState("");
+  // Company Name autocomplete: server-side search over all customers (same as the Temp GM form).
+  const { customers } = useCustomerSearch(company);
   const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
   const [selectedComId, setSelectedComId] = useState<string | null>(null);
   const [showCompanyDropdown, setShowCompanyDropdown] = useState(false);
