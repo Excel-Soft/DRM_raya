@@ -2817,6 +2817,9 @@ export const attributes = drmSchema.table("attributes", {
   // attributes under it (e.g. a question's answers) — without needing a
   // dedicated table for every category that turns out to need hierarchy.
   parentId: uuid("parent_id"),
+  // Parent that exists only in the old DRM (e.g. "legacy-buyer-40" in Buyer Detail);
+  // parentId stays null then. Lists hand it back as the parent id. (2026-12-29)
+  legacyParentRef: text("legacy_parent_ref"),
   // Set only for categories that carry a default numeric value alongside
   // the name (e.g. "Penalty Head" rows each have a standard deduction
   // amount) — null for every category that's just a plain name list.

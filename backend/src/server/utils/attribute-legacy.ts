@@ -545,10 +545,12 @@ export function mergeAttributeLists(
     modern: AttributeListRow[],
     legacy: AttributeListRow[],
 ): AttributeListRow[] {
-    const seen = new Set(modern.map((m) => m.name.trim().toLowerCase()));
+    // Same name under a different parent is a different row (e.g. two buyers' "Payoneer").
+    const keyOf = (r: AttributeListRow) => `${(r as any).parentId ? `${(r as any).parentId}|` : ""}${r.name.trim().toLowerCase()}`;
+    const seen = new Set(modern.map(keyOf));
     const merged: AttributeListRow[] = modern.map((m) => ({ ...m, category: sidebarCategory }));
     for (const row of legacy) {
-        const key = row.name.trim().toLowerCase();
+        const key = keyOf(row);
         if (seen.has(key)) continue;
         seen.add(key);
         merged.push({ ...row, category: sidebarCategory });
