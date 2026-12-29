@@ -1,4 +1,4 @@
-import { Fragment, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import { Link } from "wouter";
 import { CalendarIcon, Search, Loader2, LogIn, LogOut, CheckCircle2, PartyPopper } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -21,52 +21,27 @@ import { RoleGroupedUserSelect } from "@/components/role-grouped-user-select";
 import { TableRowsSkeleton } from "@/components/skeletons";
 
 const hmText = (min: number) => `${Math.floor((min || 0) / 60)}:${String((min || 0) % 60).padStart(2, "0")}`;
-const rs = (n: number | null | undefined) => `Rs ${Math.round(Number(n) || 0).toLocaleString()}`;
+/** Salary figures stay blurred until the mouse is over them (as in the old DRM report). */
+const HIDE = "blur-[5px] hover:blur-none transition-[filter] duration-150 cursor-default select-none hover:select-auto";
 
-/** Monthly Details: how the month's late / leaves become salary cutting (same formula as Salary Create). */
-function MonthCalcLine({ c }: { c: any }) {
-  if (!c) return null;
-  if (!c.monthProcessed) {
-    return <span className="text-slate-400">This month's attendance is not processed yet — totals and salary cutting appear after processing.</span>;
-  }
+/** Live-month calculation as plain text, for the row's mouse-over tooltip. */
+function calcText(c: any): string {
+  if (!c) return "";
+  if (!c.monthProcessed) return "This month's attendance is not processed yet.";
   const sal = c.salary;
-  const parts: string[] = [];
-  parts.push(`Late total ${hmText(c.lateTotalMin)} (${c.lateTotalMin} min)`);
-  if (!sal) {
-    parts.push(`Leaves ${c.leaves}`);
-    return (
-      <span>
-        {parts.join(" · ")} · <span className="text-slate-400">No salary on this profile (salary distribution / child account), so no cutting here.</span>
-      </span>
-    );
-  }
-  const lateLine =
-    `${c.lateTotalMin} min − ${sal.relaxationMin} relaxation` +
-    (sal.lateWithoutInformMin ? ` + ${sal.lateWithoutInformMin} late without inform` : "") +
-    ` = ${Math.max(0, sal.cuttingMin)} min × Rs ${sal.perMinute}/min`;
-  const lateCutNote = c.leaves <= 1 && sal.cuttingMin > 0
-    ? " → Rs 0 (old rule: late is cut only when leaves are more than 1)"
-    : ` → ${rs(sal.lateCutRs)}`;
-  return (
-    <div className="space-y-0.5">
-      <div>
-        <b>Salary</b> {rs(sal.netSalary)} · per day {rs(sal.perDay)} (÷30) · per minute Rs {sal.perMinute} (÷30÷8÷60)
-      </div>
-      <div><b>Late cutting:</b> {lateLine}{lateCutNote}</div>
-      <div>
-        <b>Leaves:</b> {c.leaves} (absent days) − {sal.paidLeave} paid = {sal.unpaidLeave} unpaid × {rs(sal.perDay)} → {rs(sal.leaveCutRs)}
-      </div>
-      <div>
-        <b>Total cutting</b> {rs(sal.totalCutting)} · <b>Salary after cutting</b> {rs(sal.salaryAfterCutting)}
-        {c.isSales && (
-          sal.commission
-            ? <> · <b>Commission</b> {rs(sal.commission.total)} (VAS {rs(sal.commission.vas)}, 5% {rs(sal.commission.bonus5)}, Alibaba {rs(sal.commission.alibaba)}, Project {rs(sal.commission.project)}, PPP {rs(sal.commission.ppp)}, Posting {rs(sal.commission.posting)})</>
-            : <> · <b>Commission</b> <span className="text-slate-400">added at Salary Create</span></>
-        )}
-      </div>
-    </div>
-  );
+  if (!sal) return `Late total ${c.lateTotalMin} min · Leaves ${c.leaves} · no salary on this profile, so no cutting.`;
+  const r0 = (n: number) => Math.round(Number(n) || 0).toLocaleString();
+  return [
+    `Salary Rs ${r0(sal.netSalary)} · per day Rs ${r0(sal.perDay)} (÷30) · per minute Rs ${sal.perMinute} (÷30÷8÷60)`,
+    `Late cutting: ${c.lateTotalMin} min − ${sal.relaxationMin} relaxation${sal.lateWithoutInformMin ? ` + ${sal.lateWithoutInformMin} late without inform` : ""} = ${Math.max(0, sal.cuttingMin)} min × Rs ${sal.perMinute}/min → Rs ${r0(sal.lateCutRs)}`,
+    `Leaves: ${c.leaves} (absent days) − ${sal.paidLeave} paid = ${sal.unpaidLeave} unpaid × Rs ${r0(sal.perDay)} → Rs ${r0(sal.leaveCutRs)}`,
+    `Total cutting Rs ${r0(sal.totalCutting)} · Salary after cutting Rs ${r0(sal.salaryAfterCutting)}`,
+  ].join("\n");
 }
+
+/** Old-report number: up to 2 decimals, "-" when missing. */
+const num = (n: unknown) => (n === null || n === undefined || n === "" ? "-" : Number(n).toLocaleString("en-US", { maximumFractionDigits: 2 }));
+const rs = (n: number | null | undefined) => `Rs ${Math.round(Number(n) || 0).toLocaleString()}`;
 
 const SELF_ATTENDANCE_VALUE = "__self__";
 
@@ -221,6 +196,17 @@ export default function AttendanceManagement() {
     }
   });
 
+  // Annual Leaves tab: this person's 24-leave annual cycle (same as the Annual Leave Report).
+  const annualUserId = (isManager && selectedUserId) ? selectedUserId : user.userId;
+  const { data: annualData, isLoading: isLoadingAnnual, error: errorAnnual } = useQuery<any>({
+    queryKey: ["/api/reports/annual-leaves", { userId: annualUserId }],
+    queryFn: async () => {
+      const res = await apiRequest("GET", `/api/reports/annual-leaves?userId=${encodeURIComponent(annualUserId)}`);
+      return res.json();
+    },
+    enabled: activeTab === "annual" && !!annualUserId,
+  });
+
   const records = attendanceData?.records || [];
   const dailyTotal = attendanceData?.total ?? records.length;
   const dailyTotalPages = attendanceData?.totalPages ?? 1;
@@ -261,6 +247,59 @@ export default function AttendanceManagement() {
     ? summaryData.summaries
     : summaryData?.summary ? (Array.isArray(summaryData.summary) ? summaryData.summary : [summaryData.summary]) : [];
   const salaryDetails = salaryData?.salaryDetails ? (Array.isArray(salaryData.salaryDetails) ? salaryData.salaryDetails : [salaryData.salaryDetails]) : [];
+
+  // Monthly Details rows (old DRM layout): each saved salary slip in the chosen dates, newest
+  // first; without dates only the current month. A month with no slip yet shows live figures.
+  const monthlyRows = useMemo(() => {
+    const slips: any[] = (salaryData?.salaryDetails || []).filter((sd: any) => sd.slip && sd.slip.month);
+    const key = (y: number, m: number) => y * 100 + m;
+    const now = new Date();
+    const currentKey = key(now.getFullYear(), now.getMonth() + 1);
+    const shown = (startDate || endDate) ? slips : slips.filter((sd) => key(sd.slip.year, sd.slip.month) === currentKey);
+    const rows: any[] = shown.map((sd) => {
+      const sl = sd.slip;
+      const present = Number(sd.daysPresent) || 0;
+      return {
+        userName: sd.userName, isMain: sd.isMainProfile !== false, live: false,
+        salary: sd.grossSalary, paidLeave: sl.paidLeave,
+        // Earn days: the 30-day salary month minus unpaid absents only; Sundays and paid
+        // leaves are earned (user rule 2026-12-29).
+        earnDays: `30 - ${sl.pendingLeave}=${30 - sl.pendingLeave}`,
+        absents: sl.pendingLeave, absentsRs: sl.pendingLeaveRs,
+        lateMin: sl.lateMin, lateComing: "",
+        cuttingMin: `(${sl.lateMin} - ${sl.relaxationMin}) + = ${sl.cuttingMin}`,
+        minRs: sl.perMinute, perDay: sl.perDay, loan: sl.loanDeducted, penalty: sl.penalty,
+        vas: sl.vas, bonus5: sl.bonus5, alibaba: sl.alibaba, project: sl.project, ppp: sl.ppp, posting: sl.posting,
+        otRs: sl.overtimeRs, totalCutting: sd.totalCutting, totalSalary: sd.totalSalary,
+        monthYear: `${sl.month} / ${sl.year}`, sortKey: key(sl.year, sl.month),
+      };
+    });
+    const ref = endDate || new Date();
+    const liveKey = key(ref.getFullYear(), ref.getMonth() + 1);
+    const hasSlip = new Set(slips.map((sd) => `${sd.userName}|${key(sd.slip.year, sd.slip.month)}`));
+    for (const s of summary) {
+      const name = s.userName || displayUserName;
+      if (hasSlip.has(`${name}|${liveKey}`)) continue;
+      const sal = s.calc?.salary;
+      const present = (Number(s.present) || 0) + (Number(s.late) || 0);
+      const paid = sal?.paidLeave ?? 2;
+      rows.push({
+        userName: name, isMain: s.isMainProfile !== false, live: true, calc: s.calc,
+        salary: sal?.netSalary, paidLeave: paid,
+        earnDays: `30 - ${sal?.unpaidLeave ?? 0}=${30 - (sal?.unpaidLeave ?? 0)}`,
+        absents: sal?.unpaidLeave ?? s.absent ?? 0, absentsRs: sal?.leaveCutRs,
+        lateMin: s.calc?.lateTotalMin ?? 0, lateComing: s.late ?? "",
+        cuttingMin: sal ? `(${s.calc.lateTotalMin} - ${sal.relaxationMin}) + ${sal.lateWithoutInformMin || ""} = ${Math.max(0, sal.cuttingMin)}` : "-",
+        minRs: sal?.perMinute, perDay: sal?.perDay, loan: null, penalty: null,
+        vas: sal?.commission?.vas ?? 0, bonus5: sal?.commission?.bonus5 ?? 0, alibaba: sal?.commission?.alibaba ?? 0,
+        project: sal?.commission?.project ?? 0, ppp: sal?.commission?.ppp ?? 0, posting: sal?.commission?.posting ?? 0,
+        otRs: null, totalCutting: sal?.totalCutting, totalSalary: sal?.salaryAfterCutting,
+        monthYear: `${ref.getMonth() + 1} / ${ref.getFullYear()}`, sortKey: liveKey,
+      });
+    }
+    return rows.sort((a, b) => b.sortKey - a.sortKey || (a.isMain === b.isMain ? 0 : a.isMain ? -1 : 1));
+  }, [salaryData, summary, displayUserName, startDate, endDate]);
+
 
   return (
     <div className="p-4 bg-[#f8fafc] min-h-screen font-sans dark:bg-zinc-950">
@@ -416,7 +455,7 @@ export default function AttendanceManagement() {
       {/* Main Tabs Card */}
       <div className="bg-white rounded-[4px] shadow-sm border border-slate-100 p-5 dark:bg-zinc-900 dark:border-zinc-800">
         {/* Custom Tab Bar */}
-        <div className="grid grid-cols-3 gap-2 mb-6 text-center border-b border-slate-50 pb-4 dark:border-zinc-800">
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mb-6 text-center border-b border-slate-50 pb-4 dark:border-zinc-800">
           <div
             onClick={() => setActiveTab('daily')}
             className={`py-2 px-2 rounded-[4px] cursor-pointer text-[13px] font-bold transition-colors ${activeTab === 'daily' ? 'bg-[#059669] text-white shadow-sm' : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50 dark:bg-zinc-900'}`}
@@ -434,6 +473,12 @@ export default function AttendanceManagement() {
             className={`py-2 px-2 rounded-[4px] cursor-pointer text-[13px] font-bold transition-colors ${activeTab === 'salary' ? 'bg-[#059669] text-white shadow-sm' : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50 dark:bg-zinc-900'}`}
           >
             Salary Detail
+          </div>
+          <div
+            onClick={() => setActiveTab('annual')}
+            className={`py-2 px-2 rounded-[4px] cursor-pointer text-[13px] font-bold transition-colors ${activeTab === 'annual' ? 'bg-[#059669] text-white shadow-sm' : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50 dark:bg-zinc-900'}`}
+          >
+            Annual Leaves
           </div>
         </div>
 
@@ -547,58 +592,55 @@ export default function AttendanceManagement() {
           </div>
         )}
 
-        {/* Tab Content: Monthly Details */}
+        {/* Tab Content: Monthly Details — old DRM layout: one row per person per salary month
+            (saved salary slip), plus this month's live figures until its slip is made. */}
         {activeTab === 'monthly' && (
           <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse min-w-[900px]">
+            <table className="w-full text-left border-collapse min-w-[1600px]">
               <thead>
                 <tr className="border-b border-slate-100 bg-white dark:bg-zinc-900 dark:border-zinc-800">
-                  <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">User Name</th>
-                  <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Total Days</th>
-                  <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Working Days</th>
-                  <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Present</th>
-                  <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Late Days</th>
-                  <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Late Time</th>
-                  <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Half Day</th>
-                  <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Leave</th>
-                  <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Absent</th>
-                  <th className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Cutting</th>
+                  {["User Name", "Salary", "Paid Leave", "Earn Days", "Absents", "Absents RS", "Late Min", "Late Coming", "Cutting Min", "Min RS", "Per Day", "Loan", "Penalty", "VAS", "5% Bonus", "AB Bonus", "Project Bonus", "PPP Bonus", "PP Bonus", "OT RS", "Total Cutting", "Total Salary", "Month / Year"].map((h) => (
+                    <th key={h} className="py-3 px-2 text-[12px] font-bold text-[#1e3a5f] dark:text-zinc-100 whitespace-nowrap">{h}</th>
+                  ))}
                 </tr>
               </thead>
               <tbody>
-                {isLoadingSummary ? (
-                   <TableRowsSkeleton rows={4} cols={10} />
-                ) : isErrorSummary ? (
-                  <tr><td colSpan={10} className="py-10 text-center text-red-500">{(errorSummary as Error)?.message || "Failed to load summary."}</td></tr>
-                ) : summary.length === 0 ? (
-                  <tr><td colSpan={10} className="py-10 text-center text-slate-400">No summary found.</td></tr>
+                {(isLoadingSummary || isLoadingSalary) ? (
+                  <TableRowsSkeleton rows={4} cols={23} />
+                ) : (isErrorSummary && isErrorSalary) ? (
+                  <tr><td colSpan={23} className="py-10 text-center text-red-500">{(errorSummary as Error)?.message || "Failed to load summary."}</td></tr>
+                ) : monthlyRows.length === 0 ? (
+                  <tr><td colSpan={23} className="py-10 text-center text-slate-400">No records found.</td></tr>
                 ) : (
-                  summary.map((s: any, idx: number) => (
+                  monthlyRows.map((r: any, idx: number) => (
                     <Fragment key={idx}>
-                    <tr className="border-b border-slate-50 hover:bg-slate-50/50 dark:hover:bg-zinc-800 transition-colors bg-slate-50/30 dark:bg-zinc-900 dark:border-zinc-800">
-                      <td className="py-4 px-3 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">
-                        {s.userName || displayUserName}
-                        {s.isMainProfile === false && (
-                          <span className="ml-2 rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:bg-sky-950 dark:text-sky-300">Child profile</span>
-                        )}
-                      </td>
-                      <td className="py-4 px-3 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{s.totalDays ?? 0}</td>
-                      <td className="py-4 px-3 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{s.workingDays ?? 0}</td>
-                      <td className="py-4 px-3 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{s.present ?? 0}</td>
-                      <td className="py-4 px-3 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{s.late ?? 0}</td>
-                      <td className="py-4 px-3 text-[13px] font-semibold text-[#1e3a5f] dark:text-zinc-100">{s.calc ? hmText(s.calc.lateTotalMin) : "—"}</td>
-                      <td className="py-4 px-3 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{s.halfDay ?? 0}</td>
-                      <td className="py-4 px-3 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{s.leave ?? 0}</td>
-                      <td className="py-4 px-3 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{s.absent ?? 0}</td>
-                      <td className="py-4 px-3 text-[13px] font-semibold text-red-600">{s.calc?.salary ? rs(s.calc.salary.totalCutting) : "—"}</td>
-                    </tr>
-                    {s.calc && (
-                      <tr className="border-b border-slate-100 dark:border-zinc-800">
-                        <td colSpan={10} className="px-3 pb-3 pt-0 text-[12px] text-slate-600 dark:text-zinc-400">
-                          <MonthCalcLine c={s.calc} />
+                      <tr title={r.live ? calcText(r.calc) : undefined} className={`border-b border-slate-50 hover:bg-slate-50/50 dark:hover:bg-zinc-800 transition-colors dark:border-zinc-800 ${r.isMain ? "bg-slate-50/40 dark:bg-zinc-900" : ""}`}>
+                        <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">
+                          <span className={r.isMain ? "font-bold" : ""}>{r.userName}</span>
                         </td>
+                        <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top"><span className={HIDE}>{num(r.salary)}</span></td>
+                        <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{r.paidLeave ?? "-"}</td>
+                        <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top whitespace-nowrap">{r.earnDays}</td>
+                        <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{r.absents ?? "-"}</td>
+                        <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top"><span className={HIDE}>{num(r.absentsRs)}</span></td>
+                        <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{r.lateMin ?? "-"}</td>
+                        <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{r.lateComing ?? ""}</td>
+                        <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top whitespace-nowrap">{r.cuttingMin}</td>
+                        <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top"><span className={HIDE}>{num(r.minRs)}</span></td>
+                        <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top"><span className={HIDE}>{num(r.perDay)}</span></td>
+                        <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{num(r.loan)}</td>
+                        <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{num(r.penalty)}</td>
+                        <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{num(r.vas)}</td>
+                        <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{num(r.bonus5)}</td>
+                        <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{num(r.alibaba)}</td>
+                        <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{num(r.project)}</td>
+                        <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{num(r.ppp)}</td>
+                        <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{num(r.posting)}</td>
+                        <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{num(r.otRs)}</td>
+                        <td className="py-3 px-2 text-[12px] font-semibold text-red-600 align-top">{num(r.totalCutting)}</td>
+                        <td className="py-3 px-2 text-[12px] font-bold text-[#1e3a5f] dark:text-zinc-100 align-top"><span className={HIDE}>{num(r.totalSalary)}</span></td>
+                        <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top whitespace-nowrap">{r.monthYear}</td>
                       </tr>
-                    )}
                     </Fragment>
                   ))
                 )}
@@ -607,66 +649,52 @@ export default function AttendanceManagement() {
           </div>
         )}
 
-        {/* Tab Content: Salary Detail */}
+        {/* Tab Content: Salary Detail — old DRM columns from the saved salary slip */}
         {activeTab === 'salary' && (
           <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse min-w-[1200px]">
+            <table className="w-full text-left border-collapse min-w-[1300px]">
               <thead>
                 <tr className="border-b border-slate-100 bg-white dark:bg-zinc-900 dark:border-zinc-800">
-                  <th className="py-4 px-4 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">User Name</th>
-                  <th className="py-4 px-4 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Period</th>
-                  <th className="py-4 px-4 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Gross Salary</th>
-                  <th className="py-4 px-4 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Working Days</th>
-                  <th className="py-4 px-4 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Days Present</th>
-                  <th className="py-4 px-4 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Days Late</th>
-                  <th className="py-4 px-4 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Days Absent</th>
-                  <th className="py-4 px-4 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Days On Leave</th>
-                  <th className="py-4 px-4 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Late Minutes</th>
-                  <th className="py-4 px-4 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Total Cutting</th>
-                  <th className="py-4 px-4 text-[13px] font-bold text-[#1e3a5f] dark:text-zinc-100">Total Salary</th>
-                  <th className="py-4 px-4 text-[13px] font-bold text-[#1e3a5f] text-left dark:text-zinc-100">Status</th>
+                  {["#", "User Name", "Date", "Gross Salary", "VAS", "5% Bonus", "AB Bonus", "Project Bonus", "PPP Bonus", "PP Bonus", "OT RS", "Reward", "Total Cutting", "Total Salary", "Status"].map((h) => (
+                    <th key={h} className="py-3 px-2 text-[12px] font-bold text-[#1e3a5f] dark:text-zinc-100 whitespace-nowrap">{h}</th>
+                  ))}
                 </tr>
               </thead>
               <tbody>
                 {isLoadingSalary ? (
-                  <tr><td colSpan={12} className="py-10 text-center"><Loader2 className="h-6 w-6 animate-spin mx-auto text-slate-300" /></td></tr>
+                  <TableRowsSkeleton rows={4} cols={15} />
                 ) : isErrorSalary ? (
-                  <tr><td colSpan={12} className="py-10 text-center text-red-500">{(errorSalary as Error)?.message || "Failed to load salary details."}</td></tr>
+                  <tr><td colSpan={15} className="py-10 text-center text-red-500">{(errorSalary as Error)?.message || "Failed to load salary details."}</td></tr>
                 ) : salaryDetails.length === 0 ? (
-                  <tr><td colSpan={12} className="py-10 text-center text-slate-400">No records found.</td></tr>
+                  <tr><td colSpan={15} className="py-10 text-center text-slate-400">No records found.</td></tr>
                 ) : (
-                  salaryDetails.map((sd: any, idx: number) => (
+                  salaryDetails.map((sd: any, idx: number) => {
+                    const sl = sd.slip || {};
+                    return (
                     <tr key={idx} className="border-b border-slate-50 hover:bg-slate-50/50 transition-colors bg-white dark:bg-zinc-900 dark:border-zinc-800">
-                      <td className="py-4 px-4 text-[13px] text-[#1e3a5f] dark:text-zinc-100">
+                      <td className="py-3 px-2 text-[12px] font-semibold text-[#1e3a5f] dark:text-zinc-100">{sd.slipId || "-"}</td>
+                      <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">
                         {sd.userName || displayUserName}
                         {sd.isMainProfile === false && (
-                          <span className="ml-2 rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:bg-sky-950 dark:text-sky-300">Child profile</span>
+                          <span className="ml-1 rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:bg-sky-950 dark:text-sky-300">Child profile</span>
                         )}
                       </td>
-                      <td className="py-4 px-4 text-[13px] text-[#1e3a5f] dark:text-zinc-100">
-                        {sd.salaryMonth ? (
-                          <>
-                            <span className="font-semibold">{sd.salaryMonth}</span>
-                            {sd.periodLabel && <span className="block text-[11px] text-slate-400">Slip {sd.periodLabel}</span>}
-                          </>
-                        ) : sd.periodLabel || (
-                          <>
-                            {startDate ? format(startDate, 'dd MMM') : format(new Date(new Date().getFullYear(), new Date().getMonth(), 1), 'dd MMM')}
-                            {' – '}
-                            {endDate ? format(endDate, 'dd MMM yyyy') : format(new Date(), 'dd MMM yyyy')}
-                          </>
-                        )}
+                      <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 whitespace-nowrap" >
+                        {sl.month ? `${String(sl.month).padStart(2, "0")}-${sl.year}` : (sd.salaryMonth || sd.periodLabel || "-")}
+                        {sd.periodLabel && <span className="block text-[10px] text-slate-400">Slip {sd.periodLabel}</span>}
                       </td>
-                      <td className="py-4 px-4 text-[13px] text-[#1e3a5f] font-bold dark:text-zinc-100">{Number(sd.grossSalary || 0).toLocaleString()}</td>
-                      <td className="py-4 px-4 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{sd.totalWorkingDays ?? 0}</td>
-                      <td className="py-4 px-4 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{sd.daysPresent ?? 0}</td>
-                      <td className="py-4 px-4 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{sd.daysLate ?? 0}</td>
-                      <td className="py-4 px-4 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{sd.daysAbsent ?? 0}</td>
-                      <td className="py-4 px-4 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{sd.daysOnLeave ?? 0}</td>
-                      <td className="py-4 px-4 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{sd.lateMinutes ?? sd.totalLateMinutes ?? 0}</td>
-                      <td className="py-4 px-4 text-[13px] text-[#1e3a5f] dark:text-zinc-100">{Number(sd.totalCutting || 0).toLocaleString()}</td>
-                      <td className="py-4 px-4 text-[13px] text-[#1e3a5f] font-bold dark:text-zinc-100">{Number(sd.totalSalary || 0).toLocaleString()}</td>
-                      <td className="py-4 px-4 text-left">
+                      <td className="py-3 px-2 text-[12px] font-bold text-[#1e3a5f] dark:text-zinc-100"><span className={HIDE}>{num(sd.grossSalary)}</span></td>
+                      <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{num(sl.vas)}</td>
+                      <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{num(sl.bonus5)}</td>
+                      <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{num(sl.alibaba)}</td>
+                      <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{num(sl.project)}</td>
+                      <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{num(sl.ppp)}</td>
+                      <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{num(sl.posting)}</td>
+                      <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{num(sl.overtimeRs)}</td>
+                      <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{num(sl.reward)}</td>
+                      <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{num(sd.totalCutting)}</td>
+                      <td className="py-3 px-2 text-[12px] font-bold text-[#1e3a5f] dark:text-zinc-100"><span className={HIDE}>{num(sd.totalSalary)}</span></td>
+                      <td className="py-3 px-2 text-left">
                         {sd.paymentStatus === "paid" || (sd.slipId && paymentStatuses[sd.slipId]) ? (
                           <span className="inline-flex items-center gap-1 text-[12px] font-semibold text-[#059669]">
                             <CheckCircle2 className="h-3.5 w-3.5" /> Pay Received
@@ -684,10 +712,49 @@ export default function AttendanceManagement() {
                         )}
                       </td>
                     </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {/* Tab Content: Annual Leaves — 24 leaves per year from the joining anniversary */}
+        {activeTab === 'annual' && (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse min-w-[800px]">
+              <thead>
+                <tr className="border-b border-slate-100 bg-white dark:bg-zinc-900 dark:border-zinc-800">
+                  {["User Name", "Joining Date", "Current Annual Cycle", "Allowed Leaves", "Consumed Leaves", "Balanced Leaves"].map((h) => (
+                    <th key={h} className="py-3 px-2 text-[12px] font-bold text-[#1e3a5f] dark:text-zinc-100 whitespace-nowrap">{h}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {isLoadingAnnual ? (
+                  <TableRowsSkeleton rows={1} cols={6} />
+                ) : errorAnnual || annualData?.success === false ? (
+                  <tr><td colSpan={6} className="py-10 text-center text-red-500">{annualData?.message || (errorAnnual as Error)?.message?.replace(/^\d+:\s*/, "") || "Failed to load annual leaves."}</td></tr>
+                ) : !(annualData?.data ?? []).length ? (
+                  <tr><td colSpan={6} className="py-10 text-center text-slate-400">No records found.</td></tr>
+                ) : (
+                  (annualData.data as any[]).map((a: any) => (
+                    <tr key={a.id} className="border-b border-slate-50 dark:border-zinc-800">
+                      <td className="py-3 px-2 text-[12px] font-bold text-[#1e3a5f] dark:text-zinc-100">{a.name}</td>
+                      <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{a.joinDate ? a.joinDate.split("-").reverse().join("-") : "N/A"}</td>
+                      <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{String(a.currentAnnualCycle || "").replace(/(\d{4})-(\d{2})-(\d{2})/g, "$3-$2-$1")}</td>
+                      <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">{a.allowedLeaves}</td>
+                      <td className="py-3 px-2 text-[12px] text-[#1e3a5f] dark:text-zinc-100 align-top">
+                        <span className={`inline-block min-w-[28px] rounded-full px-2 py-0.5 text-center text-[11px] font-bold ${a.consumedLeaves >= 24 ? "bg-red-600 text-white" : a.consumedLeaves >= 10 ? "bg-amber-400 text-slate-900" : "bg-emerald-600 text-white"}`}>{a.consumedLeaves}</span>
+                      </td>
+                      <td className="py-3 px-2 text-[12px] font-bold text-[#1e3a5f] dark:text-zinc-100">{a.balancedLeaves}</td>
+                    </tr>
                   ))
                 )}
               </tbody>
             </table>
+            <p className="mt-2 text-[11px] text-slate-400">24 leaves per year, counted from the joining date anniversary; absent days count, at most 2 per month.</p>
           </div>
         )}
 
