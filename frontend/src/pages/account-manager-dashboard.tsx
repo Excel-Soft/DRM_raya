@@ -1790,6 +1790,8 @@ export default function AccountManagerDashboard() {
                                 <QuickLink label="BV Checking" href="/reports/bv/new" />
                                 <QuickLink label="Add Penalty" href="/drm/add-penalty" />
                                 <QuickLink label="Over Time" href="/hr/overtime" />
+                                <QuickLink label="Remote Application" href="/hr/leave-request?tab=remote" />
+                                <QuickLink label="Late Minute Adjustment" href="/hr/overtime?tab=late" />
                                 <QuickLink label="Increment" href="/drm/increment" />
                                 <QuickLink label="Loan Application" href="/hr/loan" />
                                 <QuickLink label="Due Payment" href="/reports/due-payment" />

@@ -8,6 +8,8 @@ const quickActions = [
   { label: "Duplication Check", icon: FileSearch, href: "/sales/duplicate-checker" },
   { label: "Services Pool", icon: Database, href: "/sales/lead-pools?pool=Service" },
   { label: "Over Time", icon: Clock, href: "/hr/overtime" },
+  { label: "Remote Application", icon: Clock, href: "/hr/leave-request?tab=remote" },
+  { label: "Late Minute Adjustment", icon: Clock, href: "/hr/overtime?tab=late" },
   { label: "Private Pool", icon: Database, href: "/sales/lead-pools?pool=Private" },
   { label: "BV Checking", icon: CheckCircle, href: "/reports/bv-system" },
   { label: "Public Pool", icon: Database, href: "/sales/lead-pools?pool=Public" },

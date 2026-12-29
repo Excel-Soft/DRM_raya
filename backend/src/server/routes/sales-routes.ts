@@ -4942,6 +4942,24 @@ export function registerSalesRoutes(app: Express) {
           nullif(btrim(coalesce(lf.notes, c.last_note, c.comment, '')), '') as "lastFollowDetail",
           fu.name as "lastFollowUserName",
           lf.status as "lastFollowStatus",
+          -- Last BV date like the old DRM check (latest webxl_gmaccount.bvDate of the
+          -- company), plus any BV date edited/entered in this app; the latest one wins.
+          to_char(greatest(
+            (select nullif(nullif(btrim(g."bvDate"), ''), '0000-00-00')::date
+               from migration_meta.migration_legacy_ids m
+               join legacy_archive.webxl_gmaccount g on g.com_id = m.legacy_id
+              where m.entity_type = 'customer' and m.modern_table = 'customers' and m.modern_id = c.id::text
+              order by (case when g.id ~ '^[0-9]+$' then g.id::bigint end) desc nulls last
+              limit 1),
+            (select o.bv_date
+               from migration_meta.migration_legacy_ids m
+               join drm.legacy_bv_date_overrides o on o.com_id = m.legacy_id
+              where m.entity_type = 'customer' and m.modern_table = 'customers' and m.modern_id = c.id::text
+              limit 1),
+            (select max(coalesce(ge.account_bv_date, ge.gm_bv_date))
+               from drm.gm_entries ge
+              where ge.customer_id = c.id and coalesce(ge.is_deleted, false) = false)
+          ), 'YYYY-MM-DD') as "lastBvDate",
           case
             when $2 <> '' and c.email ilike ('%' || $2 || '%') then 'email'
             when $3 <> '' and c.phone ilike ('%' || $3 || '%') then 'phone'

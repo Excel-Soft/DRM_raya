@@ -44,8 +44,9 @@ const createSchema = z.object({
     name: z.string().trim().min(1).max(2000),
     // Set only when this row is a child of another attribute in the same
     // category (e.g. an answer under a Q&A question) — omitted/null for a
-    // normal top-level entry.
-    parentId: z.string().uuid().nullable().optional(),
+    // normal top-level entry. A uuid (row in this table) or an old-DRM row id
+    // such as "legacy-buyer-40" (Buyer Detail references under old buyers).
+    parentId: z.string().trim().max(100).nullable().optional(),
     // Set only for categories that carry a default numeric value alongside
     // the name (e.g. "Penalty Head" rows each have a standard deduction
     // amount) — omitted/null everywhere else.
@@ -202,6 +203,8 @@ router.get(
                     .where(and(inArray(attributes.category, modernCategories), isNull(attributes.deletedAt)))
                     .orderBy(asc(attributes.createdAt));
                 entries = await filterModernRowsForSidebar(category, entries);
+                // A child of an old-DRM row: its parent id is the legacy one.
+                entries = entries.map((e) => (e.parentId || !e.legacyParentRef ? e : { ...e, parentId: e.legacyParentRef as any }));
             }
 
             const legacyRows = await fetchLegacyAttributesForCategory(category);
@@ -223,9 +226,23 @@ router.post(
         try {
             const parsed = createSchema.safeParse(req.body);
             if (!parsed.success) {
-                return res.status(400).json({ error: "Category and Name are required" });
+                const f = parsed.error.flatten().fieldErrors as Record<string, string[] | undefined>;
+                const bad = Object.keys(f).filter((k) => f[k]?.length);
+                const msg = bad.includes("category") || bad.includes("name")
+                    ? "Category and Name are required"
+                    : `Invalid ${bad.join(", ") || "input"}${bad.length ? `: ${bad.map((k) => f[k]![0]).join("; ")}` : ""}`;
+                return res.status(400).json({ error: msg, message: msg });
             }
-            const { category, name, parentId, amount, dateLabel, branch, email, phone } = parsed.data;
+            const { category, name, amount, dateLabel, branch, email, phone } = parsed.data;
+            // Parent: a row of this table (uuid) or one that is still only in the old DRM.
+            const rawParent = parsed.data.parentId || null;
+            const isUuid = !!rawParent && z.string().uuid().safeParse(rawParent).success;
+            const isLegacyParent = !!rawParent && /^legacy-[a-z0-9-]+-\d+$/i.test(rawParent);
+            if (rawParent && !isUuid && !isLegacyParent) {
+                return res.status(400).json({ error: "Invalid parent", message: "Invalid parent" });
+            }
+            const parentId = isUuid ? rawParent : null;
+            const legacyParentRef = isLegacyParent ? rawParent : null;
             const storageCategory = resolveAttributeStorageCategory(category);
 
             const [newEntry] = await db
@@ -234,6 +251,7 @@ router.post(
                     category: storageCategory,
                     name,
                     parentId: parentId ?? null,
+                    legacyParentRef,
                     amount: amount != null ? String(amount) : null,
                     dateLabel: dateLabel ?? null,
                     branch: branch ?? null,
@@ -248,7 +266,7 @@ router.post(
                 module: "attributes",
                 entityType: "Attribute",
                 entityId: String(newEntry?.id ?? ""),
-                after: { category, name, parentId: parentId ?? null, amount: amount ?? null, dateLabel: dateLabel ?? null, branch: branch ?? null, email: email ?? null, phone: phone ?? null },
+                after: { category, name, parentId: parentId ?? legacyParentRef ?? null, amount: amount ?? null, dateLabel: dateLabel ?? null, branch: branch ?? null, email: email ?? null, phone: phone ?? null },
                 req,
             });
 

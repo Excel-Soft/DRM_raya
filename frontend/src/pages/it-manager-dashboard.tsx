@@ -2494,6 +2494,20 @@ export default function ItManagerDashboard() {
                                     <ChevronRight className="h-3.5 w-3.5 text-slate-400 group-hover:text-slate-600" />
                                 </div>
                                 <div
+                                    onClick={() => setLocation("/hr/leave-request?tab=remote")}
+                                    className="bg-slate-50 hover:bg-slate-100 transition-colors p-2.5 px-3 flex justify-between items-center cursor-pointer text-[13px] text-slate-600 group dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                                >
+                                    <span className="font-medium group-hover:text-slate-800 dark:group-hover:text-zinc-100">Remote Application</span>
+                                    <ChevronRight className="h-3.5 w-3.5 text-slate-400 group-hover:text-slate-600" />
+                                </div>
+                                <div
+                                    onClick={() => setLocation("/hr/overtime?tab=late")}
+                                    className="bg-slate-50 hover:bg-slate-100 transition-colors p-2.5 px-3 flex justify-between items-center cursor-pointer text-[13px] text-slate-600 group dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                                >
+                                    <span className="font-medium group-hover:text-slate-800 dark:group-hover:text-zinc-100">Late Minute Adjustment</span>
+                                    <ChevronRight className="h-3.5 w-3.5 text-slate-400 group-hover:text-slate-600" />
+                                </div>
+                                <div
                                     onClick={() => setActiveView("domain-report")}
                                     className="bg-slate-50 hover:bg-slate-100 transition-colors p-2.5 px-3 flex justify-between items-center cursor-pointer text-[13px] text-slate-600 group dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
                                 >

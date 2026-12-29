@@ -5,6 +5,7 @@
 import type { Express, Request } from "express";
 import { pool } from "../db";
 import { normalizeRole } from "../utils/role-utils";
+import { getAutoProcess, runAutoProcessOnce, setAutoProcess, startAttendanceAutoProcess } from "../services/attendance-auto-process.service";
 import { ENGINE_OFFICES, pkToday, processAttendance, shiftForUserDay, undoAttendanceRun, type EngineOffice } from "../services/attendance-engine.service";
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -28,6 +29,35 @@ function parse(req: Request): { error?: string; from: string; to: string; office
 }
 
 export function registerAttendanceProcessRoutes(app: Express) {
+  startAttendanceAutoProcess();
+
+  // Auto processing for the current month (switch on Raw Attendance → Process Attendance).
+  app.get("/api/attendance-process/auto", async (req, res) => {
+    if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+    if (!allowed(req)) return res.status(403).json({ error: "Only Admin or Account Manager can process attendance." });
+    try {
+      res.json(await getAutoProcess());
+    } catch (e: any) {
+      console.error("[attendance-process] auto get", e);
+      res.status(500).json({ error: "Failed to load the auto-process setting" });
+    }
+  });
+
+  app.post("/api/attendance-process/auto", async (req, res) => {
+    if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+    if (!allowed(req)) return res.status(403).json({ error: "Only Admin or Account Manager can process attendance." });
+    const enabled = req.body?.enabled === true;
+    const offices = Array.isArray(req.body?.offices) ? req.body.offices.map(String) : [];
+    try {
+      const s = await setAutoProcess(enabled, offices, String((req.user as any).userId));
+      // switched on: process up to yesterday now instead of waiting for the next check
+      if (enabled) void runAutoProcessOnce({ force: true }).catch((e) => console.error("[attendance-auto] first run", e?.message ?? e));
+      res.json(s);
+    } catch (e: any) {
+      res.status(400).json({ error: e?.message || "Could not save" });
+    }
+  });
+
   // Shift of one person on one day, for the Attendance edit modal's late/absent auto-calculation.
   app.get("/api/attendance-process/shift", async (req, res) => {
     if (!(req as any).user) return res.status(401).json({ error: "Not authenticated" });

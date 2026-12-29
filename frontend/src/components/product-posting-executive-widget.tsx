@@ -637,6 +637,8 @@ export function ProductPostingExecutiveWidget() {
                         <SideLink label="Project Task" href="/pms/tasks" />
                         <SideLink label="Over Time" href="/hr/overtime" />
                         <SideLink label="Leave Application" href="/hr/leave-request" />
+                        <SideLink label="Remote Application" href="/hr/leave-request?tab=remote" />
+                        <SideLink label="Late Minute Adjustment" href="/hr/overtime?tab=late" />
                         <SideLink label="Attendance" href="/hr/attendance" />
                         <SideLink label="Posting Data" href="/posting-data/view-products" />
                     </div>

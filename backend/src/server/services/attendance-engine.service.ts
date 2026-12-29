@@ -7,11 +7,13 @@
  *   - holidays drm.hr_public_holidays; off days from the shift (Sunday = no row, like old DRM)
  *   - leaves   drm.leave_requests Approved (Full Day = absent "True" like old; Half Day −240, Short −120 min)
  *   - remote   drm.remote_applications Approved → Present 0:0
+ *   - event    drm.event_adjustments Approved (manager + Accounts) → Present 0:0
  *   - meetings drm.meetings started that day: no check-out → shift end; started before arrival → arrival late stops at it
  *   - late-minute adjustments drm.late_minute_adjustments Approved → minutes taken off
  *   - drm.attendance_auto_present (CEO, Director, home staff who never punch) → Present 0:0 every working day
- * Late = minutes after shift start + grace, plus early leave before shift end (old DRM). Only one punch:
- * the other side is filled from the shift (old DRM did this on most days), only the known side counts.
+ * Late = minutes after shift start + grace, plus early leave before shift end (old DRM). Only one punch
+ * (user decision 2026-12-29): the missing side stays empty and counts from the punch to the shift
+ * boundary — no check-out = check-in → shift end, no check-in = shift start → check-out.
  * No machine (Gujranwala / Wazirabad, by branch or by the assigned shift's name) = present at shift times.
  *
  * Output: one drm.attendance row per profile per day in the old text format the Attendance Report
@@ -212,6 +214,14 @@ export async function processAttendance(opts: {
         WHERE user_id = ANY($1::uuid[]) AND status = 'Approved' AND work_date BETWEEN $2 AND $3`,
       [allUserIds, from, to],
     )).rows.map((r) => r.k));
+    // Event Adjustment (2026-12-29): approved event days count like remote (Present 0:0)
+    const events = new Map<string, string>();
+    for (const r of (await client.query(
+      `SELECT user_id::text || '|' || to_char(work_date, 'YYYY-MM-DD') AS k, max(event_name) AS n
+         FROM drm.event_adjustments
+        WHERE user_id = ANY($1::uuid[]) AND status = 'Approved' AND work_date BETWEEN $2 AND $3 GROUP BY 1`,
+      [allUserIds, from, to],
+    )).rows) events.set(r.k, r.n);
     const adjust = new Map<string, number>();
     for (const r of (await client.query(
       `SELECT user_id::text || '|' || to_char(work_date, 'YYYY-MM-DD') AS k, sum(minutes)::int AS m
@@ -285,7 +295,10 @@ export async function processAttendance(opts: {
         const fullLeave = uidsWithLeave((l) => /full/i.test(l.duration));
         const halfLeave = uidsWithLeave((l) => /half/i.test(l.duration));
         const shortLeave = uidsWithLeave((l) => /short/i.test(l.duration));
-        const isRemote = g.some((p) => remote.has(`${p.id}|${day}`));
+        const remoteDay = g.some((p) => remote.has(`${p.id}|${day}`));
+        const eventName = g.map((p) => events.get(`${p.id}|${day}`)).find(Boolean);
+        const isRemote = remoteDay || !!eventName; // away on approved work: Present 0:0
+        const awayWhy = remoteDay ? "remote (approved)" : `event (approved): ${eventName}`;
         const adj = g.reduce((s, p) => s + (adjust.get(`${p.id}|${day}`) ?? 0), 0);
         const meet = g.map((p) => meetings.get(`${p.id}|${day}`)).find(Boolean);
         const holiday = holidays.get(day);
@@ -300,7 +313,7 @@ export async function processAttendance(opts: {
         if (holiday && dayPunches.length === 0) {
           late = holiday; status = "Present"; timeIn = "09:00"; timeOut = "18:00"; reasons.push(`holiday: ${holiday}`);
         } else if (isRemote && dayPunches.length === 0) {
-          timeIn = hm(startM); timeOut = hm(endM); reasons.push("remote (approved)");
+          timeIn = hm(startM); timeOut = hm(endM); reasons.push(awayWhy);
         } else if (autoPresent) {
           if (fullLeave && dayPunches.length === 0) { late = "True"; status = "Absent"; reasons.push(`leave: ${fullLeave.leave_type || "approved"}`); }
           else {
@@ -319,9 +332,10 @@ export async function processAttendance(opts: {
           if (last - first < 30) {
             // one punch (or punches within 30 min): nearer the shift start = check-in, else check-out; the other side = shift time
             const p = first;
-            if (Math.abs(p - startM) <= Math.abs(endM - p)) { last = null; reasons.push("no check-out punch (shift end used)"); }
-            else { first = null; reasons.push("no check-in punch (shift start used)"); }
+            if (Math.abs(p - startM) <= Math.abs(endM - p)) { last = null; reasons.push("no check-out punch (counted to shift end)"); }
+            else { first = null; reasons.push("no check-in punch (counted from shift start)"); }
           }
+          const missingIn = first == null, missingOut = last == null;
           let mins = 0;
           if (meet) {
             const ms = relMin(meet.start, day);
@@ -332,15 +346,18 @@ export async function processAttendance(opts: {
             if (me == null) last = Math.max(last ?? endM, endM); // meeting without check-out → shift end (old rule)
             else if (last == null || me > last) last = me;
           }
-          if (!sh.is24h) {
-            if (first != null && sh.countLate && first - startM > sh.grace) mins += first - startM - sh.grace;
-            if (last != null && sh.countEarly && sh.countLate && endM - last > 0) mins += endM - last;
+          if (!sh.is24h && sh.countLate) {
+            if (first != null && first - startM > sh.grace) mins += first - startM - sh.grace;
+            if (last != null && sh.countEarly && endM - last > 0) mins += endM - last;
+            // missing punch: the whole span from the known punch to that shift boundary counts
+            if (last == null && first != null) mins += Math.max(0, endM - Math.max(first, startM));
+            if (first == null && last != null) mins += Math.max(0, Math.min(last, endM) - startM);
           }
-          timeIn = hm(first ?? startM);
-          timeOut = hm(last ?? endM);
+          timeIn = first != null ? hm(first) : missingIn ? "" : hm(startM);
+          timeOut = last != null ? hm(last) : missingOut ? "" : hm(endM);
           if (halfLeave) { mins = Math.max(0, mins - 240); reasons.push("half-day leave (−240)"); }
           if (shortLeave) { mins = Math.max(0, mins - 120); reasons.push("short leave (−120)"); }
-          if (isRemote) { mins = 0; reasons.push("remote (approved)"); }
+          if (isRemote) { mins = 0; reasons.push(awayWhy); }
           if (adj > 0 && mins > 0) { reasons.push(`late adjusted −${Math.min(adj, mins)}`); mins = Math.max(0, mins - adj); }
           if (holiday) { reasons.push(`worked on ${holiday}`); mins = 0; }
           if (off) { reasons.push("worked on off day"); mins = 0; }
@@ -366,7 +383,8 @@ export async function processAttendance(opts: {
           anyWrite = true;
           const noteParts = [
             `branch=${branchOf}`, `meeting=${meetingFlag}`, `late_absent=${late}`, `time_in=${timeIn}`, `time_out=${timeOut}`,
-            ...(isRemote ? ["remote=yes"] : []),
+            ...(remoteDay ? ["remote=yes"] : []),
+            ...(eventName ? ["event=yes"] : []),
             ...(reasons.length ? [`why=${reasons.join(", ").replace(/[;=]/g, " ")}`] : []),
             `${ATT_ENGINE_MARKER}=RUN`,
           ];

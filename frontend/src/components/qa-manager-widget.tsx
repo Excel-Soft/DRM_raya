@@ -866,6 +866,8 @@ export function QAManagerWidget() {
                             <SideLink label="Temporary" href="/customer/temporary-contact" />
                             <SideLink label="Over Time" href="/hr/overtime" />
                             <SideLink label="Leave Application" href="/hr/leave-request" />
+                            <SideLink label="Remote Application" href="/hr/leave-request?tab=remote" />
+                            <SideLink label="Late Minute Adjustment" href="/hr/overtime?tab=late" />
                             <SideLink label="Attendance" href="/hr/attendance" />
                             <SideLink label="Project List" href="/pms/tasks" />
                         </div>

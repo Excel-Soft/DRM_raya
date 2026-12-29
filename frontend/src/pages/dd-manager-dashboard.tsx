@@ -942,6 +942,18 @@ export default function DDManagerDashboard() {
                                     <span className="text-gray-900 font-bold dark:text-zinc-100">{(summaryStats as any)?.leaveApplication?.toString() || "0"}</span>
                                 </button>
                             </div>
+                            <div className="flex justify-between items-center py-1.5 border-b border-gray-100 last:border-0 hover:opacity-80 transition-opacity dark:border-zinc-800">
+                                <button onClick={() => setLocation("/hr/leave-request?tab=remote")} className="flex flex-1 justify-between text-[12px] text-left">
+                                    <span className="text-gray-600 font-medium dark:text-zinc-300">Remote Application</span>
+                                    <span className="text-blue-600 font-bold">&gt;</span>
+                                </button>
+                            </div>
+                            <div className="flex justify-between items-center py-1.5 border-b border-gray-100 last:border-0 hover:opacity-80 transition-opacity dark:border-zinc-800">
+                                <button onClick={() => setLocation("/hr/overtime?tab=late")} className="flex flex-1 justify-between text-[12px] text-left">
+                                    <span className="text-gray-600 font-medium dark:text-zinc-300">Late Minute Adjustment</span>
+                                    <span className="text-blue-600 font-bold">&gt;</span>
+                                </button>
+                            </div>
                         </div>
                     </CardContent>
                 </Card>

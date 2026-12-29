@@ -16,6 +16,53 @@ function callerRole(req: any): string {
   return (req.user?.activeRoleId ?? req.user?.roleId ?? req.user?.role ?? "") as string;
 }
 
+// Who sees whose overtime (user rule 2026-12-29): HOD, Account Manager and Admin see everyone;
+// a manager / assistant manager sees their own team (drm.user_team_members) plus their
+// department (role family, as penalties); everyone else only their own records.
+const OVERTIME_ALL_ROLES = new Set(["admin", "super_admin", "hod", "super_hod", "account_manager"]);
+const TEAM_ROLE_ALIAS: Record<string, string> = { posting_assistant_manager: "product_posting_manager" };
+
+/** null = every record; otherwise the user ids the caller may see. */
+async function overtimeScopeIds(req: any): Promise<string[] | null> {
+  const me = String(req.user?.userId ?? "");
+  const role = normalizeRole(callerRole(req));
+  if (OVERTIME_ALL_ROLES.has(role)) return null;
+  if (!isManagerialRole(role)) return [me];
+  const { pool } = await import("../db.js");
+  const { DEPARTMENT_TEAM_ROLES, listDepartmentTeamIds } = await import("../middleware/penalty-permission.js");
+  const ids = new Set<string>([me]);
+  const team = await pool.query(`SELECT member_id::text AS id FROM drm.user_team_members WHERE manager_id::text = $1`, [me]);
+  team.rows.forEach((r: any) => ids.add(String(r.id)));
+  const deptRoles = DEPARTMENT_TEAM_ROLES[role] ?? DEPARTMENT_TEAM_ROLES[TEAM_ROLE_ALIAS[role] ?? ""]
+    ?? DEPARTMENT_TEAM_ROLES[role.replace(/_assistant_manager$/, "_manager")];
+  if (deptRoles) {
+    (await listDepartmentTeamIds(deptRoles)).forEach((id) => ids.add(id));
+  } else {
+    // Other departments (service, lead, QA, complaint ...): same role family. Sales managers
+    // each have their own team, so sales stays team-only.
+    const family = role.replace(/_(assistant_)?manager$/, "");
+    if (family && family !== role && family !== "sales") {
+      const fam = await pool.query(
+        `SELECT id::text AS id FROM drm.users
+          WHERE is_active AND lower(coalesce(role, '')) LIKE $1
+            AND lower(coalesce(role, '')) NOT IN ('admin', 'super_admin', 'hod', 'super_hod')`,
+        [family.replace(/[%_\\]/g, "\\$&") + "\\_%"]);
+      fam.rows.forEach((r: any) => ids.add(String(r.id)));
+    }
+  }
+  return Array.from(ids);
+}
+
+async function scopedOvertime(req: any) {
+  const ids = await overtimeScopeIds(req);
+  return ids === null ? overtimeRepository.findAll() : overtimeRepository.findByUserIds(ids);
+}
+
+async function canActOn(req: any, recordUserId: string | null | undefined): Promise<boolean> {
+  const ids = await overtimeScopeIds(req);
+  return ids === null || (!!recordUserId && ids.includes(String(recordUserId)));
+}
+
 export function registerOvertimeRoutes(app: Express) {
   // GET /api/overtime - Get all overtime records for the current user
   app.get("/api/overtime", async (req, res) => {
@@ -33,13 +80,12 @@ export function registerOvertimeRoutes(app: Express) {
 
       const role = normalizeRole(dbRole);
       const isManager = role.endsWith("_manager") || role.endsWith("_assistant_manager");
-      const isGlobalAdmin = role === "super_admin" || role === "admin";
+      const isGlobalAdmin = OVERTIME_ALL_ROLES.has(role) || OVERTIME_ALL_ROLES.has(normalizeRole(callerRole(req)));
 
       let targetUserIds = [userId];
 
       if (isGlobalAdmin || isManager) {
-        const records = await overtimeRepository.findAll();
-        return res.json(records);
+        return res.json(await scopedOvertime(req));
       }
 
       const records = await overtimeRepository.findByUserId(userId);
@@ -61,8 +107,7 @@ export function registerOvertimeRoutes(app: Express) {
       if (!isManagerialRole(callerRole(req))) {
         return res.status(403).json({ error: "You are not authorized to view all overtime records." });
       }
-      const records = await overtimeRepository.findAll();
-      res.json(records);
+      res.json(await scopedOvertime(req));
     } catch (error) {
       console.error("Error fetching all overtime records:", error);
       res.status(500).json({ error: "Failed to fetch overtime records" });
@@ -77,11 +122,7 @@ export function registerOvertimeRoutes(app: Express) {
       if (!isManagerialRole(callerRole(req))) {
         return res.status(403).json({ error: "You are not authorized to view all overtime records." });
       }
-      const isSalesManagerRole = normalizeRole(callerRole(req)) === ROLES.SALES_MANAGER;
-      const records = isSalesManagerRole
-        ? await overtimeRepository.findByUserId(req.user.userId)
-        : await overtimeRepository.findAll();
-      res.json(records);
+      res.json(await scopedOvertime(req));
     } catch (error) { res.status(500).json({ error: "Failed" }); }
   });
 
@@ -139,7 +180,7 @@ export function registerOvertimeRoutes(app: Express) {
         return res.status(404).json({ error: "Overtime record not found" });
       }
 
-      if (record.userId !== userId) {
+      if (record.userId !== userId && !(isManagerialRole(callerRole(req)) && await canActOn(req, record.userId))) {
         return res.status(403).json({ error: "Not authorized to view this record" });
       }
 
@@ -265,6 +306,9 @@ export function registerOvertimeRoutes(app: Express) {
       ) {
         return res.status(403).json({ error: "You cannot approve your own overtime record." });
       }
+      if (existingOt && !(await canActOn(req, existingOt.userId))) {
+        return res.status(403).json({ error: "This overtime record is not in your team." });
+      }
       const record = await overtimeRepository.approve(req.params.id, userId);
 
       if (!record) {
@@ -321,6 +365,9 @@ export function registerOvertimeRoutes(app: Express) {
         normalizeRole(callerRole(req)) !== ROLES.ADMIN
       ) {
         return res.status(403).json({ error: "You cannot reject your own overtime record." });
+      }
+      if (existingOtR && !(await canActOn(req, existingOtR.userId))) {
+        return res.status(403).json({ error: "This overtime record is not in your team." });
       }
       const record = await overtimeRepository.reject(req.params.id, userId, reason);
 

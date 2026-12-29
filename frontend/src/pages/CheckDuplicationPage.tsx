@@ -25,6 +25,7 @@ type Row = {
   email: string;
   mobile: string;
   createdAt?: string;
+  lastBvDate?: string | null;
   lastFollowDate?: string | null;
   lastFollowUserName?: string | null;
   lastFollowDetail?: string | null;
@@ -180,6 +181,7 @@ export default function CheckDuplicationPage() {
       email: string;
       phone: string;
       createdAt?: string;
+      lastBvDate?: string | null;
       lastFollowDate?: string | null;
       lastFollowUserName?: string | null;
       lastFollowDetail?: string | null;
@@ -196,6 +198,7 @@ export default function CheckDuplicationPage() {
       email: d.email,
       mobile: d.phone,
       createdAt: d.createdAt,
+      lastBvDate: d.lastBvDate,
       lastFollowDate: d.lastFollowDate,
       lastFollowUserName: d.lastFollowUserName,
       lastFollowDetail: d.lastFollowDetail,
@@ -361,6 +364,7 @@ export default function CheckDuplicationPage() {
                 <th className="py-4 px-4 text-[13px] font-bold text-slate-600 dark:text-zinc-300">Sale Person</th>
                 <th className="py-4 px-4 text-[13px] font-bold text-slate-600 dark:text-zinc-300">Email</th>
                 <th className="py-4 px-4 text-[13px] font-bold text-slate-600 dark:text-zinc-300 whitespace-nowrap">Created Date</th>
+                <th className="py-4 px-4 text-[13px] font-bold text-slate-600 dark:text-zinc-300 whitespace-nowrap">Last BV Date</th>
                 <th className="py-4 px-4 text-[13px] font-bold text-slate-600 dark:text-zinc-300">Last Follow</th>
                 <th className="py-4 px-4 text-[13px] font-bold text-slate-600 rounded-tr w-28 text-center dark:text-zinc-300">Action</th>
               </tr>
@@ -384,6 +388,7 @@ export default function CheckDuplicationPage() {
                     <td className="py-4 px-4 text-[13px] font-medium text-slate-500 dark:text-zinc-400">{r.salePerson}</td>
                     <td className="py-4 px-4 text-[13px] font-medium text-slate-500 dark:text-zinc-400">{r.email}</td>
                     <td className="py-4 px-4 text-[13px] font-medium text-slate-500 whitespace-nowrap dark:text-zinc-400">{formatFollowDate(r.createdAt) || "—"}</td>
+                    <td className="py-4 px-4 text-[13px] font-medium text-slate-500 whitespace-nowrap dark:text-zinc-400">{r.lastBvDate || "N/A"}</td>
                     <td className="py-4 px-4 text-[13px] font-medium text-slate-500 dark:text-zinc-400">
                       <LastFollowCell row={r} />
                     </td>
@@ -418,7 +423,7 @@ export default function CheckDuplicationPage() {
                 ))
               ) : (
                 <tr>
-                  <td colSpan={9} className="px-6 py-12 text-center text-[13px] text-slate-400 font-medium tracking-wide">
+                  <td colSpan={10} className="px-6 py-12 text-center text-[13px] text-slate-400 font-medium tracking-wide">
                     {isLoading ? "Searching..." : hasSearch ? "No matching records found." : "Search to check for duplications."}
                   </td>
                 </tr>

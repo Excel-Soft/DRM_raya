@@ -38,22 +38,27 @@ const toMin = (t: string) => { const [h, m] = t.split(":").map(Number); return h
 /**
  * late/absent from Time In / Time Out and the shift, like the attendance engine:
  * late = minutes after shift start beyond the grace + minutes left before shift end.
- * Either time empty → "True" (absent / leave). Returns null while a time is half-typed.
+ * Both times empty → "True" (absent / leave); one empty → counted from the other time to the shift
+ * end / from the shift start (missing punch). Returns null while a time is half-typed.
  */
 function autoLateAbsent(timeIn: string, timeOut: string, sh: DayShift | undefined): string | null {
   const tin = timeIn.trim(), tout = timeOut.trim();
-  if (!tin || !tout) return "True";
-  if (!TIME_RE.test(tin) || !TIME_RE.test(tout) || !sh) return null;
+  // both empty = absent / leave; one empty = missing punch, counted like the daily processing (2026-12-29)
+  if (!tin && !tout) return "True";
+  if ((tin && !TIME_RE.test(tin)) || (tout && !TIME_RE.test(tout)) || !sh) return null;
   if (sh.is24h || sh.holiday || sh.offDay || !sh.countLate) return "0:0";
   const night = toMin(sh.timeOut) <= toMin(sh.timeIn);
   const start = toMin(sh.timeIn);
   const end = night ? toMin(sh.timeOut) + 1440 : toMin(sh.timeOut);
   // night shift: a time well before the shift start belongs to the next morning
   const rel = (t: string) => { const m = toMin(t); return night && m < start - 240 ? m + 1440 : m; };
-  const first = rel(tin), last = rel(tout);
+  const first = tin ? rel(tin) : null, last = tout ? rel(tout) : null;
   let mins = 0;
-  if (first - start > sh.grace) mins += first - start - sh.grace;
-  if (sh.countEarly && end - last > 0) mins += end - last;
+  if (first != null && first - start > sh.grace) mins += first - start - sh.grace;
+  if (last != null && sh.countEarly && end - last > 0) mins += end - last;
+  // missing Time Out: check-in → shift end; missing Time In: shift start → check-out
+  if (last == null && first != null) mins += Math.max(0, end - Math.max(first, start));
+  if (first == null && last != null) mins += Math.max(0, Math.min(last, end) - start);
   return `${Math.floor(mins / 60)}:${mins % 60}`;
 }
 
@@ -486,7 +491,7 @@ export default function AttendanceReport() {
                 {editShift
                   ? <>Shift: <b>{editShift.name}</b> {editShift.timeIn}–{editShift.timeOut}, grace {editShift.grace} min
                       {editShift.holiday ? ` · Holiday: ${editShift.holiday}` : editShift.offDay ? " · Off day" : ""}
-                      {" "}— late/absent is calculated when you change Time In / Time Out; empty time = True (absent / leave).</>
+                      {" "}— late/absent is calculated when you change Time In / Time Out; both empty = True (absent / leave); one empty = counted to the shift end / from the shift start.</>
                   : "Loading shift…"}
               </p>
               {!canSaveDirect && (

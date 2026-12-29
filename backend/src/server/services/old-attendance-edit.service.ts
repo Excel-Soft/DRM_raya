@@ -122,10 +122,14 @@ export async function computeOldMonth(
   legacyUserId: string | null,
   year: number,
   month: number,
+  /** Old rows of that month already read by the caller (saves a scan of the unindexed archive). */
+  prefetchedLegacy?: Array<{ date: string; late_absent: string | null; branch: string | null }>,
 ): Promise<{ leaves: number; lateMinutes: number; branch: string | null }> {
   const mm = String(month).padStart(2, "0");
   const first = `${year}-${mm}-01`;
-  const legacy = legacyUserId
+  const legacy = prefetchedLegacy
+    ? prefetchedLegacy
+    : legacyUserId
     ? (await client.query(
         `SELECT date, late_absent, branch FROM legacy_archive.webxl_attendance
           WHERE user_id = $1 AND date LIKE $2`,
@@ -289,6 +293,46 @@ export async function saveOldViewAttendance(
     }
   }
 
+  // Child profiles in the new app (2026-12-29): users listed in the employee's
+  // drm.users.salary_distribution and active profiles on the same machine id (the same
+  // group the daily processing writes together) get the same day.
+  const sib = (await client.query(
+    `WITH me AS (
+       SELECT nullif(btrim(attendance_id), '') AS att,
+              string_to_array(coalesce(salary_distribution, ''), ',') AS sd
+         FROM drm.users WHERE id = $1)
+     SELECT u.id::text AS id, u.is_active,
+            (SELECT legacy_id FROM migration_meta.migration_legacy_ids m
+              WHERE m.entity_type = 'user' AND m.legacy_table = 'webxl_user' AND m.modern_id = u.id::text
+              LIMIT 1) AS legacy_id
+       FROM drm.users u, me
+      WHERE u.id <> $1
+        AND (u.id::text = ANY(SELECT btrim(x) FROM unnest(me.sd) x)
+             OR (u.is_active AND me.att IS NOT NULL AND me.att NOT IN ('0', '-') AND btrim(u.attendance_id) = me.att))`,
+    [modernUserId],
+  )).rows as Array<{ id: string; is_active: boolean; legacy_id: string | null }>;
+  const activeChild = new Set<string>();
+  for (const r of sib) {
+    if (r.is_active) activeChild.add(r.id);
+    if (!targets.some((t) => t.userId === r.id)) {
+      targets.push({ userId: r.id, legacyUserId: r.legacy_id, main: false });
+    }
+  }
+
+  // Old rows of the month for every target in one read (legacy_archive has no user/date index).
+  const mm = String(month).padStart(2, "0");
+  const legacyIds = Array.from(new Set(targets.map((t) => t.legacyUserId).filter((x): x is string => !!x)));
+  const legacyMonth = new Map<string, Array<{ date: string; late_absent: string | null; branch: string | null }>>();
+  for (const id of legacyIds) legacyMonth.set(id, []);
+  if (legacyIds.length) {
+    const lr = await client.query(
+      `SELECT user_id::text AS user_id, date, late_absent, branch FROM legacy_archive.webxl_attendance
+        WHERE user_id = ANY($1::text[]) AND date LIKE $2`,
+      [legacyIds, `${year}-${mm}-%`],
+    );
+    for (const r of lr.rows) legacyMonth.get(String(r.user_id))?.push(r);
+  }
+
   const results: OldViewSaveResult[] = [];
   for (const t of targets) {
     const rows = (await client.query(
@@ -301,13 +345,11 @@ export async function saveOldViewAttendance(
       [t.userId, date],
     )).rows;
     const legacyDay = t.legacyUserId
-      ? (await client.query(
-          `SELECT branch FROM legacy_archive.webxl_attendance WHERE user_id = $1 AND date = $2 LIMIT 1`,
-          [t.legacyUserId, date],
-        )).rows
+      ? (legacyMonth.get(t.legacyUserId) ?? []).filter((r) => String(r.date) === date).slice(0, 1)
       : [];
-    // Old: distribution users are only updated when they have a row that day.
-    if (!t.main && rows.length === 0 && legacyDay.length === 0) continue;
+    // Old DRM updated distribution users only when they had a row that day; now an active
+    // child profile gets the row created too (user decision 2026-12-29).
+    if (!t.main && rows.length === 0 && legacyDay.length === 0 && !activeChild.has(t.userId)) continue;
     if (!params.allowLocked && (await isMonthLocked(client, t.userId, date))) {
       throw new OldViewError(
         423,
@@ -347,7 +389,10 @@ export async function saveOldViewAttendance(
       }
     }
 
-    const totals = await computeOldMonth(client, t.userId, t.legacyUserId, year, month);
+    const totals = await computeOldMonth(
+      client, t.userId, t.legacyUserId, year, month,
+      t.legacyUserId ? legacyMonth.get(t.legacyUserId) : undefined,
+    );
     const m = await upsertMonth(client, t.userId, year, month, totals);
     results.push({
       userId: t.userId,

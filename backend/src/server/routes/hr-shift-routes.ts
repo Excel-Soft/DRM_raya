@@ -16,7 +16,8 @@ function guard(req: Request, res: Response): boolean {
   if (!u) { res.status(401).json({ error: "Not authenticated" }); return false; }
   const roles = [u.activeRoleId || u.roleId || "", ...(Array.isArray(u.roles) ? u.roles : [])]
     .map((r: string) => normalizeRole(String(r || "")));
-  if (u.impersonatorId || !roles.some((r: string) => ALLOWED.has(r))) {
+  // "Acting as" (impersonation) is admin-only, so an admin acting as Account Manager may use it too.
+  if (!roles.some((r: string) => ALLOWED.has(r))) {
     res.status(403).json({ error: "Shift management is for Admin and Account Manager only." });
     return false;
   }

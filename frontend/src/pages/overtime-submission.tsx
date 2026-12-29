@@ -48,6 +48,7 @@ import {
   TabsTrigger,
 } from "@/components/ui/tabs";
 import { LateAdjustmentPanel } from "@/components/late-adjustment-panel";
+import { EventAdjustmentPanel } from "@/components/event-adjustment-panel";
 import {
   Clock,
   CheckCircle2,
@@ -87,14 +88,16 @@ const overtimeFormSchema = z.object({
 type OvertimeFormValues = z.infer<typeof overtimeFormSchema>;
 
 export default function OvertimeSubmissionPage() {
-  // Overtime | Late Minute Adjustment (2026-12-28). ?tab=late opens the late tab (notification links).
-  const [section, setSection] = useState<"overtime" | "late">(() =>
-    typeof window !== "undefined" && new URLSearchParams(window.location.search).get("tab") === "late" ? "late" : "overtime",
-  );
+  // Overtime | Late Minute Adjustment (2026-12-28) | Event Adjustment (2026-12-29).
+  // ?tab=late / ?tab=event open those tabs (notification links).
+  const [section, setSection] = useState<"overtime" | "late" | "event">(() => {
+    const t = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("tab") : null;
+    return t === "late" || t === "event" ? t : "overtime";
+  });
   const { toast } = useToast();
   const { updateVisibleData } = useScreenContext();
   const userRole = typeof window !== 'undefined' ? (sessionStorage.getItem("userRole") || "") : "";
-  const isManager = userRole.toLowerCase().includes("manager") || userRole === "admin" || userRole === "super_admin";
+  const isManager = userRole.toLowerCase().includes("manager") || userRole === "admin" || userRole === "super_admin" || userRole === "hod" || userRole === "super_hod";
   const [activeTab, setActiveTab] = useState("new");
   const [isAddMode, setIsAddMode] = useState(false);
   const [confirmData, setConfirmData] = useState<OvertimeFormValues | null>(null);
@@ -305,14 +308,17 @@ export default function OvertimeSubmissionPage() {
 
   return (
     <div className="p-6 bg-[#f8f9fa] min-h-0 flex-1 overflow-y-auto font-sans dark:bg-zinc-950">
-      <Tabs value={section} onValueChange={(v) => setSection(v as "overtime" | "late")} className="mb-6">
-        <TabsList className="grid w-full grid-cols-2 lg:w-[440px]">
+      <Tabs value={section} onValueChange={(v) => setSection(v as "overtime" | "late" | "event")} className="mb-6">
+        <TabsList className="grid w-full grid-cols-3 lg:w-[620px]">
           <TabsTrigger value="overtime">Overtime</TabsTrigger>
           <TabsTrigger value="late">Late Minute Adjustment</TabsTrigger>
+          <TabsTrigger value="event">Event Adjustment</TabsTrigger>
         </TabsList>
       </Tabs>
       {section === "late" ? (
         <LateAdjustmentPanel />
+      ) : section === "event" ? (
+        <EventAdjustmentPanel />
       ) : (
       <>
         <h1 className="text-[16px] font-bold tracking-wide uppercase mb-6 flex items-center">

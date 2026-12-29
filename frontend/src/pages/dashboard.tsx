@@ -204,6 +204,8 @@ const quickEntries: { label: string; to: string; countKey?: string }[] = [
   { label: "Duplication Check", to: "/sales/duplicate-checker" },
   { label: "Services Pool", to: "/sales/lead-pools?pool=Service" },
   { label: "Leave Application", to: "/hr/leave-request" },
+  { label: "Remote Application", to: "/hr/leave-request?tab=remote" },
+  { label: "Late Minute Adjustment", to: "/hr/overtime?tab=late" },
   { label: "BV Checking", to: "/reports/bv-system" },
   { label: "Commission Verification", to: "/sale/commission-verification" },
   { label: "Private Pool", to: "/sales/lead-pools?pool=Private" },

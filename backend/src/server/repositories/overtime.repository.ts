@@ -49,6 +49,17 @@ export class OvertimeRepository {
     return res.rows as OvertimeRecordWithUser[];
   }
 
+  async findByUserIds(userIds: string[]): Promise<OvertimeRecordWithUser[]> {
+    const res = await pool.query(
+      `select ${OVERTIME_SELECT}
+         ${OVERTIME_FROM}
+        where o.user_id::text = any($1::text[])
+        order by o.created_at desc, o.id desc`,
+      [userIds],
+    );
+    return res.rows as OvertimeRecordWithUser[];
+  }
+
   async findAll(): Promise<OvertimeRecordWithUser[]> {
     const res = await pool.query(
       `select ${OVERTIME_SELECT}

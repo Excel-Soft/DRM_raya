@@ -236,6 +236,8 @@ const quickEntries = [
     { label: "Services Pool", to: "/sales/lead-pools?pool=Service" },
     { label: "Performance", to: "/sales/performance-evaluation" },
     { label: "Leave Application", to: "/hr/leave-request" },
+    { label: "Remote Application", to: "/hr/leave-request?tab=remote" },
+    { label: "Late Minute Adjustment", to: "/hr/overtime?tab=late" },
     { label: "Loan Application", to: "/hr/loan" },
     { label: "BV Checking", to: "/reports/bv-system" },
     { label: "Over Time", to: "/hr/overtime" },

@@ -788,6 +788,24 @@ export default function DDExecutiveDashboard() {
                                     onClick={() => setLocation("/hr/leave-request")}
                                 />
                                 <OverviewItem 
+                                    label="Remote Application" 
+                                    value=">"
+                                    icon={Calendar} 
+                                    colorClass="text-indigo-600 dark:text-indigo-400" 
+                                    bgClass="bg-indigo-50/60 dark:bg-indigo-950/40" 
+                                    iconColorClass="bg-white dark:bg-zinc-900/90"
+                                    onClick={() => setLocation("/hr/leave-request?tab=remote")}
+                                />
+                                <OverviewItem 
+                                    label="Late Minute Adjustment" 
+                                    value=">"
+                                    icon={Timer} 
+                                    colorClass="text-indigo-600 dark:text-indigo-400" 
+                                    bgClass="bg-indigo-50/60 dark:bg-indigo-950/40" 
+                                    iconColorClass="bg-white dark:bg-zinc-900/90"
+                                    onClick={() => setLocation("/hr/overtime?tab=late")}
+                                />
+                                <OverviewItem 
                                     label="Attendance" 
                                     value={(summaryStats as any)?.attendanceStatus || "Not Marked"}
                                     icon={UserCheck} 

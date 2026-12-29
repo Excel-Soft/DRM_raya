@@ -874,6 +874,8 @@ export default function ReceptionDashboard() {
                                 { name: 'DRM Policies', link: '/policies' },
                                 { name: 'Over Time', link: '/hr/overtime' },
                                 { name: 'Leave Application', link: '/hr/leave-request' },
+                                { name: 'Remote Application', link: '/hr/leave-request?tab=remote' },
+                                { name: 'Late Minute Adjustment', link: '/hr/overtime?tab=late' },
                                 { name: 'Attendance', link: '/hr/attendance' },
                                 ...(isSupportModuleEnabled() ? [{ name: 'Support Tickets', link: '/support/tickets' }] : []),
                             ].map((item, idx) => (

@@ -46,6 +46,10 @@ export const ROLES = {
   AI_MANAGER: "ai_manager",
   AI_ASSISTANT_MANAGER: "ai_assistant_manager",
   AI_EXECUTIVE: "ai_executive",
+  /** VA Department (2026-12-29): basic roles, no project family. */
+  VA_MANAGER: "va_manager",
+  VA_ASSISTANT_MANAGER: "va_assistant_manager",
+  VA_EXECUTIVE: "va_executive",
   LEAD_MANAGER: "lead_manager",
   LEAD_EXECUTIVE: "lead_executive",
   MARKETING_MANAGER: "marketing_manager",

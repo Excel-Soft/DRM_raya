@@ -443,6 +443,8 @@ export default function SalesAssistantManagerDashboard() {
                   { lbl: "Services Pool", to: "/sales/lead-pools?pool=Service" }, 
                   { lbl: "BV Checking", to: "/reports/bv-system" },
                   { lbl: "Over Time", to: "/hr/overtime" }, 
+                  { lbl: "Remote Application", to: "/hr/leave-request?tab=remote" },
+                  { lbl: "Late Minute Adjustment", to: "/hr/overtime?tab=late" },
                   { lbl: "Public Pool", to: "/sales/lead-pools?pool=Public" }
                 ].map((item, i) => (
                   <Link key={i} href={item.to}>

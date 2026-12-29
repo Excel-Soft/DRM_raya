@@ -157,8 +157,8 @@ const menuItems: MenuItem[] = [
     items: [
       { title: "Attendance", url: "/hr/attendance", icon: Clock, slug: "attendance-check" },
       { title: "To Do List", url: "/hr/attendance/todo", icon: ClipboardList, slug: "to-do-list" },
-      { title: "Leave Request", url: "/hr/leave-request", icon: Calendar, slug: "leave-form" },
-      { title: "Overtime Submission", url: "/hr/overtime", icon: Timer, slug: "over-time" },
+      { title: "Leave & Remote Request", url: "/hr/leave-request", icon: Calendar, slug: "leave-form" },
+      { title: "Overtime, Late & Event Adjustment", url: "/hr/overtime", icon: Timer, slug: "over-time" },
       { title: "Loan / Advance Salary", url: "/hr/loan", icon: Banknote, slug: "advance-salary" },
       { title: "Shift Management", url: "/hr/shift-management", icon: Clock, slug: "shift-management", newPage: true },
     ],

@@ -366,6 +366,16 @@ export type LegacySalarySlip = {
   periodLabel: string;
   paymentStatus: string;
   createDate: string | null;
+  /** Old DRM slip columns, shown as in the old Attendance Report (2026-12-29). */
+  slip: {
+    month: number; year: number;
+    cuttingMin: number; relaxationMin: number; lateMin: number;
+    perDay: number; perMinute: number;
+    paidLeave: number; unpaidLeave: number; pendingLeave: number; pendingLeaveRs: number;
+    vas: number; bonus5: number; alibaba: number; project: number; ppp: number; posting: number;
+    overtimeMin: number; overtimeRs: number; reward: number; penalty: number;
+    basicCutting: number; loanDeducted: number;
+  };
 };
 
 /** Every profile (drm.users.id) of the same person: the user first, then accounts with the
@@ -424,7 +434,8 @@ function mapSalarySlip(row: any, accounts: Map<string, { name: string; isMain: b
   const present = Number(row.present) || 0;
   const leaveDays = Number(row.leave) || 0;
   const gross = Number(row.grosssalary ?? row.grossSalary) || 0;
-  const cutting = Number(row.tcutting) || Number(row.basiccutting ?? row.basicCutting) || 0;
+  // tcutting is the slip's total cutting; 0 is a real value (basicCutting is salary after cutting).
+  const cutting = String(row.tcutting ?? "").trim() !== "" ? Number(row.tcutting) || 0 : 0;
   const total = Number(row.totalsalary ?? row.totalSalary) || 0;
   const lateMin = Number(row.cuttingmin ?? row.cuttingMin) || 0;
   const absent = Math.max(0, 30 - present - leaveDays);
@@ -451,8 +462,45 @@ function mapSalarySlip(row: any, accounts: Map<string, { name: string; isMain: b
         ? "paid" : "pending",
     slipId: String(row._legacy_pk ?? ""),
     createDate: row.create_date ?? null,
+    slip: slipColumns(row, gross, lateMin),
   };
 }
+
+const NUMV = (v: unknown) => { const n = Number(String(v ?? "").replace(/,/g, "")); return Number.isFinite(n) ? n : 0; };
+const RELAXATION_MIN = 100;
+
+/** Old slip -> the old Monthly Details / Salary Detail columns. cuttingMin is already
+ *  late minutes minus the 100-minute relaxation (can be negative), so late = cuttingMin + 100. */
+function slipColumns(row: any, gross: number, cuttingMin: number): LegacySalarySlip["slip"] {
+  const d = parseLegacyDate(row.create_date == null ? null : String(row.create_date).slice(0, 10));
+  if (d) d.setDate(d.getDate() - 15);
+  const paid = NUMV(row.cus_paid_leave);
+  return {
+    month: d ? d.getMonth() + 1 : 0, year: d ? d.getFullYear() : 0,
+    cuttingMin, relaxationMin: RELAXATION_MIN, lateMin: cuttingMin + RELAXATION_MIN,
+    perDay: Math.round((gross / 30) * 100) / 100,
+    perMinute: Math.round((gross / 30 / 8 / 60) * 100) / 100,
+    paidLeave: paid > 0 ? paid : 2, unpaidLeave: NUMV(row.cus_unpaid_leave),
+    pendingLeave: NUMV(row.pendingLeave ?? row.pendingleave), pendingLeaveRs: NUMV(row.pendingleavesrupes),
+    vas: NUMV(row.vas), bonus5: NUMV(row.commission3), alibaba: NUMV(row.alibaba),
+    project: NUMV(row.projectCommission ?? row.projectcommission), ppp: NUMV(row.pppcommission),
+    posting: NUMV(row.postingCommission ?? row.postingcommission),
+    overtimeMin: NUMV(row.overtimemin), overtimeRs: NUMV(row.overtimers), reward: NUMV(row.reward),
+    penalty: NUMV(row.penalty), basicCutting: NUMV(row.basicCutting ?? row.basiccutting),
+    loanDeducted: NUMV(row.loan_deducted),
+  };
+}
+
+/** Loan instalments paid (webxl_pay_loan) in the slip's salary month, per slip. */
+const LOAN_JOIN = `
+       LEFT JOIN LATERAL (
+         SELECT sum(coalesce(substring(replace(pl.pay::text, ',', '') from '-?[0-9]+(?:[.][0-9]+)?')::numeric, 0)) AS loan_deducted
+           FROM legacy_archive.webxl_pay_loan pl
+          WHERE pl.user_id::text = s.user_id::text
+            AND s.create_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'
+            AND pl.pay_date::text ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'
+            AND date_trunc('month', left(pl.pay_date::text, 10)::date)
+                = date_trunc('month', left(s.create_date, 10)::date - 15)) ln ON true`;
 
 /** Salary slips of the person in a date range: every profile (main + child), newest first. */
 export async function getLegacySalarySlips(
@@ -464,9 +512,9 @@ export async function getLegacySalarySlips(
   if (!accounts.length) return [];
   const map = new Map(accounts.map((a) => [a.legacyId, a]));
   const res = await pool.query(
-    `SELECT s.*, r.received_at AS app_received_at
+    `SELECT s.*, r.received_at AS app_received_at, ln.loan_deducted
        FROM legacy_archive.webxl_tem_salary_ship s
-       LEFT JOIN drm.salary_slip_receipts r ON r.legacy_slip_pk = s._legacy_pk::text
+       LEFT JOIN drm.salary_slip_receipts r ON r.legacy_slip_pk = s._legacy_pk::text${LOAN_JOIN}
       WHERE s.user_id::text = ANY($1::text[])
         AND NULLIF(trim(create_date), '') IS NOT NULL
         AND (
@@ -508,9 +556,9 @@ export async function getLegacySalarySlipsRecent(
   if (!accounts.length) return [];
   const map = new Map(accounts.map((a) => [a.legacyId, a]));
   const res = await pool.query(
-    `SELECT s.*, r.received_at AS app_received_at
+    `SELECT s.*, r.received_at AS app_received_at, ln.loan_deducted
        FROM legacy_archive.webxl_tem_salary_ship s
-       LEFT JOIN drm.salary_slip_receipts r ON r.legacy_slip_pk = s._legacy_pk::text
+       LEFT JOIN drm.salary_slip_receipts r ON r.legacy_slip_pk = s._legacy_pk::text${LOAN_JOIN}
       WHERE s.user_id::text = ANY($1::text[])
       ORDER BY s.create_date DESC NULLS LAST
       LIMIT $2`,

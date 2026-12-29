@@ -42,6 +42,12 @@ export function normalizeRole(role: string): RoleKey {
     if (normalized.includes("assistant")) return ROLES.AI_ASSISTANT_MANAGER;
     return ROLES.AI_MANAGER;
   }
+  // VA Department: "VA Manager" / "VA Assistant Manager" / "VA Executive" (same reason as AI).
+  if (/^va(_|$)/.test(normalized)) {
+    if (normalized.includes("exec")) return ROLES.VA_EXECUTIVE;
+    if (normalized.includes("assistant")) return ROLES.VA_ASSISTANT_MANAGER;
+    return ROLES.VA_MANAGER;
+  }
   if (normalized.includes("seo") || normalized.includes("smm")) {
     if (normalized.includes("exec")) return ROLES.SEO_SMM_EXECUTIVE;
     return ROLES.SEO_SMM_MANAGER;
@@ -138,6 +144,8 @@ export const MANAGERIAL_ROLES: string[] = [
   ROLES.SOFTWARE_MANAGER,
   ROLES.AI_MANAGER,
   ROLES.AI_ASSISTANT_MANAGER,
+  ROLES.VA_MANAGER,
+  ROLES.VA_ASSISTANT_MANAGER,
   ROLES.LEAD_MANAGER,
   ROLES.MARKETING_MANAGER,
 ];
@@ -271,6 +279,9 @@ const ROLE_DISPLAY_LABELS: Record<string, string> = {
   [ROLES.AI_MANAGER]: "AI Manager",
   [ROLES.AI_ASSISTANT_MANAGER]: "AI Assistant Manager",
   [ROLES.AI_EXECUTIVE]: "AI Executive",
+  [ROLES.VA_MANAGER]: "VA Manager",
+  [ROLES.VA_ASSISTANT_MANAGER]: "VA Assistant Manager",
+  [ROLES.VA_EXECUTIVE]: "VA Executive",
   [ROLES.LEAD_MANAGER]: "Lead Manager",
   [ROLES.LEAD_EXECUTIVE]: "Lead Executive",
   [ROLES.MARKETING_MANAGER]: "Marketing Manager",

@@ -19,7 +19,7 @@ export function approverRoleFor(applicantRole: string | null | undefined): strin
 export function approverRoleMatchSql(activeRoleParam: string, approverAlias = "a"): string {
   return `(r.approver_role IS NULL
            OR r.approver_role = ${activeRoleParam}
-           OR (r.approver_role = 'sales_manager' AND ${activeRoleParam} = 'sales_assistant_manager')
+           OR (r.approver_role IN ('sales_manager', 'va_manager') AND ${activeRoleParam} = replace(r.approver_role, '_manager', '_assistant_manager'))
            OR NOT (r.approver_role = ANY(coalesce(${approverAlias}.roles, '{}'::text[]))))`;
 }
 
@@ -27,9 +27,9 @@ export function approverRoleMatchSql(activeRoleParam: string, approverAlias = "a
 export function approverRoleMatches(approverRole: string | null, activeRole: string, approverRoles: string[] | null): boolean {
   if (!approverRole) return true;
   if (approverRole === activeRole) return true;
-  if (approverRole === "sales_manager" && activeRole === "sales_assistant_manager") return true;
+  if ((approverRole === "sales_manager" || approverRole === "va_manager") && activeRole === approverRole.replace(/_manager$/, "_assistant_manager")) return true;
   return !(approverRoles ?? []).includes(approverRole);
 }
 
 export const roleLabel = (r: string | null | undefined) =>
-  String(r ?? "").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()).replace(/\bDd\b/, "D&D").replace(/\bSeo Smm\b/, "SEO/SMM").replace(/\bAi\b/, "AI").replace(/\bIt\b/, "IT").replace(/\bQa\b/, "QA");
+  String(r ?? "").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()).replace(/\bDd\b/, "D&D").replace(/\bSeo Smm\b/, "SEO/SMM").replace(/\bAi\b/, "AI").replace(/\bVa\b/, "VA").replace(/\bIt\b/, "IT").replace(/\bQa\b/, "QA");

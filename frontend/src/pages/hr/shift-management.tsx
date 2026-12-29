@@ -73,6 +73,9 @@ export default function ShiftManagementPage() {
           Attendance late and early-leave minutes will be worked out from these.
         </p>
       </div>
+      {(shifts.error || people.error) && (
+        <p className="text-sm text-destructive">{String(((shifts.error || people.error) as Error).message).replace(/^\d+:\s*/, "")}</p>
+      )}
       <Tabs defaultValue="shifts">
         <TabsList>
           <TabsTrigger value="shifts">Shifts</TabsTrigger>

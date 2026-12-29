@@ -932,6 +932,8 @@ export default function ComplaintManagerDashboard() {
                   <OverviewItem icon={Timer} label="Temporary" onClick={() => setLocation("/customer/temporary-contact")} />
                   <OverviewItem icon={Clock} label="Over Time" onClick={() => setLocation("/hr/overtime")} />
                   <OverviewItem icon={CalendarClock} label="Leave Application" onClick={() => setLocation("/hr/leave-request")} />
+                  <OverviewItem icon={CalendarClock} label="Remote Application" onClick={() => setLocation("/hr/leave-request?tab=remote")} />
+                  <OverviewItem icon={Clock} label="Late Minute Adjustment" onClick={() => setLocation("/hr/overtime?tab=late")} />
                   <OverviewItem icon={BadgeCheck} label="Attendance" onClick={() => setLocation("/hr/attendance")} />
                 </div>
               </CardContent>

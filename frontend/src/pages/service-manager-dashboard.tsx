@@ -145,7 +145,7 @@ export default function ServiceManagerDashboard() {
 
     const quickEntries = [
         "Duplication Check", "Private Pool", "Services Pool", "Leave Application",
-        "Loan Application", "BV Checking", "Over Time", "Grade List", "Add Penalty", "Commission Verifications"
+        "Remote Application", "Late Minute Adjustment", "Loan Application", "BV Checking", "Over Time", "Grade List", "Add Penalty", "Commission Verifications"
     ];
 
     const teamWorkPerformance = Array.isArray(teamWorkRes) ? teamWorkRes : [];
@@ -256,6 +256,8 @@ export default function ServiceManagerDashboard() {
       // Leave requests (team scope, Remote, pagination) live on the shared Leave Request page.
       return <Redirect to="/hr/leave-request" />;
     }
+    if (activeView === "remote-application") return <Redirect to="/hr/leave-request?tab=remote" />;
+    if (activeView === "late-adjustment") return <Redirect to="/hr/overtime?tab=late" />;
 
     if (activeView === "loan-application") {
         return (
@@ -659,6 +661,8 @@ export default function ServiceManagerDashboard() {
                                         if (item === "Private Pool") setActiveView("private-pool");
                                         if (item === "Services Pool") setActiveView("service-pool");
                                         if (item === "Leave Application") setActiveView("leave-application");
+                                        if (item === "Remote Application") setActiveView("remote-application");
+                                        if (item === "Late Minute Adjustment") setActiveView("late-adjustment");
                                         if (item === "Loan Application") setActiveView("loan-application");
                                         if (item === "BV Checking") setActiveView("bv-checking");
                                         if (item === "Over Time") setActiveView("overtime");
