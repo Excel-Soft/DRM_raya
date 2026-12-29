@@ -10,6 +10,9 @@ import { apiRequestJson } from "@/lib/queryClient";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
+import { Switch } from "@/components/ui/switch";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -44,6 +47,95 @@ type RunRow = {
 };
 
 const OFFICES = ["Lahore", "Sialkot", "Gujranwala", "Wazirabad"];
+type AutoSetting = {
+  month: string;
+  enabled: boolean;
+  offices: string[];
+  enabledByName: string | null;
+  enabledAt: string | null;
+  disabledReason: string | null;
+  lastRunDay: string | null;
+  lastRunAt: string | null;
+  lastResult: Record<string, any> | null;
+};
+const fmtDT = (v: string | null) =>
+  v ? new Date(v).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: true }) : "";
+
+/** Auto processing for the current month: the server processes every day and switches off when the month ends. */
+function AutoProcessCard({ open }: { open: boolean }) {
+  const { toast } = useToast();
+  const qc = useQueryClient();
+  const auto = useQuery<AutoSetting>({
+    queryKey: ["/api/attendance-process/auto"],
+    queryFn: () => apiRequestJson("GET", "/api/attendance-process/auto"),
+    enabled: open,
+    refetchInterval: open ? 30_000 : false,
+  });
+  const [offices, setOffices] = useState<string[] | null>(null);
+  const chosen = offices ?? auto.data?.offices ?? ["Lahore", "Sialkot"];
+  const save = useMutation({
+    mutationFn: (enabled: boolean) => apiRequestJson<AutoSetting>("POST", "/api/attendance-process/auto", { enabled, offices: chosen }),
+    onSuccess: (r) => {
+      qc.setQueryData(["/api/attendance-process/auto"], r);
+      setOffices(null);
+      toast({
+        title: r.enabled ? "Auto processing on" : "Auto processing off",
+        description: r.enabled
+          ? "This month is being processed now; after that every day after 1 AM, until the month ends."
+          : "Days are no longer processed automatically.",
+      });
+      setTimeout(() => qc.invalidateQueries({ queryKey: ["/api/attendance-process/runs"] }), 15_000);
+    },
+    onError: (e: any) => toast({ title: "Could not save", description: e?.message, variant: "destructive" }),
+  });
+  if (auto.isLoading) return <Skeleton className="h-20 w-full" />;
+  const a = auto.data;
+  if (!a) return null;
+  const monthLabel = new Date(`${a.month}T00:00:00Z`).toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" });
+  const officesChanged = a.enabled && offices != null && offices.slice().sort().join() !== a.offices.slice().sort().join();
+  return (
+    <div className={`rounded-md border p-3 space-y-2 ${a.enabled ? "border-emerald-300 bg-emerald-50/60" : "border-slate-200 bg-slate-50"}`}>
+      <div className="flex flex-wrap items-center gap-3">
+        <Switch checked={a.enabled} disabled={save.isPending} onCheckedChange={(v) => save.mutate(v)} />
+        <div className="text-sm font-semibold">Auto process {monthLabel}</div>
+        <Badge variant="outline" className={a.enabled ? "bg-emerald-100 text-emerald-800 border-emerald-300" : ""}>
+          {a.enabled ? "ON" : "OFF"}
+        </Badge>
+        <div className="flex flex-wrap items-center gap-3 ml-2">
+          {OFFICES.map((o) => (
+            <label key={o} className="flex items-center gap-1.5 text-xs">
+              <Checkbox
+                checked={chosen.includes(o)}
+                onCheckedChange={(v) => setOffices(v ? [...chosen, o] : chosen.filter((x) => x !== o))}
+              />
+              {o}
+            </label>
+          ))}
+          {officesChanged && (
+            <Button className="h-7 text-xs" variant="outline" disabled={save.isPending} onClick={() => save.mutate(true)}>Save offices</Button>
+          )}
+        </div>
+      </div>
+      <p className="text-xs text-slate-600">
+        When ON, the server processes the chosen offices every day after 1 AM (up to yesterday, plus the two days
+        before it again for late machine data) and switches itself off after the last day of {monthLabel}. Turn it on
+        again for the next month.
+        {a.enabled && a.enabledByName ? ` Switched on by ${a.enabledByName} ${fmtDT(a.enabledAt)}.` : ""}
+        {!a.enabled && a.disabledReason === "month finished" ? " Switched off: month finished." : ""}
+        {a.lastRunAt ? ` Last run ${fmtDT(a.lastRunAt)} (up to ${a.lastRunDay}).` : ""}
+      </p>
+      {a.lastResult && (
+        <div className="flex flex-wrap gap-2 text-xs">
+          {Object.entries(a.lastResult).filter(([k]) => OFFICES.includes(k)).map(([k, v]: [string, any]) => (
+            <Badge key={k} variant="outline" className={v?.error ? "bg-red-50 text-red-700 border-red-200" : ""}>
+              {k}: {v?.error ? `failed — ${v.error}` : `${v?.rows ?? 0} rows`}
+            </Badge>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 const pkDate = (offsetDays = 0) =>
   new Date(Date.now() + 5 * 3600_000 + offsetDays * 86400_000).toISOString().slice(0, 10);
 
@@ -109,8 +201,10 @@ export function AttendanceProcessDialog({ open, onOpenChange }: { open: boolean;
 
   const filtered = useMemo(() => {
     const s = search.trim().toLowerCase();
+    // Days edited by hand are left as they are and not listed in the preview (user 2026-12-29).
     return (preview?.days ?? []).filter(
       (d) =>
+        d.result !== "kept (manual edit)" &&
         (!s || d.name.toLowerCase().includes(s) || d.attendanceId.includes(s) || d.date.includes(s)) &&
         (!onlyIssues || d.status !== "Present" || d.notes.length > 0),
     );
@@ -131,6 +225,8 @@ export function AttendanceProcessDialog({ open, onOpenChange }: { open: boolean;
           employee's own attendance, and in the monthly totals used by Salary. Days from old DRM, manual edits and
           salary-locked months are never changed. Today is not processed.
         </p>
+
+        <AutoProcessCard open={open} />
 
         <div className="flex flex-wrap items-end gap-3">
           <div className="space-y-1">
@@ -175,7 +271,7 @@ export function AttendanceProcessDialog({ open, onOpenChange }: { open: boolean;
               <Badge variant="outline">Employees {sum.employees ?? 0}</Badge>
               <Badge variant="outline">Days {sum.days ?? 0}</Badge>
               {["Present", "Late", "Absent", "Leave"].map((k) => sum[k] ? <Badge key={k} variant="outline" className={statusTone[k]}>{k} {sum[k]}</Badge> : null)}
-              {["kept (old DRM)", "kept (manual edit)", "locked (salary)"].map((k) => sum[k] ? <Badge key={k} variant="outline" className="bg-slate-50">{k} {sum[k]}</Badge> : null)}
+              {["kept (old DRM)", "locked (salary)"].map((k) => sum[k] ? <Badge key={k} variant="outline" className="bg-slate-50">{k} {sum[k]}</Badge> : null)}
             </div>
             <div className="flex items-center gap-3">
               <Input placeholder="Search name, machine ID or date" value={search} onChange={(e) => setSearch(e.target.value)} className="h-8 text-xs max-w-xs" />
