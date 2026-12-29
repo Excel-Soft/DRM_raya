@@ -10,6 +10,7 @@ export const PMS_TASK_EXECUTION_ROLES: readonly string[] = [
   ROLES.SOFTWARE_EXECUTIVE,
   ROLES.SERVICE_EXECUTIVE,
   ROLES.AI_EXECUTIVE,
+  ROLES.VA_EXECUTIVE,
 ];
 
 function normRoleKey(role: string): string {

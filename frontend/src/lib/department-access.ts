@@ -36,6 +36,7 @@ const DEPARTMENT_ROLE_HINTS: Array<[RegExp, string[]]> = [
     [/^verification$/, ["verification"]],
     [/^software$/, ["software", "developer"]],
     [/^ai$/, ["ai_"]],
+    [/^va$/, ["va_"]],
     [/^lead$/, ["lead"]],
     [/^reception$/, ["reception"]],
     [/^media$/, ["media"]],
