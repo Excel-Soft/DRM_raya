@@ -9,6 +9,8 @@ const quickActions = [
     { label: "Service Pool", icon: Database, href: "/service/pool" },
     { label: "BV Checking", icon: CheckCircle, href: "/service/bv-checking" },
     { label: "Over Time", icon: Clock, href: "/hr/overtime" },
+    { label: "Remote Application", icon: Clock, href: "/hr/leave-request?tab=remote" },
+    { label: "Late Minute Adjustment", icon: Clock, href: "/hr/overtime?tab=late" },
     { label: "Public Pool", icon: Database, href: "/service/public-pool" },
     { label: "New In Service", icon: CheckCircle, href: "/reports/vas" }, // Assuming new in service routes to VAS report or similar, typical in service
     { label: "My Penalties", icon: ShieldAlert, href: "/service/my-penalties" },

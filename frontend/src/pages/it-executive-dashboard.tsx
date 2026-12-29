@@ -100,6 +100,8 @@ const DISTRIBUTION_ORDER = ["Laptop", "Mobile", "LED", "Desktop", "Tablet", "Oth
 // comment saying so) -> tile shows a "Coming soon" toast instead of navigating.
 const PROJECTS_OVERVIEW_TILES: Array<{ label: string; route?: string }> = [
     { label: "Over Time", route: "/hr/overtime" },
+    { label: "Remote Application", route: "/hr/leave-request?tab=remote" },
+    { label: "Late Minute Adjustment", route: "/hr/overtime?tab=late" },
     { label: "Domain Report", route: "/it/system-report" },
     { label: "Domain List", route: "/it/domains" },
     { label: "Domain Backup", route: "/it/backup" },

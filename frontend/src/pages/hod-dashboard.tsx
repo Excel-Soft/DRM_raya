@@ -2517,6 +2517,8 @@ export default function HodDashboard() {
                       // longer has a hardcoded "(1600)" fake suffix appended.
                       { label: "Dep Verification", value: importantStatsQuery.data?.data?.depVerification || 0, nav: "#", action: goToGmApprovalVerification },
                       { label: "Leave Application", value: importantStatsQuery.data?.data?.leaveApplication || 0, nav: "/hr/leave-request" },
+                      { label: "Remote Application", value: ">", nav: "/hr/leave-request?tab=remote" },
+                      { label: "Late Minute Adjustment", value: ">", nav: "/hr/overtime?tab=late" },
                       { label: "Activet Team", value: importantStatsQuery.data?.data?.activeTeam || 0, nav: "/users" },
                       { label: "Loan Application", value: ">", nav: "/hr/loan" },
                       { label: "Late Coming", value: ">", nav: "/drm/late-coming" },

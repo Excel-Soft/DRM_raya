@@ -390,6 +390,12 @@ export default function ManagerDashboard() {
               <Link href="/hr/leave-request" className="flex items-center gap-2 text-primary hover:underline">
                 <CalendarClock className="h-4 w-4" /> Leave Application
               </Link>
+              <Link href="/hr/leave-request?tab=remote" className="flex items-center gap-2 text-primary hover:underline">
+                <CalendarClock className="h-4 w-4" /> Remote Application
+              </Link>
+              <Link href="/hr/overtime?tab=late" className="flex items-center gap-2 text-primary hover:underline">
+                <Timer className="h-4 w-4" /> Late Minute Adjustment
+              </Link>
               <Link href="/dashboard/manager" className="flex items-center gap-2 text-primary hover:underline">
                 <GaugeCircle className="h-4 w-4" /> Performance
               </Link>

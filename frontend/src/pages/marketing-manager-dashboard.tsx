@@ -328,6 +328,8 @@ export default function MarketingManagerDashboard() {
                 <ProjectLink text="Temporary" href="/customer/temporary-contact" />
                 <ProjectLink text="Over Time" href="/hr/overtime" />
                 <ProjectLink text="Leave Application" href="/hr/leave-request" />
+                <ProjectLink text="Remote Application" href="/hr/leave-request?tab=remote" />
+                <ProjectLink text="Late Minute Adjustment" href="/hr/overtime?tab=late" />
                 <ProjectLink text="Attendance" href="/hr/attendance" />
               </div>
             </CardContent>

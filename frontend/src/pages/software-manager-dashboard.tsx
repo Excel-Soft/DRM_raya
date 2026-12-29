@@ -16,7 +16,7 @@ import {
 import { RoleGroupedUserSelect } from "@/components/role-grouped-user-select";
 
 type TabType = "waiting" | "delay" | "approved" | "today-leave" | "team-yearly" | "team-balance";
-type SoftwareManagerView = "dashboard" | "pms-setting" | "task-create" | "running-project" | "pending-project" | "project-task" | "project-report" | "dep-project" | "over-time" | "loan-application" | "performance" | "late-coming" | "project-list" | "commission-verification" | "upcoming-project" | "in-progress-project" | "completed-project" | "leave-application";
+type SoftwareManagerView = "dashboard" | "pms-setting" | "task-create" | "running-project" | "pending-project" | "project-task" | "project-report" | "dep-project" | "over-time" | "loan-application" | "performance" | "late-coming" | "project-list" | "commission-verification" | "upcoming-project" | "in-progress-project" | "completed-project" | "leave-application" | "remote-application" | "late-adjustment";
 type CommissionTab = "approved" | "not-approved";
 
 export default function SoftwareManagerDashboard() {
@@ -213,6 +213,7 @@ export default function SoftwareManagerDashboard() {
     "Project Task", "Team Reports",
     "Project Report", "Dep Projects",
     "Over Time", "Loan Application",
+    "Remote Application", "Late Minute Adjustment",
     "Performance", "Late Coming",
     "Project List", "Commission Verification",
   ];
@@ -3229,6 +3230,8 @@ export default function SoftwareManagerDashboard() {
     // Leave requests (team scope, Remote, pagination) live on the shared Leave Request page.
     return <Redirect to="/hr/leave-request" />;
   }
+  if (currentView === "remote-application") return <Redirect to="/hr/leave-request?tab=remote" />;
+  if (currentView === "late-adjustment") return <Redirect to="/hr/overtime?tab=late" />;
 
   return (
     <div className="flex flex-col gap-5 p-6 min-h-screen bg-[#f0f4f8] dark:bg-zinc-950">
@@ -4037,6 +4040,12 @@ export default function SoftwareManagerDashboard() {
                     }
                     if (label === "Over Time") {
                       setCurrentView("over-time");
+                    }
+                    if (label === "Remote Application") {
+                      setCurrentView("remote-application");
+                    }
+                    if (label === "Late Minute Adjustment") {
+                      setCurrentView("late-adjustment");
                     }
                     if (label === "Loan Application") {
                       setCurrentView("loan-application");

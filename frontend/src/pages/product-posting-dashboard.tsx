@@ -172,6 +172,8 @@ const projectOverviewLinks: Record<string, Array<{ label: string; icon: any; hre
     ],
     "Performance ": [
         { label: "Over Time", icon: Clock, href: "/hr/overtime" },
+        { label: "Remote Application", icon: Clock, href: "/hr/leave-request?tab=remote" },
+        { label: "Late Minute Adjustment", icon: Clock, href: "/hr/overtime?tab=late" },
         { label: "Loan Application", icon: Briefcase, href: "/hr/loan" },
         { label: "Increment", icon: Award, href: "/drm/increment" },
         { label: "Project List", icon: ClipboardList, href: "/pms/running-projects" },

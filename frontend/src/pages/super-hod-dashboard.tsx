@@ -1615,6 +1615,8 @@ export default function SuperHODDashboard() {
                                     { label: "Completed", value: importantStats?.completed || 0, nav: "/projects?status=completed" },
                                     { label: "Qa Verification", value: importantStats?.qaVerification || 0, nav: "/projects?status=qa-verification" },
                                     { label: "Leave Application", value: importantStats?.leaveApplication || 0, nav: "/hr/leave-request", hasArrow: true },
+                                    { label: "Remote Application", value: 0, nav: "/hr/leave-request?tab=remote", hasArrow: true },
+                                    { label: "Late Minute Adjustment", value: 0, nav: "/hr/overtime?tab=late", hasArrow: true },
                                     { label: "Loan Application", value: 0, nav: "/hr/loan", hasArrow: true },
                                     { label: "Add Penalty", value: 0, nav: "/drm/add-penalty", hasArrow: true },
                                     { label: "Sale & Service Report", value: 0, nav: "/reports/sale-service", hasArrow: true },

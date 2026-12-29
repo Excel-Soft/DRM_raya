@@ -1385,6 +1385,8 @@ export default function LeadManagerDashboard() {
                 ["Temporary", "temporary"],
                 ["Over Time", ""],
                 ["Leave Application", "leave-request"],
+                ["Remote Application", "remote"],
+                ["Late Minute Adjustment", "late"],
                 ["Attendance", "attendance"],
                 ["Add Uae Customer", "add-uae"],
                 ["View Uae Customer", "view-uae"],
@@ -1395,7 +1397,7 @@ export default function LeadManagerDashboard() {
                   key={idx}
                   type="button"
                   onClick={() => {
-                    if (id === "attendance") { setLocation("/hr/attendance"); } else if (id === "leave-request") { setLocation("/hr/leave-request"); } else if (id !== "") {
+                    if (id === "attendance") { setLocation("/hr/attendance"); } else if (id === "leave-request") { setLocation("/hr/leave-request"); } else if (id === "remote") { setLocation("/hr/leave-request?tab=remote"); } else if (id === "late") { setLocation("/hr/overtime?tab=late"); } else if (id !== "") {
                       setCurrentView(id as "dashboard" | "duplication" | "add-customer" | "temporary" | "view-uae" | "add-uae" | "followup-report" | "project-report");
                     }
                   }}

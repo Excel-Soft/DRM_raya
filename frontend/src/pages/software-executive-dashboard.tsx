@@ -1495,6 +1495,8 @@ export default function SoftwareExecutiveDashboard() {
                   { name: "Project Task", href: "/pms/tasks" },
                   { name: "Over Time", href: "/hr/overtime" },
                   { name: "Leave Application", href: "/hr/leave-request" },
+                  { name: "Remote Application", href: "/hr/leave-request?tab=remote" },
+                  { name: "Late Minute Adjustment", href: "/hr/overtime?tab=late" },
                   { name: "Attendance", href: "/hr/attendance" },
                   { name: "Add Uae Customer", href: "/sales/add-customer" },
                   { name: "Private Pool", id: "private-pool" as ViewMode },
