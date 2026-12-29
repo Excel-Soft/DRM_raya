@@ -41,6 +41,7 @@ import { registerStage3ReportsRoutes } from "./routes/stage3-reports-routes";
 import { registerLeaveRoutes } from "./routes/leave-routes";
 import { registerRemoteApplicationRoutes } from "./routes/remote-application-routes";
 import { registerLateAdjustmentRoutes } from "./routes/late-adjustment-routes";
+import { registerEventAdjustmentRoutes } from "./routes/event-adjustment-routes";
 import { registerAttendanceProcessRoutes } from "./routes/attendance-process-routes";
 import { registerOvertimeRoutes } from "./routes/overtime-routes";
 import { registerLoanRoutes } from "./routes/loan-routes";
@@ -460,6 +461,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   registerLeaveRoutes(app);
   registerRemoteApplicationRoutes(app);
   registerLateAdjustmentRoutes(app);
+  registerEventAdjustmentRoutes(app);
   registerAttendanceProcessRoutes(app);
 
   // Overtime routes (protected)
