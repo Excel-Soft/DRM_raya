@@ -125,9 +125,18 @@ export function FollowCustomerServicesPanel({
   lockedSubservices,
 }: Props) {
   const orderedServices = useMemo(() => {
+    // The usual five keep their familiar order; any other active service added
+    // under Settings -> Service for Quotation follows them, so the list always
+    // mirrors the catalog (deleted services are already left out by the API).
     const order = ["ALIBABA_MEMBERSHIP", "ALIBABA_SERVICES", "DESIGN_DEVELOPMENT", "DOMAIN_HOSTING", "AI_SERVICES"];
-    const map = new Map(services.map((s) => [normalizeCode(s.code), s]));
-    return order.map((code) => map.get(code)).filter(Boolean) as FollowupServiceOption[];
+    const rank = (s: FollowupServiceOption) => {
+      const i = order.indexOf(normalizeCode(s.code));
+      return i === -1 ? order.length : i;
+    };
+    return services
+      .map((s, i) => ({ s, i }))
+      .sort((a, b) => rank(a.s) - rank(b.s) || a.i - b.i)
+      .map(({ s }) => s);
   }, [services]);
 
   const [expanded, setExpanded] = useState<Set<string>>(new Set());

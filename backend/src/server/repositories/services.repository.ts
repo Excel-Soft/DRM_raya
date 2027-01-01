@@ -189,10 +189,9 @@ export async function ensureServicesSchema() {
 
         ) as v(service_code, sub_code, sub_name, sub_desc)
         join services s on s.code = v.service_code
-      on conflict (service_id, code) do update set
-        name = excluded.name,
-        is_active = excluded.is_active,
-        description = excluded.description;
+      -- Insert-only: never revive, rename or re-describe a row an admin
+      -- removed or edited under Settings -> Service for Quotation.
+      on conflict (service_id, code) do nothing;
     `);
 
     await seedFollowupServicesCatalog(client);

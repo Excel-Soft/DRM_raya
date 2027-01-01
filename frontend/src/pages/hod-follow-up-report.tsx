@@ -190,7 +190,8 @@ function SaleTeamsFollowUpSection() {
 
         {/* Main service filter bar */}
         <div className="flex w-full rounded-md overflow-hidden mb-3 border border-slate-200 dark:border-zinc-800">
-          {MAIN_SERVICES.map((s) => {
+          {/* The API returns one entry per active catalog service; fall back to the usual five while loading. */}
+          {(countsData?.counts ?? MAIN_SERVICES).map((s) => {
             const total = countsData?.counts.find((c) => c.code === s.code)?.total ?? 0;
             return (
               <button
