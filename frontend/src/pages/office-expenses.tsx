@@ -37,7 +37,7 @@ import {
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest, apiRequestJson, mutationRequest, queryClient } from "@/lib/queryClient";
-import { Trash2, Pencil, FileSpreadsheet, FileText, ChevronDown, Check, Plus, Minus } from "lucide-react";
+import { Trash2, Pencil, FileSpreadsheet, FileText, ChevronDown, Check, Plus, Minus, Sparkles, Loader2, ScanLine } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { cn } from "@/lib/utils";
@@ -182,6 +182,35 @@ const MAX_EXPENSE_FILES = 15;
 const MAX_EXPENSE_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_EXPENSE_TOTAL_BYTES = 35 * 1024 * 1024;
 
+// Auto Fetch mode: shrink a phone photo of the voucher before sending it to be read
+// (keeps it well under the 5MB image limit and the stored data: URI small).
+function readVoucherFile(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error);
+    reader.onload = () => {
+      const src = reader.result as string;
+      if (!file.type.startsWith("image/")) return resolve(src);
+      const img = new Image();
+      img.onload = () => {
+        const max = 2000;
+        const scale = Math.min(1, max / Math.max(img.width, img.height));
+        if (scale === 1 && file.size < 1.5 * 1024 * 1024 && /^data:image\/(jpeg|png|webp)/.test(src)) return resolve(src);
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.round(img.width * scale);
+        canvas.height = Math.round(img.height * scale);
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return resolve(src);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL("image/jpeg", 0.85));
+      };
+      img.onerror = () => reject(new Error("Could not open the image"));
+      img.src = src;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 // Uploaded expense files are stored as data: URIs (no server-side upload for
 // this page), but Chrome (and other Chromium browsers) blocks top-level
 // navigation straight to a data: URL — clicking <a href="data:..."
@@ -256,6 +285,65 @@ export default function OfficeExpenses() {
   const canDeleteExpense = ["admin", "super_admin", "adm", "super_hod", "hod"].includes(
     currentRole.toLowerCase().replace(/\s+/g, "_"),
   );
+
+  // Add Expense modal: "simple" = type everything; "auto" = upload the voucher and let the
+  // system read voucher no / date / amount / detail from it.
+  const [entryMode, setEntryMode] = useState<"simple" | "auto">("simple");
+  const [voucherFile, setVoucherFile] = useState<{ name: string; url: string } | null>(null);
+  const [voucherReading, setVoucherReading] = useState(false);
+  const [voucherNote, setVoucherNote] = useState<string | null>(null);
+
+  const handleVoucherPick = async (file: File) => {
+    if (!/\.(jpe?g|png|webp|bmp)$/i.test(file.name) && !/^image\/(jpeg|png|webp|bmp)$/.test(file.type)) {
+      toast({ title: "Not allowed", description: "Voucher must be a photo (JPG, PNG or WEBP).", variant: "destructive" });
+      return;
+    }
+    if (file.size > MAX_EXPENSE_FILE_BYTES) {
+      toast({ title: "Too large", description: "Voucher file must be under 10MB.", variant: "destructive" });
+      return;
+    }
+    let url: string;
+    try {
+      url = await readVoucherFile(file);
+    } catch {
+      toast({ title: "Could not open file", description: "Please try another photo.", variant: "destructive" });
+      return;
+    }
+    const base = file.name.replace(/\.[^.]+$/, "");
+    const ext = url.startsWith("data:image/jpeg") ? ".jpg" : file.name.match(/\.[^.]+$/)?.[0] || "";
+    setVoucherFile({ name: `Voucher - ${base}${ext}`, url });
+    setVoucherNote(null);
+    setVoucherReading(true);
+    try {
+      const r = await apiRequestJson<{
+        voucherNumber: string | null; date: string | null; amount: number | null; detail: string | null;
+        confidence: string; notes: string | null;
+      }>("POST", "/api/office/expenses/read-voucher", { image: url });
+      setFormData((prev) => ({
+        ...prev,
+        voucherNumber: r.voucherNumber ?? prev.voucherNumber,
+        amount: r.amount != null ? String(r.amount) : prev.amount,
+        detail: r.detail ?? prev.detail,
+        expenseDate: r.date ? `${r.date}T${prev.expenseDate?.slice(11, 16) || "00:00"}` : prev.expenseDate,
+      }));
+      const missing: string[] = [];
+      if (!r.voucherNumber) missing.push("voucher number");
+      if (!r.date) missing.push("date");
+      if (r.amount == null) missing.push("amount");
+      if (!r.detail) missing.push("detail");
+      const parts: string[] = [];
+      if (missing.length) parts.push(`Could not read: ${missing.join(", ")}.`);
+      if (r.confidence === "low") parts.push("Handwriting was hard to read, please check every field.");
+      if (r.notes) parts.push(r.notes);
+      setVoucherNote(parts.join(" ") || null);
+      toast({ title: "Voucher read", description: "Please check the filled fields before saving." });
+    } catch (err: any) {
+      setVoucherNote(null);
+      toast({ title: "Could not read voucher", description: err?.message || "Please fill the fields manually.", variant: "destructive" });
+    } finally {
+      setVoucherReading(false);
+    }
+  };
 
   const [formData, setFormData] = useState({
     expenseHead: "",
@@ -420,6 +508,9 @@ export default function OfficeExpenses() {
   });
 
   const resetForm = () => {
+    setVoucherFile(null);
+    setVoucherNote(null);
+    setVoucherReading(false);
     setFormData({
       expenseHead: "",
       office: "",
@@ -437,6 +528,10 @@ export default function OfficeExpenses() {
   };
 
   const handleSubmit = () => {
+    if (!editingId && entryMode === "auto" && !voucherFile) {
+      toast({ title: "Error", description: "Upload the voucher first (or switch to Simple Mode)", variant: "destructive" });
+      return;
+    }
     if (!formData.expenseHead || !formData.office || !formData.amount) {
       toast({ title: "Error", description: "Please fill required fields", variant: "destructive" });
       return;
@@ -446,7 +541,15 @@ export default function OfficeExpenses() {
       return;
     }
 
-    const finalFileUrl = formData.files && formData.files.length > 0 ? JSON.stringify(formData.files) : undefined;
+    if (voucherReading) {
+      toast({ title: "Please wait", description: "The voucher is still being read." });
+      return;
+    }
+    const allFiles = [
+      ...(!editingId && entryMode === "auto" && voucherFile ? [voucherFile] : []),
+      ...(formData.files || []),
+    ];
+    const finalFileUrl = allFiles.length > 0 ? JSON.stringify(allFiles) : undefined;
 
     const payload = {
       expenseHead: formData.expenseHead,
@@ -978,11 +1081,35 @@ export default function OfficeExpenses() {
         </div>
 
         <Dialog open={dialogOpen} onOpenChange={(open) => { setDialogOpen(open); if (!open) { setEditingId(null); resetForm(); } }}>
-          <DialogContent className="sm:max-w-[650px] p-0 rounded-md">
-            <DialogHeader className="border-b border-gray-100 p-5">
+          <DialogContent className="sm:max-w-[650px] p-0 rounded-md max-h-[92vh] flex flex-col overflow-hidden">
+            <DialogHeader className="border-b border-gray-100 p-5 shrink-0">
               <DialogTitle className="text-xl font-medium text-gray-700">{editingId ? "Edit Expense" : "Add Expense"}</DialogTitle>
             </DialogHeader>
-            <div className="p-6 space-y-5">
+            <div className="p-6 space-y-5 overflow-y-auto overflow-x-hidden min-h-0 flex-1">
+              {!editingId && (
+                <div className="flex rounded-md border border-gray-200 dark:border-zinc-700 p-1 bg-gray-50 dark:bg-zinc-900 w-fit">
+                  {([
+                    { key: "simple", label: "Simple Mode" },
+                    { key: "auto", label: "Auto Fetch Mode" },
+                  ] as const).map((t) => (
+                    <button
+                      key={t.key}
+                      type="button"
+                      disabled={voucherReading}
+                      onClick={() => { setEntryMode(t.key); if (t.key === "simple") { setVoucherFile(null); setVoucherNote(null); } }}
+                      className={cn(
+                        "px-4 py-1.5 text-[13px] rounded font-medium flex items-center gap-1.5 transition-colors",
+                        entryMode === t.key
+                          ? "bg-white dark:bg-zinc-800 shadow-sm text-[#009a54]"
+                          : "text-gray-500 hover:text-gray-700",
+                      )}
+                    >
+                      {t.key === "auto" && <Sparkles className="w-3.5 h-3.5" />}
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+              )}
               
               <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
                 <div className="space-y-1.5">
@@ -1106,14 +1233,60 @@ export default function OfficeExpenses() {
                 </div>
               </div>
 
+              {!editingId && entryMode === "auto" && (
+                <div className="space-y-1.5">
+                  <Label className="text-[13px] font-medium text-gray-700">Main Voucher:<span className="text-red-500">*</span></Label>
+                  {voucherFile ? (
+                    <div className="flex relative items-center">
+                      <div className="bg-[#f4f6f9] border border-r-0 border-gray-300 text-gray-600 px-4 py-2 text-[13px] rounded-l shrink-0 h-10 flex items-center">
+                        {voucherReading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ScanLine className="w-4 h-4" />}
+                      </div>
+                      <div className="border border-gray-300 px-3 py-2 text-[13px] flex-1 min-w-0 h-10 flex items-center bg-white dark:bg-zinc-900 truncate">
+                        <button type="button" onClick={() => openUploadedFile(voucherFile.url, voucherFile.name)} className="hover:underline truncate w-full text-left text-blue-500">
+                          {voucherReading ? "Reading voucher, please wait (10-20 seconds)..." : voucherFile.name}
+                        </button>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="destructive"
+                        className="rounded-l-none h-10 rounded-r shrink-0 w-12"
+                        disabled={voucherReading}
+                        onClick={() => { setVoucherFile(null); setVoucherNote(null); }}
+                      >
+                        <Minus className="w-4 h-4" />
+                      </Button>
+                    </div>
+                  ) : (
+                    <div className="flex relative">
+                      <input
+                        type="file"
+                        className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                        value=""
+                        accept=".jpg,.jpeg,.png,.webp,.bmp,image/jpeg,image/png,image/webp"
+                        onChange={(e) => { const f = e.target.files?.[0]; if (f) void handleVoucherPick(f); }}
+                      />
+                      <div className="bg-[#e8f7ef] border border-r-0 border-[#009a54]/40 text-[#009a54] px-4 py-2 text-[13px] rounded-l shrink-0 h-10 flex items-center gap-1.5 pointer-events-none">
+                        <ScanLine className="w-4 h-4" /> Upload Voucher
+                      </div>
+                      <div className="border border-[#009a54]/40 rounded-r px-3 py-2 text-[13px] text-gray-500 flex-1 min-w-0 h-10 flex items-center bg-white dark:bg-zinc-900 pointer-events-none">
+                        <span className="truncate">Voucher photo: fills voucher no, date, amount, detail</span>
+                      </div>
+                    </div>
+                  )}
+                  {voucherNote && !voucherReading && (
+                    <p className="text-[12px] text-amber-600">{voucherNote}</p>
+                  )}
+                </div>
+              )}
+
               <div className="space-y-1.5">
-                <Label className="text-[13px] font-medium text-gray-700">Bill/Invoice:</Label>
+                <Label className="text-[13px] font-medium text-gray-700">{!editingId && entryMode === "auto" ? "Other Bills / Images:" : "Bill/Invoice:"}</Label>
                 {formData.files && formData.files.map((file, idx) => (
                   <div key={idx} className="flex relative items-center mb-2">
                     <div className="bg-[#f4f6f9] border border-r-0 border-gray-300 text-gray-600 px-4 py-2 text-[13px] rounded-l shrink-0 h-10 flex items-center pointer-events-none">
                       File {idx + 1}
                     </div>
-                    <div className="border border-y border-gray-300 px-3 py-2 text-[13px] text-gray-500 flex-1 h-10 flex items-center bg-white dark:bg-zinc-900 truncate">
+                    <div className="border border-y border-gray-300 px-3 py-2 text-[13px] text-gray-500 flex-1 min-w-0 h-10 flex items-center bg-white dark:bg-zinc-900 truncate">
                       <button type="button" onClick={() => openUploadedFile(file.url, file.name)} className="hover:underline truncate w-full text-left text-blue-500">{file.name}</button>
                     </div>
                     <Button 
@@ -1180,7 +1353,7 @@ export default function OfficeExpenses() {
                   <div className="bg-[#f4f6f9] border border-r-0 border-gray-300 text-gray-600 px-4 py-2 text-[13px] rounded-l shrink-0 h-10 flex items-center pointer-events-none">
                     Choose File
                   </div>
-                  <div className="border border-gray-300 rounded-r px-3 py-2 text-[13px] text-gray-500 flex-1 h-10 flex items-center bg-white dark:bg-zinc-900 truncate pointer-events-none">
+                  <div className="border border-gray-300 rounded-r px-3 py-2 text-[13px] text-gray-500 flex-1 min-w-0 h-10 flex items-center bg-white dark:bg-zinc-900 truncate pointer-events-none">
                     {(formData.files?.length || 0) >= MAX_EXPENSE_FILES
                       ? `Maximum ${MAX_EXPENSE_FILES} files added`
                       : `Click to select one or more files (${formData.files?.length || 0}/${MAX_EXPENSE_FILES})`}
@@ -1203,7 +1376,7 @@ export default function OfficeExpenses() {
 
             </div>
 
-            <DialogFooter className="bg-[#f8f9fa] dark:bg-zinc-900 p-4 border-t border-gray-100 dark:border-zinc-800 flex gap-2 justify-end rounded-b-md sm:justify-end">
+            <DialogFooter className="bg-[#f8f9fa] dark:bg-zinc-900 p-4 border-t border-gray-100 dark:border-zinc-800 flex gap-2 justify-end rounded-b-md sm:justify-end shrink-0">
               <Button 
                 variant="outline" 
                 onClick={() => setDialogOpen(false)}

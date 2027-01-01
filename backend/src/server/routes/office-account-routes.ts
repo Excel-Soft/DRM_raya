@@ -24,6 +24,7 @@ import { AuditLogService } from "./services/audit-log.service";
 import { pickWritable, assertPositiveAmount, assertValidDate } from "../utils/financial-validation";
 import { sendCsvExport } from "../utils/financial-export";
 import { computeTrialBalance } from "../utils/trial-balance";
+import { readVoucher, voucherOcrConfigured, VoucherOcrError } from "./services/voucher-ocr.service";
 
 const router = Router();
 
@@ -889,6 +890,25 @@ router.get(
       if (!res.headersSent) {
         sendApiError(res, { status: 500, code: "INTERNAL_ERROR", message: "Failed to export expenses" });
       }
+    }
+  },
+);
+
+// Auto Fetch mode: read a voucher photo and return voucher no / date / amount / detail.
+router.get("/expenses/read-voucher/status", requireFinancialPermission(FINANCIAL_ACTIONS.expenseCreate), (_req: Request, res: Response) => {
+  res.json({ configured: voucherOcrConfigured() });
+});
+router.post(
+  "/expenses/read-voucher",
+  requireFinancialPermission(FINANCIAL_ACTIONS.expenseCreate),
+  async (req: Request, res: Response) => {
+    try {
+      const result = await readVoucher(String(req.body?.image || ""));
+      res.json(result);
+    } catch (err: any) {
+      if (err instanceof VoucherOcrError) return res.status(err.status).json({ message: err.message });
+      console.error("[read-voucher]", err);
+      res.status(500).json({ message: "Could not read the voucher." });
     }
   },
 );
