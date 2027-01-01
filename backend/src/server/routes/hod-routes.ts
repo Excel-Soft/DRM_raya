@@ -4,6 +4,7 @@ import { z } from "zod";
 import { hodRepository, getDateFromForPeriod } from "../repositories/hod.repository";
 import { projectsRepository } from "../repositories/projects.repository";
 import { pool } from "../db";
+import { reopenAccountRejectedGm } from "./services/gm-account-reopen.service";
 import { isHodAllowed, normalizeRole, isManagerialRole } from "../utils/role-utils";
 import { getDepartmentFilterUserIds } from "./dashboard-routes";
 import { registerHodQuickActionRoutes } from "./hod-quick-actions.routes";
@@ -1475,10 +1476,17 @@ router.post("/verification/update-requests/:id/approve", async (req, res) => {
       [id, req.user.userId]
     );
     if (!result.rowCount) return res.status(404).json({ success: false, message: "No pending update request found" });
+    // If Accounts had rejected this GM, the approved edit sends it back to the
+    // Account Manager's approval queue (out of Account Rejected).
+    const reopened = await reopenAccountRejectedGm({
+      id: String(id),
+      actorUserId: req.user.userId,
+      note: "Re-opened for Account approval after Super HOD approved the update request",
+    }).catch((e) => { console.error("Reopen after update approval failed:", e); return null; });
     notifyHodGmAction(
       String(id),
       req.user.userId,
-      (co) => `Your update request for GM '${co}' was approved by the Super HOD.`,
+      (co) => `Your update request for GM '${co}' was approved by the Super HOD.${reopened ? " It is back with Accounts for approval." : ""}`,
       "SUCCESS",
       "update_requested_by",
     );

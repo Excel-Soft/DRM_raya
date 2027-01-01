@@ -14,7 +14,7 @@ import { GmDetailInvoicesModal } from "@/components/gm-detail-invoices-modal";
 import { AccountApprovalModal } from "@/components/account-approval-modal";
 import {
   Plus, Eye, Trash2, ChevronLeft, ChevronRight,
-  Search, Monitor, UserCog, X, Users, CheckCircle, XCircle, Wallet, Landmark
+  Search, Monitor, UserCog, X, Users, CheckCircle, XCircle, Wallet, Landmark, RotateCcw
 } from "lucide-react";
 import { useState, useMemo } from "react";
 import { useSessionState } from "@/hooks/use-session-state";
@@ -186,6 +186,23 @@ export default function AccountGmEntries() {
   // Account Reject — same backend as the modal's "Rejected" option, but straight from the
   // row and with the accountant's own reason (it goes into the sales person's notification).
   const [rejectEntry, setRejectEntry] = useState<GmEntry | null>(null);
+  // Re-open an Account Rejected GM: back to pending Account approval (Approved tab).
+  const [reopenEntry, setReopenEntry] = useState<GmEntry | null>(null);
+  const [reopenReason, setReopenReason] = useState("");
+  const accountReopenMutation = useMutation({
+    mutationFn: async ({ id, reason }: { id: string; reason: string }) =>
+      mutationRequest("POST", `/api/gm-pool/${id}/account-manager-reopen`, { reason }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["accounts-gm-summary"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/gm-pool"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/account/gm-entries"] });
+      queryClient.invalidateQueries({ queryKey: ["account-gm-entries"] });
+      setReopenEntry(null);
+      setReopenReason("");
+      toast({ title: "Re-opened", description: "GM moved back to pending Account approval (Approved tab)." });
+    },
+    onError: (e: any) => toast({ title: "Error", description: e?.message || "Failed to re-open GM", variant: "destructive" }),
+  });
   const [rejectReason, setRejectReason] = useState("");
   const accountRejectMutation = useMutation({
     mutationFn: async ({ id, comment }: { id: string; comment: string }) =>
@@ -735,6 +752,16 @@ export default function AccountGmEntries() {
                           Reject
                         </button>
                       )}
+                      {entry.accountManagerStatus === "rejected" && String(entry.hodStatus || "").toLowerCase() === "approved" && (
+                        <button
+                          onClick={() => { setReopenReason(""); setReopenEntry(entry); }}
+                          title="Re-open for Account approval"
+                          className="flex items-center gap-1 text-[11px] font-medium px-2 py-1 rounded-md bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-500 hover:text-white transition-colors shadow-sm whitespace-nowrap"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          Re-open
+                        </button>
+                      )}
                       {(entry.approvalStatus === "pending_managers" && entry.accountManagerStatus === "pending" && !installmentsComplete(entry)) && (
                         <span
                           title="Accounts can approve or reject this GM after all installments are received"
@@ -1085,6 +1112,38 @@ export default function AccountGmEntries() {
               onClick={() => rejectEntry && accountRejectMutation.mutate({ id: rejectEntry.id, comment: rejectReason.trim() })}
             >
               {accountRejectMutation.isPending ? "Rejecting..." : "Reject"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!reopenEntry} onOpenChange={(open) => { if (!open && !accountReopenMutation.isPending) setReopenEntry(null); }}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Re-open GM Entry</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3">
+            <p className="text-sm text-slate-600">
+              <span className="font-semibold">{reopenEntry?.companyName || "This GM entry"}</span> will leave the
+              Account Rejected tab and wait for Account approval again under the Approved tab.
+            </p>
+            <Textarea
+              value={reopenReason}
+              onChange={(e) => setReopenReason(e.target.value)}
+              placeholder="Reason (optional)"
+              rows={3}
+              maxLength={500}
+            />
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setReopenEntry(null)} disabled={accountReopenMutation.isPending}>
+              Cancel
+            </Button>
+            <Button
+              disabled={accountReopenMutation.isPending}
+              onClick={() => reopenEntry && accountReopenMutation.mutate({ id: reopenEntry.id, reason: reopenReason.trim() })}
+            >
+              {accountReopenMutation.isPending ? "Re-opening..." : "Re-open"}
             </Button>
           </DialogFooter>
         </DialogContent>
