@@ -154,7 +154,18 @@ export function registerHodFollowUpReportRoutes(app: Express) {
         [range.from, range.to],
       );
       const byCode = new Map(result.rows.map((r) => [r.service_code, Number(r.total)]));
-      const counts = FOLLOWUP_MAIN_SERVICES.map((s) => ({ code: s.code, name: s.name, total: byCode.get(s.code) ?? 0 }));
+      // One button per active main service in Settings -> Service for Quotation
+      // (the usual five first), so added / removed services show up here too.
+      const active = await pool.query<{ code: string; name: string }>(
+        `select code, name from drm.services where is_active = true order by created_at asc, id asc`,
+      );
+      const fixed = FOLLOWUP_MAIN_SERVICES.map((s) => s.code as string);
+      const mains = [
+        ...FOLLOWUP_MAIN_SERVICES.filter((s) => active.rows.some((r) => r.code === s.code))
+          .map((s) => ({ code: s.code as string, name: active.rows.find((r) => r.code === s.code)?.name ?? s.name })),
+        ...active.rows.filter((r) => !fixed.includes(r.code)),
+      ];
+      const counts = mains.map((s) => ({ code: s.code, name: s.name, total: byCode.get(s.code) ?? 0 }));
       res.json({ counts });
     } catch (error) {
       console.error("Error building sale service counts", error);

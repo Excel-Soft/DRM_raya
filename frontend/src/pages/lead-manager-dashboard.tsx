@@ -111,21 +111,42 @@ export default function LeadManagerDashboard() {
   const [transferType, setTransferType] = useState<"user" | "city" | "country">("user");
   const [transferTarget, setTransferTarget] = useState<string>("");
   const [transferReason, setTransferReason] = useState<string>("");
+  // Bulk move (2026-12-31): ticked leads in the Follow Lead table; the Move modal then moves all of them.
+  const [selectedLeadIds, setSelectedLeadIds] = useState<string[]>([]);
+  const [bulkMoveIds, setBulkMoveIds] = useState<string[] | null>(null);
 
   const transferLeadMutation = useMutation({
-    mutationFn: async ({ leadId, type, target, reason }: { leadId: string, type: string, target: string, reason: string }) => {
+    mutationFn: async ({ leadIds, type, target, reason }: { leadIds: string[], type: string, target: string, reason: string }) => {
       const payload: any = {};
       if (type === "user") payload.ownerUserId = target;
       if (type === "city") Object.assign(payload, { city: target, ownerUserId: null });
       if (type === "country") Object.assign(payload, { country: target, ownerUserId: null });
       if (reason.trim()) payload.reason = reason.trim();
 
-      const res = await apiRequest("PATCH", `/api/sales/leads/${leadId}`, payload);
-      if (!res.ok) throw new Error("Failed to transfer lead");
-      return res.json();
+      let moved = 0;
+      const failed: string[] = [];
+      for (const leadId of leadIds) {
+        try {
+          const res = await apiRequest("PATCH", `/api/sales/leads/${leadId}`, payload);
+          if (!res.ok) throw new Error();
+          moved++;
+        } catch {
+          failed.push(leadId);
+        }
+      }
+      if (moved === 0) throw new Error(leadIds.length > 1 ? "Failed to move the selected leads" : "Failed to transfer lead");
+      return { moved, failed };
     },
-    onSuccess: () => {
-      toast({ title: "Success", description: "Lead moved successfully." });
+    onSuccess: ({ moved, failed }: { moved: number; failed: string[] }) => {
+      toast({
+        title: failed.length ? "Partly done" : "Success",
+        description: moved > 1 || failed.length
+          ? `${moved} lead(s) moved${failed.length ? `, ${failed.length} failed` : ""}.`
+          : "Lead moved successfully.",
+        variant: failed.length ? "destructive" : undefined,
+      });
+      setSelectedLeadIds(failed);
+      setBulkMoveIds(null);
       queryClient.invalidateQueries({ queryKey: ["/api/customers", "lead-manager-pipeline"] });
       queryClient.invalidateQueries({ queryKey: ["/api/customers", "marketing-manager-leads-on-lm-dashboard"] });
       setTransferModalLeadId(null);
@@ -145,7 +166,8 @@ export default function LeadManagerDashboard() {
     assignLeadMutation.mutate({ leadId, userId });
   };
 
-  const openLeadMoveModal = (leadId: string) => {
+  const openLeadMoveModal = (leadId: string, bulkIds: string[] | null = null) => {
+    setBulkMoveIds(bulkIds);
     setTransferModalLeadId(leadId);
     setTransferType("user");
     setTransferTarget("");
@@ -1130,6 +1152,7 @@ export default function LeadManagerDashboard() {
                   type="button"
                   onClick={() => {
                     setFollowActiveTab("follow");
+                    setSelectedLeadIds([]);
                     setFollowQueuePage(1);
                   }}
                   className={followActiveTab === "follow" ? "h-11 rounded-[14px] bg-[#00a65a] px-8 text-[14px] font-bold text-white shadow-[0_12px_24px_rgba(0,166,90,0.22)]" : "h-11 rounded-[14px] px-7 text-[14px] font-semibold text-slate-600 dark:text-slate-300 transition-colors hover:text-slate-800 dark:text-slate-200"}
@@ -1140,6 +1163,7 @@ export default function LeadManagerDashboard() {
                   type="button"
                   onClick={() => {
                     setFollowActiveTab("distribute");
+                    setSelectedLeadIds([]);
                     setFollowQueuePage(1);
                   }}
                   className={followActiveTab === "distribute" ? "h-11 rounded-[14px] bg-[#00a65a] px-8 text-[14px] font-bold text-white shadow-[0_12px_24px_rgba(0,166,90,0.22)]" : "h-11 rounded-[14px] px-7 text-[14px] font-semibold text-slate-600 dark:text-slate-300 transition-colors hover:text-slate-800 dark:text-slate-200"}
@@ -1150,10 +1174,50 @@ export default function LeadManagerDashboard() {
               </div>
              </CardHeader>
              <CardContent className="p-5 pt-4 text-[12px] text-slate-400">
+              {selectedLeadIds.length > 0 && (
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-[14px] border border-emerald-200 bg-emerald-50/70 px-4 py-2.5 dark:border-emerald-900 dark:bg-emerald-950/30">
+                  <span className="text-[13px] font-semibold text-emerald-700 dark:text-emerald-300">
+                    {selectedLeadIds.length} lead{selectedLeadIds.length > 1 ? "s" : ""} selected
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      className="h-9 rounded-xl px-3 text-[12px] font-semibold text-slate-500"
+                      onClick={() => setSelectedLeadIds([])}
+                    >
+                      Clear
+                    </Button>
+                    <Button
+                      type="button"
+                      onClick={() => openLeadMoveModal(selectedLeadIds[0], [...selectedLeadIds])}
+                      className="h-9 rounded-xl bg-emerald-600 px-4 text-[12px] font-bold text-white hover:bg-emerald-700 gap-1.5"
+                    >
+                      <ArrowRightLeft className="h-3.5 w-3.5" />
+                      Move Selected ({selectedLeadIds.length})
+                    </Button>
+                  </div>
+                </div>
+              )}
               <div className="overflow-hidden rounded-[18px] border border-slate-100 dark:border-zinc-800">
               <Table>
                 <TableHeader className="bg-[#f7faf9] dark:bg-zinc-900">
                   <TableRow className="h-12 hover:bg-transparent">
+                    <TableHead className="h-12 w-10 px-4">
+                      <input
+                        type="checkbox"
+                        aria-label="Select all leads on this page"
+                        className="h-4 w-4 cursor-pointer accent-emerald-600"
+                        disabled={pagedFollowQueueLeads.length === 0}
+                        checked={pagedFollowQueueLeads.length > 0 && pagedFollowQueueLeads.every((l: any) => selectedLeadIds.includes(l.id))}
+                        onChange={(e) => {
+                          const pageIds = pagedFollowQueueLeads.map((l: any) => String(l.id));
+                          setSelectedLeadIds((prev) => e.target.checked
+                            ? Array.from(new Set([...prev, ...pageIds]))
+                            : prev.filter((id) => !pageIds.includes(id)));
+                        }}
+                      />
+                    </TableHead>
                     {(followActiveTab === "follow"
                       ? ["No#", "Company", "Follow", "Source / Method", "Time", "Action"]
                       : ["No#", "Company", "Follow", "Transfer To User", "Assigned / Date", "Action"]
@@ -1167,17 +1231,28 @@ export default function LeadManagerDashboard() {
                 <TableBody>
                   {isLoadingCustomers ? (
                     <TableRow>
-                      <TableCell colSpan={6} className="text-center py-6 text-slate-500 font-bold dark:text-zinc-400">Loading Queue...</TableCell>
+                      <TableCell colSpan={7} className="text-center py-6 text-slate-500 font-bold dark:text-zinc-400">Loading Queue...</TableCell>
                     </TableRow>
                   ) : activeFollowQueueLeads.length === 0 ? (
                     <TableRow>
-                      <TableCell colSpan={6} className="text-center py-6 text-slate-500 font-bold dark:text-zinc-400">
+                      <TableCell colSpan={7} className="text-center py-6 text-slate-500 font-bold dark:text-zinc-400">
                         {followActiveTab === "follow" ? "No leads added today." : "No older leads to distribute."}
                       </TableCell>
                     </TableRow>
                   ) : (
                     pagedFollowQueueLeads.map((lead: any, i: number) => (
-                      <TableRow key={lead.id} className="hover:bg-slate-50 border-b border-slate-100 text-slate-600 dark:hover:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-800">
+                      <TableRow key={lead.id} className={`hover:bg-slate-50 border-b border-slate-100 text-slate-600 dark:hover:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-800 ${selectedLeadIds.includes(lead.id) ? "bg-emerald-50/60 dark:bg-emerald-950/30" : ""}`}>
+                        <TableCell className="w-10 px-4 py-3">
+                          <input
+                            type="checkbox"
+                            aria-label={`Select ${lead.companyName}`}
+                            className="h-4 w-4 cursor-pointer accent-emerald-600"
+                            checked={selectedLeadIds.includes(lead.id)}
+                            onChange={(e) => setSelectedLeadIds((prev) => e.target.checked
+                              ? [...prev, String(lead.id)]
+                              : prev.filter((id) => id !== lead.id))}
+                          />
+                        </TableCell>
                         <TableCell className="px-4 py-3 text-[13px]">
                           {(currentFollowQueuePage - 1) * FOLLOW_QUEUE_PAGE_SIZE + i + 1}
                         </TableCell>
@@ -1566,10 +1641,10 @@ export default function LeadManagerDashboard() {
       {transferModalLeadId && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
           <div className="bg-white rounded-2xl w-full max-w-md p-6 shadow-2xl relative animate-in fade-in zoom-in duration-200 dark:bg-zinc-900">
-            <Button variant="ghost" className="absolute right-4 top-4 h-8 w-8 p-0 text-slate-400 hover:text-slate-600 rounded-full" onClick={() => setTransferModalLeadId(null)}>
+            <Button variant="ghost" className="absolute right-4 top-4 h-8 w-8 p-0 text-slate-400 hover:text-slate-600 rounded-full" onClick={() => { setTransferModalLeadId(null); setBulkMoveIds(null); }}>
               <X className="h-4 w-4" />
             </Button>
-            <h2 className="text-[20px] font-bold text-[#243b53] mb-6 dark:text-zinc-100">Move Lead</h2>
+            <h2 className="text-[20px] font-bold text-[#243b53] mb-6 dark:text-zinc-100">{bulkMoveIds && bulkMoveIds.length > 1 ? `Move ${bulkMoveIds.length} Leads` : "Move Lead"}</h2>
             
             <div className="space-y-5">
               <div>
@@ -1640,7 +1715,7 @@ export default function LeadManagerDashboard() {
               </div>
               <div className="pt-2">
                 <Button 
-                  onClick={() => transferTarget && transferLeadMutation.mutate({ leadId: transferModalLeadId, type: transferType, target: transferTarget, reason: transferReason })} 
+                  onClick={() => transferTarget && transferLeadMutation.mutate({ leadIds: bulkMoveIds ?? [transferModalLeadId], type: transferType, target: transferTarget, reason: transferReason })} 
                   disabled={!transferTarget || transferLeadMutation.isPending} 
                   className="w-full h-11 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl shadow-sm transition-all active:scale-[0.98]"
                 >

@@ -7,14 +7,16 @@ import {
 
 /**
  * Upserts main follow-up services and sub-services from the legacy catalog.
- * Safe to run on every startup (ensureServicesSchema).
+ * Safe to run on every startup (ensureServicesSchema). Insert-only: a service
+ * an admin deleted (is_active = false) or renamed in Settings -> Service for
+ * Quotation stays that way; it is never revived or renamed on restart.
  */
 export async function seedFollowupServicesCatalog(client: PoolClient): Promise<void> {
   for (const main of FOLLOWUP_MAIN_SERVICES) {
     await client.query(
       `insert into services (code, name, is_active)
        values ($1, $2, true)
-       on conflict (code) do update set name = excluded.name, is_active = true`,
+       on conflict (code) do nothing`,
       [main.code, main.name],
     );
   }
@@ -34,9 +36,7 @@ export async function seedFollowupServicesCatalog(client: PoolClient): Promise<v
       await client.query(
         `insert into service_subservices (service_id, code, name, is_active)
          values ($1, $2, $3, true)
-         on conflict (service_id, code) do update set
-           name = excluded.name,
-           is_active = true`,
+         on conflict (service_id, code) do nothing`,
         [serviceId, subCode, subName],
       );
     }

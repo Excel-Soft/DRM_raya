@@ -150,6 +150,7 @@ const CeoHomeStaffReportPage = lazy(() => import("@/pages/audit/ceo-home-staff")
 const AdminExpenseDetailsPage = lazy(() => import("@/pages/audit/admin-expense-details"));
 const ExpenseReportPage = lazy(() => import("@/pages/audit/expense-report"));
 const ProfitLossKpiPage = lazy(() => import("@/pages/audit/profit-loss-kpi"));
+const AlibabaAuditPage = lazy(() => import("@/pages/audit/alibaba-audit"));
 const ShiftManagementPage = lazy(() => import("@/pages/hr/shift-management"));
 const DeptReportPage = lazy(() => import("@/pages/audit/dept-report-page"));
 const FollowupUnlockPage = lazy(() => import("@/pages/followup-unlock"));
@@ -600,6 +601,7 @@ function Router() {
       <Route path="/audit-reports/admin-expense-details" component={AdminExpenseDetailsPage} />
       <Route path="/audit-reports/expense-report" component={ExpenseReportPage} />
       <Route path="/audit-reports/profit-loss-kpi" component={ProfitLossKpiPage} />
+      <Route path="/audit-reports/alibaba" component={AlibabaAuditPage} />
       <Route path="/audit-reports/sales-dept" component={SalesDeptReportPage} />
       <Route path="/audit-reports/ab-service-dept" component={AbServiceDeptReportPage} />
       <Route path="/audit-reports/ceo-home-staff" component={CeoHomeStaffReportPage} />

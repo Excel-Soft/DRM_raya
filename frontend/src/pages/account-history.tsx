@@ -11,7 +11,8 @@ import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from "
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { ArrowLeft, ArrowRight, Eye, Wallet } from "lucide-react";
+import { ArrowLeft, ArrowRight, Eye, FileText, Wallet } from "lucide-react";
+import { InvoiceViewDialog } from "@/components/make-invoice-list";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import {
@@ -122,6 +123,8 @@ const AmountCell = ({ amount, inv, zeroDisplay = "0" }: { amount: number; inv: I
 export default function AccountHistory() {
     const { companyId } = useParams<{ companyId: string }>();
     const [, setLocation] = useLocation();
+    // Invoice document popup (2026-12-31): old-DRM invoices by their old id, new ones by uuid.
+    const [invoiceView, setInvoiceView] = useState<{ legacy: string | null; modern: string | null } | null>(null);
     const { toast } = useToast();
     const [paymentModalOpen, setPaymentModalOpen] = useState(false);
     const [receiptsModalOpen, setReceiptsModalOpen] = useState(false);
@@ -338,7 +341,10 @@ export default function AccountHistory() {
                                                         <Wallet className="h-3.5 w-3.5 text-white" />
                                                     </button>
                                                 )}
-                                                <button title="View" onClick={() => openReceiptsModal(inv)} className="h-7 w-7 rounded-full bg-[#059669] shadow-sm hover:bg-[#047857] flex items-center justify-center transition-colors shadow-emerald-100">
+                                                <button title="View Invoice" onClick={() => setInvoiceView({ legacy: (inv as any).legacyInvoiceId ? String((inv as any).legacyInvoiceId) : null, modern: (inv as any).legacyInvoiceId ? null : String(inv.id) })} className="h-7 w-7 rounded-full bg-sky-600 shadow-sm hover:bg-sky-700 flex items-center justify-center transition-colors shadow-sky-100">
+                                                    <FileText className="h-3.5 w-3.5 text-white" />
+                                                </button>
+                                                <button title="View Receipts" onClick={() => openReceiptsModal(inv)} className="h-7 w-7 rounded-full bg-[#059669] shadow-sm hover:bg-[#047857] flex items-center justify-center transition-colors shadow-emerald-100">
                                                     <Eye className="h-3.5 w-3.5 text-white" />
                                                 </button>
                                             </div>
@@ -808,6 +814,9 @@ export default function AccountHistory() {
                         </DialogFooter>
                     </DialogContent>
                 </Dialog>
+                {invoiceView && (
+                    <InvoiceViewDialog legacyInvoiceId={invoiceView.legacy} modernInvoiceId={invoiceView.modern} onClose={() => setInvoiceView(null)} />
+                )}
             </div>
         </ScrollArea>
     );

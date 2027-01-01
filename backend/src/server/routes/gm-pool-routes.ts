@@ -1,6 +1,7 @@
 import { GM_ACTIVE_SQL, GM_NOT_REJECTED_SQL, isKwaGmInput, isRenewalGmInput, lastPackageGmInfo, type LastGmInfo } from "../utils/gm-active";
 import { Router, type Express, type Request } from "express";
 import { pool, isDbAvailable, isNetworkOrDnsError, markDbUnavailable } from "../db";
+import { reopenAccountRejectedGm } from "./services/gm-account-reopen.service";
 import { allocateInstallmentPaid, countCollectedInstallments, loadInstallmentReceiptsByGm } from "../utils/gm-installment-allocation";
 import { z } from "zod";
 import { customersRepository } from "../repositories/customers.repository";
@@ -2037,6 +2038,32 @@ export function registerGmPoolRoutes(app: Express) {
       res.json({ success: true, message: "Rejected by Account Manager", data: result.rows[0] });
     } catch (error) {
       res.status(500).json({ error: "Failed to reject GM entry" });
+    }
+  });
+
+  // Accounts re-opens a GM it rejected: back to pending Account Manager approval
+  // (shows under Approved -> Approve again). Optional reason goes into notes.
+  router.post("/gm-pool/:id/account-manager-reopen", requireGmSalesActionPermission(GM_SALES_ACTION_KEYS.GM_APPROVE_ACCOUNTS, { auditUnauthorizedAttempt: true }), async (req, res) => {
+    try {
+      if (!req.user) return res.status(401).json({ error: "Not authenticated" });
+      const { id } = req.params;
+      const reason = String(req.body?.reason ?? req.body?.comment ?? "").trim().slice(0, 1000);
+      const params: any[] = [id];
+      const scope = await gmApprovalScopeClause(req, params);
+      const row = await reopenAccountRejectedGm({
+        id,
+        actorUserId: req.user.userId,
+        note: `Account Re-opened${reason ? `: ${reason}` : ""}`,
+        extraWhere: scope,
+        params,
+      });
+      if (!row) return res.status(409).json({ error: "Only an Account Rejected GM that the HOD approved can be re-opened." });
+      notifyGmOwner(String(id), req.user.userId,
+        (co) => `Your GM entry for '${co}' was re-opened by Accounts and is pending approval again.`, "INFO");
+      return res.json({ success: true, message: "GM re-opened for Account approval", data: row });
+    } catch (error) {
+      console.error("[gm-pool] account-manager-reopen error:", error);
+      return res.status(500).json({ error: "Failed to re-open GM entry" });
     }
   });
 

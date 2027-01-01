@@ -436,18 +436,30 @@ export default function QuotationPage() {
   const hasAnyDomainHosting = form.items.some((item) => isDomainHostingRow(item.productId));
   const hasAnyPackage = form.items.some((item) => isPackageRow(item.productId));
 
+  // Domain/Hosting rows: keep the service narration (catalog detail, or what
+  // the user typed) and only add / refresh one "Domain: <url>" line at the top.
+  // This used to overwrite the whole detail with "<service> - <domain>", so the
+  // narration disappeared as soon as a domain was entered. Years are not put in
+  // the text: the quotation / invoice print shows From / To on its own.
   const buildDetailFromRow = (row: QuotationItemForm) => {
     const product = getProductById(row.productId);
     if (!isDomainHostingRow(row.productId)) return row.detail;
     const serviceName = product?.name?.trim() || "";
-    let detailText = serviceName;
-    if (row.domainUrl) {
-      detailText += (detailText ? " - " : "") + row.domainUrl;
-    }
-    if (row.startYear || row.endYear) {
-      detailText += ` (${row.startYear || ""} to ${row.endYear || ""})`;
-    }
-    return detailText;
+    const isAutoLine = (line: string) => {
+      const t = line.trim();
+      if (/^domain:\s/i.test(t)) return true;
+      // Old auto text: "<service> - <domain>" and/or " (2026 to 2027)".
+      if (serviceName && (t === serviceName || t.startsWith(`${serviceName} - `) || t.startsWith(`${serviceName} (`))) return true;
+      return false;
+    };
+    let base = String(row.detail ?? "")
+      .split(/\r?\n/)
+      .filter((line) => !isAutoLine(line))
+      .join("\n")
+      .trim();
+    if (!base) base = String(product?.description ?? "").trim();
+    const domain = String(row.domainUrl ?? "").trim();
+    return domain ? (base ? `Domain: ${domain}\n${base}` : `Domain: ${domain}`) : base;
   };
 
   useEffect(() => {
