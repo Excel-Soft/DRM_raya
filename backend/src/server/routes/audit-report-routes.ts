@@ -37,7 +37,7 @@ function isAdmin(req: Request): boolean {
   return role === "admin" || role === "super_admin";
 }
 
-function guard(req: Request, res: Response): boolean {
+export function guard(req: Request, res: Response): boolean {
   if (!req.user) { res.status(401).json({ error: "Not authenticated" }); return false; }
   if (!isAdmin(req)) { res.status(403).json({ error: "Audit Reports are for Admin only." }); return false; }
   return true;
@@ -170,7 +170,7 @@ function normLocation(v: unknown): string {
  * (location "Lahore Gulberg", branch "Lahore Gulburg") stays its own office instead
  * of being merged into DHA Raya. Other audit reports keep normLocation.
  */
-function plLocation(v: unknown): string {
+export function plLocation(v: unknown): string {
   if (/gul[bp]/i.test(String(v ?? ""))) return "Lahore Gulberg";
   if (/lahore|dha|raya/i.test(String(v ?? ""))) return "DHA Raya";
   return normLocation(v);
@@ -509,6 +509,9 @@ async function buildDeptWise(start: string, end: string, opts: { mainAccountOnly
       client.release();
     }
 }
+
+/** Set once the routes register: lets other audit reports (Alibaba Audit) reuse the P&L KPI build. */
+export const plKpiBuilderRef: { fn: null | ((r: { start: string; end: string }) => Promise<any>) } = { fn: null };
 
 export function registerAuditReportRoutes(app: Express) {
   app.get("/api/audit-reports/dept-wise", async (req: Request, res: Response) => {
@@ -1013,11 +1016,10 @@ export function registerAuditReportRoutes(app: Express) {
    *   Targets: NC = DRM Target System (AB targets), else the quarter sheet; VM / VAS / RC from
    *            the quarter sheet (drm.audit_kpi_targets), pro rata to the dates.
    */
-  app.get("/api/audit-reports/pl-kpi", async (req: Request, res: Response) => {
-    if (!guard(req, res)) return;
-    const r = dateRange(req);
-    if (!r) return res.status(400).json({ error: "Valid start and end dates are required" });
-    try {
+  // The P&L KPI build, reusable: the route below and the Alibaba Audit Report (office
+  // sales-team cost) both use it. Throws on failure.
+  const buildPlKpi = async (r: { start: string; end: string }): Promise<any> => {
+    {
       const dw: any = await buildDeptWise(r.start, r.end, { mainAccountOnly: true });
       const range = [r.start, r.end];
       const client = await pool.connect();
@@ -1622,7 +1624,7 @@ export function registerAuditReportRoutes(app: Express) {
         lossCount: list.filter((x) => x.verdict === "Loss").length,
       });
       const deptNames = Array.from(new Set(people.map((x: any) => x.department)));
-      res.json({
+      return {
         range: dw.range,
         combineAdmin: round(combineAdmin), headcount, perHeadShare: round(perHead),
         rebates: q.rebRes.rows.filter((x: any) => !String(x.package_pattern).startsWith("#")),
@@ -1632,7 +1634,18 @@ export function registerAuditReportRoutes(app: Express) {
         departments: deptNames.map((n) => ({ name: n, ...sumBy(people.filter((x: any) => x.department === n)) }))
           .sort((a, b) => b.profit - a.profit),
         people,
-      });
+      };
+    }
+  };
+
+  plKpiBuilderRef.fn = buildPlKpi;
+
+  app.get("/api/audit-reports/pl-kpi", async (req: Request, res: Response) => {
+    if (!guard(req, res)) return;
+    const r = dateRange(req);
+    if (!r) return res.status(400).json({ error: "Valid start and end dates are required" });
+    try {
+      res.json(await buildPlKpi(r));
     } catch (e: any) {
       console.error("[audit-reports] pl-kpi failed:", e);
       res.status(500).json({ error: "Failed to build the Profit & Loss KPI report" });
