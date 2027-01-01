@@ -189,7 +189,7 @@ export function InvoiceReceipt({ invoiceData, onClose, hideButtons, documentType
                             <td className="py-2 px-3 text-center border-r border-gray-600 font-bold dark:border-zinc-800">{idx + 1}</td>
                             <td className="py-2 px-3 border-r border-gray-600 dark:border-zinc-800">
                                 <p className="font-bold">{stripAlibabaSuffix(item.name)}</p>
-                                <p className="text-[9px] text-gray-500 leading-tight dark:text-zinc-400">{stripAlibabaSuffix(item.detail)}</p>
+                                <p className="text-[9px] text-gray-500 leading-tight whitespace-pre-line dark:text-zinc-400">{String(stripAlibabaSuffix(item.detail) ?? "").replace(/<br\s*\/?>/gi, "\n")}</p>
                                 {(() => {
                                     const period = itemPeriod(item);
                                     return period ? (
