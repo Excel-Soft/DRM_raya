@@ -133,6 +133,12 @@ export function resolveAllowedRoles(
         base.push(ROLES.SERVICE_EXECUTIVE, ROLES.SERVICE_MANAGER);
       }
       break;
+    case GM_SALES_ACTION_KEYS.GM_SUBMIT:
+      // Request update / withdraw on their own GM (the routes limit non-admins to
+      // entries they created): service executives/managers create GMs too, so they need it.
+      // Not tied to serviceExecutiveCanCreateGM: that config is not loaded in this build.
+      base.push(ROLES.SERVICE_EXECUTIVE, ROLES.SERVICE_MANAGER);
+      break;
     case GM_SALES_ACTION_KEYS.GM_CREATE_ACCOUNT:
       base.push(...config.accountGmAllowedInitiatorRoles);
       base.push(...config.gmCreateOverrideRoles);

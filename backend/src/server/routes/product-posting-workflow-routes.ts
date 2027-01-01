@@ -19,7 +19,6 @@ import {
     fetchLegacyPpManagerVerificationQueue,
     fetchLegacyPpManagerAssignedQueue,
     fetchLegacyPpManagerApprovedQueue,
-    fetchLegacyPpLinksSummary,
     LEGACY_LINK_IS_REJECTED_SQL,
     LEGACY_LINK_STATUS_SQL,
 } from "./services/pp-manager-legacy-queue.service";
@@ -94,12 +93,15 @@ const PRODUCT_POSTING_DEPARTMENT_TYPES_SQL = sqlDepartmentFamilyIn(
 router.get("/manager/links/summary", async (req: any, res: any) => {
     try {
         if (!req.user) return res.status(401).json({ error: "Not authenticated" });
-        const mode = String(req.query.mode || "qa") === "reject" ? "reject" : "qa";
+        const modeParam = String(req.query.mode || "qa");
+        // "approved": tasks with links QA approved ("Approved Links" tab), latest approval first.
+        const mode = modeParam === "reject" ? "reject" : modeParam === "approved" ? "approved" : "qa";
         const limit = Math.min(200, Math.max(10, Number(req.query.limit) || 50));
-        // "Links for QA (Today)": only links submitted today (Pakistan time). The old DRM closed
-        // on 8 Dec, so its links can never be from today and are left out of this tab (they also
-        // cannot be sent to QA: their ids are not drm.task_files ids). Rejected Links keeps them.
-        const legacyRows = mode === "reject" ? await fetchLegacyPpLinksSummary(mode, limit) : [];
+        // "Links for QA (Today)": only links submitted today (Pakistan time). Old-DRM links are
+        // left out of both tabs: the old DRM closed on 8 Dec, its links cannot be sent to QA or
+        // resubmitted here (their ids are not drm.task_files ids), so its old rejections are noise
+        // (user decision 2027-01-01). Rejected Links shows only rejections made in this app.
+        const legacyRows: any[] = [];
         const TODAY_START_SQL = `((date_trunc('day', now() AT TIME ZONE 'Asia/Karachi') AT TIME ZONE 'Asia/Karachi') AT TIME ZONE current_setting('TimeZone'))`;
 
         // New-app-only rows (no legacy open assign): keep task_files path for tasks created after go-live.
@@ -113,7 +115,8 @@ router.get("/manager/links/summary", async (req: any, res: any) => {
                    count(*) filter (where f.qa_status = 'approved')::int as "approvedQty",
                    count(*) filter (where f.send_to_qa = false and f.qa_status is null
                                       ${mode === "qa" ? `and f.created_at >= ${TODAY_START_SQL}` : ""})::int as "unsentQty",
-                   count(*) filter (where f.qa_status = 'rejected')::int as "rejectedQty"
+                   count(*) filter (where f.qa_status = 'rejected')::int as "rejectedQty",
+                   max(f.qa_reviewed_at) filter (where f.qa_status = 'approved') as "lastApprovedAt"
               from drm.task_files f
               join drm.tasks t on t.id = f.task_id
               join drm.projects p on p.id = t.project_id
@@ -126,8 +129,12 @@ router.get("/manager/links/summary", async (req: any, res: any) => {
              group by t.id, t.notes, p.id, p.name, c.company_name, f.uploaded_by_user_id, u.full_name, u.name, u.username
              ${mode === "qa"
                ? `having count(*) filter (where f.send_to_qa = false and f.qa_status is null and f.created_at >= ${TODAY_START_SQL}) > 0`
-               : `having count(*) filter (where f.qa_status = 'rejected') > 0`}
-             order by max(f.created_at) desc
+               : mode === "approved"
+                 ? `having count(*) filter (where f.qa_status = 'approved') > 0`
+                 : `having count(*) filter (where f.qa_status = 'rejected') > 0`}
+             order by ${mode === "approved"
+               ? `max(f.qa_reviewed_at) filter (where f.qa_status = 'approved') desc nulls last`
+               : `max(f.created_at) desc`}
              limit $1
         `, [limit]);
 
@@ -145,11 +152,14 @@ router.get("/manager/links/summary", async (req: any, res: any) => {
                 approvedQty: r.approvedQty,
                 unsentQty: r.unsentQty,
                 rejectedQty: r.rejectedQty,
+                lastApprovedAt: r.lastApprovedAt,
             };
         });
         const modernFiltered = mode === "reject"
             ? modernMapped.filter((r) => r.rejectedQty > 0)
-            : modernMapped.filter((r) => r.unsentQty > 0);
+            : mode === "approved"
+              ? modernMapped.filter((r) => r.approvedQty > 0)
+              : modernMapped.filter((r) => r.unsentQty > 0);
 
         res.json({ success: true, data: [...legacyRows, ...modernFiltered] });
     } catch (error) {
@@ -174,7 +184,11 @@ router.get("/manager/links/by-legacy/:proId/:userId", async (req: any, res: any)
                    coalesce(nullif(btrim(l.link), ''), nullif(btrim(l.detail), '')) AS link,
                    NULLIF(btrim(l.create_at), '')::timestamptz AS "createdAt",
                    coalesce(nullif(btrim(l.qa_com), ''), nullif(btrim(l.note), '')) AS "qaComment",
-                   l.qa_reject_image AS "qaRejectImageUrl",
+                   -- old DRM stored "assets/images/qa_rejects/<file>"; served via the legacy proxy
+                   CASE WHEN nullif(btrim(l.qa_reject_image), '') IS NULL THEN NULL
+                        WHEN btrim(l.qa_reject_image) ~* '^https?://' THEN btrim(l.qa_reject_image)
+                        ELSE '/api/legacy-assets/qa-reject?f=' || regexp_replace(btrim(l.qa_reject_image), '^.*/', '')
+                   END AS "qaRejectImageUrl",
                    ${LEGACY_LINK_STATUS_SQL} AS status
               FROM legacy_archive.webxl_task_links l
              WHERE btrim(l.pro_id) = $1 AND btrim(l.user_id) = $2
@@ -206,11 +220,13 @@ router.get("/manager/links/by-task/:taskId", async (req: any, res: any) => {
             });
         }
         await ensureLinkQaColumns();
-        const rejectOnly = ["reject", "rejected"].includes(String(req.query.mode || "").toLowerCase());
+        const modeQ = String(req.query.mode || "").toLowerCase();
+        const rejectOnly = ["reject", "rejected"].includes(modeQ);
+        const approvedOnly = modeQ === "approved";
         const { rows } = await pool.query(`
             select f.id, f.description as link, f.send_to_qa as "sendToQa", f.qa_status as "qaStatus",
                    f.qa_comment as "qaComment", f.qa_reject_image_url as "qaRejectImageUrl",
-                   f.created_at as "createdAt"
+                   f.created_at as "createdAt", f.qa_reviewed_at as "qaReviewedAt"
               from drm.task_files f
               join drm.tasks t on t.id = f.task_id
               join drm.projects p on p.id = t.project_id
@@ -218,6 +234,7 @@ router.get("/manager/links/by-task/:taskId", async (req: any, res: any) => {
                and ${PRODUCT_POSTING_DEPARTMENT_TYPES_SQL}
                and f.file_url is null and f.description is not null and f.description <> ''
                ${rejectOnly ? `and lower(coalesce(f.qa_status, '')) = 'rejected'` : ""}
+               ${approvedOnly ? `and lower(coalesce(f.qa_status, '')) = 'approved'` : ""}
              order by f.created_at asc
         `, [req.params.taskId]);
 
@@ -226,6 +243,7 @@ router.get("/manager/links/by-task/:taskId", async (req: any, res: any) => {
             id: r.id,
             link: r.link,
             createdAt: r.createdAt,
+            qaReviewedAt: r.qaReviewedAt,
             qaComment: r.qaComment,
             qaRejectImageUrl: r.qaRejectImageUrl,
             status:
@@ -310,8 +328,7 @@ router.post("/manager/links/:id/resubmit", async (req: any, res: any) => {
 // PP Manager "QA Changing" tab — new-flow Product Posting tasks with at least
 // one link QA rejected. Each row carries the rejected links (comment + proof
 // image) and the manager can either reassign the task to the executive or
-// submit the rejected links to QA again. Old-DRM rows are not included here
-// (legacy_archive is read-only); they stay in the "Rejected Links" tab.
+// submit the rejected links to QA again. Old-DRM rows are not included.
 // ---------------------------------------------------------------------------
 router.get("/manager/qa-changing", async (req: any, res: any) => {
     try {
@@ -355,104 +372,10 @@ router.get("/manager/qa-changing", async (req: any, res: any) => {
              order by max(f.qa_reviewed_at) filter (where f.qa_status = 'rejected') desc nulls last
              limit 500
         `);
-        // Old DRM: PP assignments QA sent back (mng_status = changing) that are still
-        // unresolved — only the executive's LATEST assignment on that project, the
-        // project never closed (fy_status = 1), and not already moved into the new flow.
-        const legacyRows = await withPpLegacyCache("pp-manager-qa-changing-legacy", 10 * 60_000, async () => {
-          // Hard cap: this scans legacy_archive — never let it hold locks for minutes.
-          const client = await pool.connect();
-          try {
-            await client.query("BEGIN");
-            await client.query("SET LOCAL statement_timeout = '15s'");
-            const r = await client.query(`
-                with latest as materialized (
-                    select btrim(pro_id) as pro_id, btrim(user_id) as user_id,
-                           max(_legacy_pk::bigint) as maxpk
-                      from legacy_archive.webxl_task_assign
-                     where _legacy_pk ~ '^[0-9]+$'
-                     group by 1, 2
-                ),
-                closed as materialized (
-                    select distinct btrim(pro_id) as pro_id
-                      from legacy_archive.webxl_task_assign
-                     where btrim(coalesce(fy_status, '')) = '1'
-                ),
-                -- small candidate set first (a few hundred rows), joins after — the planner
-                -- otherwise nested-loops migration_legacy_ids per row and runs for minutes.
-                cand as materialized (
-                    select a._legacy_pk, btrim(a.pro_id) as pro_id, btrim(a.user_id) as user_id,
-                           a.qa_com, a.after_qa_changing, a.qa_date, a.last_update
-                      from legacy_archive.webxl_task_assign a
-                      join latest l on l.pro_id = btrim(a.pro_id) and l.user_id = btrim(a.user_id)
-                     where a._legacy_pk ~ '^[0-9]+$'
-                       and l.maxpk = a._legacy_pk::bigint
-                       and lower(btrim(coalesce(a.mng_status, ''))) in ('changing', 'change')
-                       and btrim(coalesce(a.fy_status, '')) <> '1'
-                       and btrim(coalesce(a.qa_status, '')) <> '1'
-                       and btrim(a.pro_id) not in (select pro_id from closed)
-                ),
-                pmap as materialized (
-                    select btrim(legacy_id) as pro_id, modern_id
-                      from migration_meta.migration_legacy_ids
-                     where modern_table = 'projects'
-                       and btrim(legacy_id) in (select pro_id from cand)
-                ),
-                umap as materialized (
-                    select legacy_id, modern_id
-                      from migration_meta.migration_legacy_ids
-                     where legacy_table = 'webxl_user'
-                       and legacy_id in (select user_id from cand)
-                )
-                select ('legacy-assign-' || a._legacy_pk)::text as "taskId",
-                       'legacy'::text as "taskStatus",
-                       p.id::text as "projectId", p.name as "projectName",
-                       coalesce(c.company_name, p.name) as "companyName",
-                       null::text as "assigneeId",
-                       coalesce(u.full_name, u.name, u.username, wu.name) as "assigneeName",
-                       nullif(trim(coalesce(a.qa_com, a.after_qa_changing, '')), '') as "qaComment",
-                       coalesce(
-                           case when btrim(a.qa_date) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}' and btrim(a.qa_date) not like '0000-%' then btrim(a.qa_date)::timestamptz end,
-                           case when btrim(a.last_update) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}' and btrim(a.last_update) not like '0000-%' then btrim(a.last_update)::timestamptz end
-                       ) as "changedAt"
-                  from cand a
-                  join pmap pm on pm.pro_id = a.pro_id
-                  join drm.projects p on p.id = pm.modern_id::uuid
-                  left join drm.customers c on c.id = p.customer_id
-                  left join umap um on um.legacy_id = a.user_id
-                  left join drm.users u on u.id = um.modern_id::uuid
-                  left join legacy_archive.webxl_user wu on wu.user_id = a.user_id
-                 where coalesce(p.is_deleted, false) = false
-                   and ${PRODUCT_POSTING_DEPARTMENT_TYPES_SQL}
-                   and not exists (
-                       select 1 from drm.legacy_task_reviews r
-                        where r.legacy_assign_id = a._legacy_pk::text
-                   )
-                 order by "changedAt" desc nulls last
-                 limit 1000
-            `);
-            await client.query("COMMIT");
-            // Last 6 months only — older changing rows are stale.
-            const cutoff = Date.now() - 183 * 24 * 60 * 60 * 1000;
-            return r.rows.filter((x: any) => x.changedAt && new Date(x.changedAt).getTime() >= cutoff);
-          } catch (legacyErr) {
-            await client.query("ROLLBACK").catch(() => {});
-            console.error("[pp] legacy QA changing skipped:", (legacyErr as any)?.message || legacyErr);
-            return [] as any[];
-          } finally {
-            client.release();
-          }
-        });
-        const legacyMapped = legacyRows.map((r: any) => ({
-            ...r,
-            isLegacy: true,
-            totalLinks: null,
-            rejectedQty: null,
-            rejectedLinks: r.qaComment
-                ? [{ id: r.taskId, comment: r.qaComment, imageUrl: null, reviewedAt: r.changedAt, history: [] }]
-                : [],
-        }));
-
-        const all = [...rows, ...legacyMapped];
+        // Old-DRM "changing" assignments are left out (user decision 2027-01-01, same as
+        // Rejected Links): the old DRM closed on 8 Dec, those rows cannot be reassigned or
+        // submitted to QA from here, so they only cluttered the tab. New-app rejections only.
+        const all = [...rows];
         res.json({ success: true, data: all, total: all.length });
     } catch (error) {
         console.error("Error fetching PP QA changing:", error);

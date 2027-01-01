@@ -11,6 +11,8 @@
  *       <- http://webexcels.pk/drm/assets/images/user/
  *   GET /api/legacy-assets/expense-bill?f=<file>  Office Expense receipts (images + PDF)
  *       <- http://webexcels.pk/drm/assets/images/expense_bill/
+ *   GET /api/legacy-assets/qa-reject?f=<file>   QA reject proof images of old task links
+ *       <- http://webexcels.pk/drm/assets/images/qa_rejects/
  *   GET /api/legacy-assets/martini-installment?f=<file>  Buyer-dollar martini installment proofs
  *       <- http://webexcels.pk/drm/layouts/uploads/payment_screenshots/
  *
@@ -75,6 +77,14 @@ const FOLDERS: Record<string, LegacyFolder> = {
     ext: /\.(png|jpe?g|gif|webp|bmp|pdf)$/i,
     maxBytes: 30 * 1024 * 1024,
     okType: (t) => t.startsWith("image/") || t.startsWith("application/pdf") || t.startsWith("application/octet-stream"),
+  },
+  // QA reject proof images of old-DRM task links (webxl_task_links.qa_reject_image)
+  "qa-reject": {
+    baseUrl: (process.env.LEGACY_QA_REJECT_URL || "http://webexcels.pk/drm/assets/images/qa_rejects/").replace(/\/?$/, "/"),
+    cacheDir: path.join(process.cwd(), "uploads", "legacy-qa-reject"),
+    ext: /\.(png|jpe?g|gif|webp|bmp|jfif)$/i,
+    maxBytes: 15 * 1024 * 1024,
+    okType: (t) => t.startsWith("image/") || t.startsWith("application/octet-stream"),
   },
   // Martini Status buyer-dollar installment screenshots (webxl_dollars_received_history_installment.image)
   "martini-installment": {

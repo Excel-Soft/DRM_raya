@@ -219,8 +219,10 @@ router.get("/submissions/pending-review", async (req: Request, res: Response) =>
   try {
     const userId = callerId(req);
     if (!userId) return res.status(401).json({ error: "Not authenticated" });
-    const cmView = canManageComplaintReviews(req);
-    const tickets = await enrichTickets(await ticketsRepository.findPendingReviews(userId, cmView));
+    // Only the person who CREATED the ticket (service / support manager) gets the
+    // "Complaint resolved — your review" popup. HOD / Super HOD / managers no longer
+    // see everyone's reviews here; they can still approve from the complaint pages.
+    const tickets = await enrichTickets(await ticketsRepository.findPendingReviews(userId, false));
     res.json(tickets);
   } catch (error) {
     console.error("[my-complaints] pending review:", error);

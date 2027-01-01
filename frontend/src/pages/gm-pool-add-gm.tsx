@@ -1179,7 +1179,7 @@ export default function GmPoolAddGm() {
       } catch {
         throw new Error(`Unexpected server response (status ${res.status}). Please try again.`);
       }
-      if (!res.ok) throw new Error(data?.error || "Failed to send withdrawal request");
+      if (!res.ok) throw new Error((typeof data?.error === "string" ? data.error : data?.error?.message) || data?.message || "Failed to send withdrawal request");
       return data;
     },
     onSuccess: () => {
@@ -1310,7 +1310,7 @@ export default function GmPoolAddGm() {
       const text = await res.text();
       let data: any;
       try { data = JSON.parse(text); } catch { throw new Error(`Unexpected server response (status ${res.status})`); }
-      if (!res.ok) throw new Error(data?.error || "Failed to send update request");
+      if (!res.ok) throw new Error((typeof data?.error === "string" ? data.error : data?.error?.message) || data?.message || "Failed to send update request");
       return data;
     },
     onSuccess: () => {
