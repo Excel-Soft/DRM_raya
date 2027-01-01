@@ -696,7 +696,7 @@ export default function ProductPostingDashboard() {
     // Verification & Assign Project flow or its table. Matches the legacy
     // layout exactly: a grouped summary row per (project, tasker) with a
     // "View Links" action opening a modal of the individual links.
-    const [linkQaTab, setLinkQaTab] = useState<"pending" | "rejected">("pending");
+    const [linkQaTab, setLinkQaTab] = useState<"pending" | "rejected" | "approved">("pending");
 
     useEffect(() => {
         setLinkQaPage(1);
@@ -706,17 +706,17 @@ export default function ProductPostingDashboard() {
         companyName: string;
         projectName: string;
         taskerName: string;
-        mode: "qa" | "reject";
+        mode: "qa" | "reject" | "approved";
         legacyProId?: string;
         legacyUserId?: string;
     } | null>(null);
     const [selectedLinkIds, setSelectedLinkIds] = useState<Set<string>>(new Set());
     const [resubmitEdits, setResubmitEdits] = useState<Record<string, string>>({});
 
-    const fetchLinksSummary = (tab: "pending" | "rejected") =>
+    const fetchLinksSummary = (tab: "pending" | "rejected" | "approved") =>
         apiRequestJson(
             "GET",
-            `/api/product-posting/manager/links/summary?mode=${tab === "rejected" ? "reject" : "qa"}&limit=200`,
+            `/api/product-posting/manager/links/summary?mode=${tab === "rejected" ? "reject" : tab === "approved" ? "approved" : "qa"}&limit=200`,
         );
     const { data: linksSummaryData, isLoading: isLoadingLinksSummary } = useQuery<{ success: boolean; data: any[] }>({
         queryKey: ["/api/product-posting/manager/links/summary", linkQaTab],
@@ -738,9 +738,16 @@ export default function ProductPostingDashboard() {
         staleTime: 120_000,
         queryFn: () => fetchLinksSummary("rejected"),
     });
-    const linkTabCounts: Record<"pending" | "rejected", number | null> = {
+    const { data: linksApprovedCountData } = useQuery<{ success: boolean; data: any[] }>({
+        queryKey: ["/api/product-posting/manager/links/summary", "approved"],
+        enabled: !isExecutiveView,
+        staleTime: 120_000,
+        queryFn: () => fetchLinksSummary("approved"),
+    });
+    const linkTabCounts: Record<"pending" | "rejected" | "approved", number | null> = {
         pending: linksQaCountData ? (linksQaCountData.data ?? []).length : null,
         rejected: linksRejectedCountData ? (linksRejectedCountData.data ?? []).length : null,
+        approved: linksApprovedCountData ? (linksApprovedCountData.data ?? []).length : null,
     };
 
     const { data: taskLinksData, isLoading: isLoadingTaskLinks } = useQuery<{ success: boolean; data: any[] }>({
@@ -755,7 +762,7 @@ export default function ProductPostingDashboard() {
                     `/api/product-posting/manager/links/by-legacy/${encodeURIComponent(m.legacyProId)}/${encodeURIComponent(m.legacyUserId)}${q}`,
                 );
             }
-            const taskQ = m.mode === "reject" ? "?mode=reject" : "";
+            const taskQ = m.mode === "reject" ? "?mode=reject" : m.mode === "approved" ? "?mode=approved" : "";
             return apiRequestJson("GET", `/api/product-posting/manager/links/by-task/${m.taskId}${taskQ}`);
         },
     });
@@ -820,6 +827,9 @@ export default function ProductPostingDashboard() {
         if (linksModalTask?.mode === "reject") {
             return taskLinks.filter(isRejectedLinkRow);
         }
+        if (linksModalTask?.mode === "approved") {
+            return taskLinks.filter((l: any) => l.status === "approved");
+        }
         return taskLinks;
     }, [taskLinks, linksModalTask?.mode]);
 
@@ -843,7 +853,7 @@ export default function ProductPostingDashboard() {
         });
     }
 
-    function openLinksModal(row: any, mode: "qa" | "reject") {
+    function openLinksModal(row: any, mode: "qa" | "reject" | "approved") {
         setSelectedLinkIds(new Set());
         setResubmitEdits({});
         setLinksModalTask({
@@ -856,6 +866,14 @@ export default function ProductPostingDashboard() {
             legacyUserId: row.legacyUserId,
         });
     }
+
+    // Pakistan-time "dd/mm/yyyy hh:mm" for QA approval timestamps.
+    const fmtLinkDate = (v: string | null | undefined) => {
+        if (!v) return "-";
+        const d = new Date(v);
+        if (Number.isNaN(d.getTime())) return "-";
+        return d.toLocaleString("en-GB", { timeZone: "Asia/Karachi", day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+    };
 
     const LINK_STATUS_BADGE: Record<string, string> = {
         approved: "bg-emerald-100 text-emerald-700",
@@ -1733,6 +1751,7 @@ export default function ProductPostingDashboard() {
                                         {([
                                             { key: "pending" as const, label: "Links for QA (Today)" },
                                             { key: "rejected" as const, label: "Rejected Links" },
+                                            { key: "approved" as const, label: "Approved Links" },
                                         ]).map((t) => (
                                             <Button
                                                 key={t.key}
@@ -2143,6 +2162,11 @@ export default function ProductPostingDashboard() {
                                                         <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Pending Qty</th>
                                                         <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Status (Approved / Unsent)</th>
                                                     </>
+                                                ) : linkQaTab === "approved" ? (
+                                                    <>
+                                                        <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Approved Qty</th>
+                                                        <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Last Approved</th>
+                                                    </>
                                                 ) : (
                                                     <th className="px-3 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Rejected Qty</th>
                                                 )}
@@ -2156,7 +2180,7 @@ export default function ProductPostingDashboard() {
                                                 ))
                                             ) : linksSummary.length === 0 ? (
                                                 <tr><td colSpan={7} className="px-3 py-4 text-center text-muted-foreground" style={{ fontSize: "12px" }}>
-                                                    {linkQaTab === "pending" ? "No links waiting to be sent to QA." : "No rejected links."}
+                                                    {linkQaTab === "pending" ? "No links waiting to be sent to QA." : linkQaTab === "approved" ? "No approved links." : "No rejected links."}
                                                 </td></tr>
                                             ) : (
                                                 pagedLinksSummary.map((row: any, linkIdx: number) => (
@@ -2177,6 +2201,11 @@ export default function ProductPostingDashboard() {
                                                                     </Badge>
                                                                 </td>
                                                             </>
+                                                        ) : linkQaTab === "approved" ? (
+                                                            <>
+                                                                <td className="px-3 py-2 font-bold text-emerald-600" style={{ fontSize: "12px" }}>{row.approvedQty}</td>
+                                                                <td className="px-3 py-2 whitespace-nowrap" style={{ fontSize: "12px" }}>{fmtLinkDate(row.lastApprovedAt)}</td>
+                                                            </>
                                                         ) : (
                                                             <td className="px-3 py-2 font-bold text-rose-600" style={{ fontSize: "12px" }}>{row.rejectedQty}</td>
                                                         )}
@@ -2185,9 +2214,9 @@ export default function ProductPostingDashboard() {
                                                                 size="sm"
                                                                 className="h-7 px-3 bg-[#00a65a] hover:bg-[#00a65a]/90 text-white"
                                                                 style={{ fontSize: "11px" }}
-                                                                onClick={() => openLinksModal(row, linkQaTab === "pending" ? "qa" : "reject")}
+                                                                onClick={() => openLinksModal(row, linkQaTab === "pending" ? "qa" : linkQaTab === "approved" ? "approved" : "reject")}
                                                             >
-                                                                {linkQaTab === "pending" ? "View Links" : "View Rejected Links"}
+                                                                {linkQaTab === "pending" ? "View Links" : linkQaTab === "approved" ? "View Approved Links" : "View Rejected Links"}
                                                             </Button>
                                                         </td>
                                                     </tr>
@@ -2246,6 +2275,7 @@ export default function ProductPostingDashboard() {
                                                     )}
                                                     <th className="px-2 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Link</th>
                                                     <th className="px-2 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Status</th>
+                                                    {linksModalTask?.mode === "approved" && <th className="px-2 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Approved On</th>}
                                                     {linksModalTask?.mode === "reject" && <th className="px-2 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>QA Comment</th>}
                                                     {linksModalTask?.mode === "reject" && <th className="px-2 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Proof</th>}
                                                     {linksModalTask?.mode === "reject" && <th className="px-2 py-2 text-left font-semibold" style={{ fontSize: "12px" }}>Action</th>}
@@ -2290,6 +2320,9 @@ export default function ProductPostingDashboard() {
                                                                     {LINK_STATUS_LABEL[row.status]}
                                                                 </Badge>
                                                             </td>
+                                                            {linksModalTask?.mode === "approved" && (
+                                                                <td className="px-2 py-2 whitespace-nowrap" style={{ fontSize: "12px" }}>{fmtLinkDate(row.qaReviewedAt)}</td>
+                                                            )}
                                                             {linksModalTask?.mode === "reject" && (
                                                                 <td className="px-2 py-2 max-w-[160px] truncate" style={{ fontSize: "12px" }} title={row.qaComment}>{row.qaComment}</td>
                                                             )}
