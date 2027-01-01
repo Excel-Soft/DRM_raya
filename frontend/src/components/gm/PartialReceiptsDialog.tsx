@@ -223,7 +223,16 @@ export function PartialReceiptsDialog({ gmId, companyName, isPartialPayment, ope
     // PKR→USD conversion leaves cents behind (e.g. 250,000 @ 280 = 892.86 vs a
     // 892.90 row). If the payment is within 10 cents of this row's due, settle it exactly.
     const rowDue = Number(row?.due ?? 0);
-    const payDollar = rowDue > 0 && Math.abs(dollar - rowDue) < 0.1 ? rowDue : dollar;
+    // Same idea when the rupees cover the row: the customer paid the planned PKR,
+    // but today's rate differs from the plan's (276.64 vs 276.46 turned 264,416
+    // into $955.81 against a $956.43 row), so the GM stayed "unpaid" by cents.
+    // If the PKR received is at least this row's still-due PKR, settle the row.
+    const rowTotalUsd = Number(row?.grandTotalDollar ?? 0);
+    const rowTotalPkr = Number(row?.grandTotalPkr ?? 0);
+    const rowDuePkr = rowTotalUsd > 0 && rowTotalPkr > 0 ? rowTotalPkr * (rowDue / rowTotalUsd) : 0;
+    const paidPkr = Number(payForm.pkr) || 0;
+    const pkrCoversRow = rowDue > 0 && rowDuePkr > 0 && paidPkr >= rowDuePkr - 1 && dollar < rowDue;
+    const payDollar = rowDue > 0 && (Math.abs(dollar - rowDue) < 0.1 || pkrCoversRow) ? rowDue : dollar;
     const dollarRate = Number(payForm.dollarRate) || 0;
     let screenshotUrl: string | undefined;
     if (payScreenshotFile) {
