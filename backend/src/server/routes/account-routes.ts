@@ -6472,12 +6472,38 @@ export function registerAccountRoutes(app: Express) {
             tempGmParams.push(String(reason));
             reasonWhere = ` AND reason = $${tempGmParams.length}`;
           }
+          // Same rows as the card: new-app Temp GMs of the range (not deleted, not migrated
+          // copies) + old-DRM Temp GMs still open (overall, PKR) that the app has not closed.
           ({ rows } = await pool.query(`
             SELECT company_name, person_name, amount, amount_type, reason, status, created_at
             FROM drm.temp_gm_entries
-            WHERE 1=1 ${range("created_at")} ${reasonWhere}
+            WHERE coalesce(is_deleted, false) = false ${range("created_at")} ${reasonWhere}
+              AND NOT EXISTS (SELECT 1 FROM migration_meta.migration_legacy_ids lm
+                               WHERE lm.modern_table = 'temp_gm_entries' AND lm.modern_id = temp_gm_entries.id::text)
             ORDER BY created_at DESC LIMIT 200
           `, tempGmParams));
+          const legacyParams: any[] = [];
+          let legacyReason = "";
+          if (reason) { legacyParams.push(String(reason)); legacyReason = ` AND lower(t.reasion) = lower($1)`; }
+          const legacyTemp = await pool.query(`
+            SELECT t.cname AS company_name, coalesce(u.full_name, u.name, wu.name) AS person_name,
+                   nullif(regexp_replace(t.amount, '[^0-9.]', '', 'g'), '')::numeric AS amount,
+                   t.amount_type, t.reasion AS reason, t.status || ' (old DRM)' AS status,
+                   CASE WHEN t.create_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}' THEN t.create_at::timestamptz END AS created_at
+              FROM legacy_archive.webxl_tem_gm t
+              LEFT JOIN legacy_archive.webxl_user wu ON wu.user_id = t.user_id
+              LEFT JOIN migration_meta.migration_legacy_ids um ON um.legacy_table = 'webxl_user' AND um.legacy_id = t.user_id
+              LEFT JOIN drm.users u ON u.id::text = um.modern_id
+             WHERE t.amount_type = 'Pkr' AND coalesce(nullif(regexp_replace(t.amount, '[^0-9.]', '', 'g'), '')::numeric, 0) > 0
+               AND t.status NOT IN ('deleted', 'clear') ${legacyReason}
+               AND NOT EXISTS (
+                   SELECT 1 FROM migration_meta.migration_legacy_ids lm
+                     JOIN drm.temp_gm_entries e ON e.id::text = lm.modern_id
+                    WHERE lm.modern_table = 'temp_gm_entries' AND lm.legacy_id = t._legacy_pk::text
+                      AND (coalesce(e.is_deleted, false) OR lower(coalesce(e.status, '')) IN ('deleted', 'clear', 'approved')))
+             ORDER BY 7 DESC NULLS LAST LIMIT 200
+          `, legacyParams);
+          rows = [...rows, ...legacyTemp.rows];
           break;
         }
         case "advance-pay": {

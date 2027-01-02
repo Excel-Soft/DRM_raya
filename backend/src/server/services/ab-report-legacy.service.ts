@@ -53,6 +53,13 @@ export type LegacyAbStats = {
   partialNotFull: number;
 };
 
+// old-DRM Temp GM row (alias-free, webxl_tem_gm) whose new-app copy is still open
+const TEMP_NOT_CLOSED_IN_APP = `NOT EXISTS (
+    SELECT 1 FROM migration_meta.migration_legacy_ids lm
+      JOIN drm.temp_gm_entries e ON e.id::text = lm.modern_id
+     WHERE lm.modern_table = 'temp_gm_entries' AND lm.legacy_id = webxl_tem_gm._legacy_pk::text
+       AND (coalesce(e.is_deleted, false) OR lower(coalesce(e.status, '')) IN ('deleted', 'clear', 'approved')))`;
+
 const TEMP_REASONS = [
   "leads transfer issue",
   "company is not registered yet",
@@ -187,14 +194,18 @@ export async function computeLegacyAbStats(pool: Pool, start: string, end: strin
            FROM drm.webxl_verify_gm_effective
           WHERE webxl_pay_status = 'Pending' AND acc_disc_status = 'Approved' AND ceo_disc_status = 'Approved'
             AND webxl_behalf <> 'Installment'`, []),
-    // Temp GM still open (overall)
+    // Temp GM still open (overall). A row whose migrated copy was already closed or deleted in
+    // the new app (drm.temp_gm_entries) is not open any more, even if the old DRM still says
+    // "pending" (3 rows of 31 Aug 2026 were counted this way).
     one(`SELECT count(*) AS c, coalesce(sum(${NUM("amount")}), 0) AS a
            FROM legacy_archive.webxl_tem_gm
           WHERE amount_type = 'Pkr' AND ${NUM("amount")} > 0 AND status NOT IN ('deleted','clear')
+            AND ${TEMP_NOT_CLOSED_IN_APP}
             AND reasion = ANY($1::text[])`, [TEMP_REASONS]),
     pool.query(`SELECT reasion AS reason, count(*)::int AS count, coalesce(sum(${NUM("amount")}), 0)::float AS amount
                   FROM legacy_archive.webxl_tem_gm
                  WHERE amount_type = 'Pkr' AND ${NUM("amount")} > 0 AND status NOT IN ('deleted','clear')
+            AND ${TEMP_NOT_CLOSED_IN_APP}
                    AND reasion = ANY($1::text[])
                  GROUP BY 1 ORDER BY 3 DESC`, [TEMP_REASONS]).then((r) => r.rows),
     one(`SELECT count(*) AS c, coalesce(sum(${NUM("remain_amount")}), 0) AS a
