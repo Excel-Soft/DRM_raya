@@ -566,12 +566,14 @@ export function registerAuditReportRoutes(app: Express) {
                  (array_agg(a.branch ORDER BY (a.full_name ~ '\\(\\s*[A-Za-z]{1,3}\\s*\\)\\s*$'), (coalesce(a.username, '') ~ '_uid')))[1] AS branch,
                  sum(a.gross)::float8 AS gross,
                  min(a.jd) AS join_date,
-                 coalesce(d.department, (array_agg(a.fd ORDER BY (a.full_name ~ '\\(\\s*[A-Za-z]{1,3}\\s*\\)\\s*$'), (coalesce(a.username, '') ~ '_uid')) FILTER (WHERE a.fd IS NOT NULL))[1], '${UNASSIGNED}') AS department,
+                 coalesce(sd.department, d.department, (array_agg(a.fd ORDER BY (a.full_name ~ '\\(\\s*[A-Za-z]{1,3}\\s*\\)\\s*$'), (coalesce(a.username, '') ~ '_uid')) FILTER (WHERE a.fd IS NOT NULL))[1], '${UNASSIGNED}') AS department,
+                 (sd.department IS NOT NULL) AS dept_override,
                  l.location
             FROM acc a
+            LEFT JOIN drm.audit_report_dept_size_departments sd ON sd.attendance_id = a.att
             LEFT JOIN drm.audit_report_employee_departments d ON d.attendance_id = a.att
             LEFT JOIN drm.audit_report_employee_locations l ON l.attendance_id = a.att
-           GROUP BY a.att, d.department, l.location`);
+           GROUP BY a.att, sd.department, d.department, l.location`);
       const locRes = await client.query(`SELECT DISTINCT location FROM drm.audit_report_employee_locations ORDER BY 1`);
       await client.query("COMMIT");
 
@@ -579,6 +581,7 @@ export function registerAuditReportRoutes(app: Express) {
         attendanceId: String(r.att),
         name: r.name,
         department: String(r.department),
+        departmentOverride: !!r.dept_override,
         location: normLocation(r.location || r.branch),
         locationFromBranch: !r.location,
         branch: r.branch,
@@ -1748,6 +1751,33 @@ export function registerAuditReportRoutes(app: Express) {
     } catch (e: any) {
       console.error("[audit-reports] employee-location failed:", e);
       res.status(500).json({ error: "Failed to save location" });
+    }
+  });
+
+  // Dept. Size & Budget only: which department a person is shown under in this report.
+  // Empty department = remove the override (back to the normal department mapping).
+  app.put("/api/audit-reports/settings/dept-size-department", async (req: Request, res: Response) => {
+    if (!guard(req, res)) return;
+    const attendanceId = String(req.body?.attendanceId || "").trim();
+    const department = String(req.body?.department || "").trim();
+    if (!attendanceId) return res.status(400).json({ error: "attendanceId is required" });
+    try {
+      if (!department) {
+        await pool.query(`DELETE FROM drm.audit_report_dept_size_departments WHERE attendance_id = $1`, [attendanceId]);
+      } else {
+        const ok = await pool.query(`SELECT 1 FROM drm.audit_report_departments WHERE name = $1`, [department]);
+        if (!ok.rowCount) return res.status(400).json({ error: "Unknown department" });
+        await pool.query(
+          `INSERT INTO drm.audit_report_dept_size_departments (attendance_id, department, updated_by, updated_at)
+           VALUES ($1, $2, $3, now())
+           ON CONFLICT (attendance_id) DO UPDATE SET department = EXCLUDED.department, updated_by = EXCLUDED.updated_by, updated_at = now()`,
+          [attendanceId, department, (req.user as any)?.userId || null],
+        );
+      }
+      res.json({ success: true });
+    } catch (e: any) {
+      console.error("[audit-reports] dept-size-department failed:", e);
+      res.status(500).json({ error: "Failed to save department" });
     }
   });
 
