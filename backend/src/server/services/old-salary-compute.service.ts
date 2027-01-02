@@ -97,6 +97,8 @@ export type OldPreviewItem = {
   calculationSnapshot: Record<string, unknown>;
   // old salary-create.php columns
   legacyUserId: string | null; attId: string | null; gender: string | null; attendanceMonthId: string;
+  /** Has the Full Salary role (old DRM role 65): own tab on Salary Create. */
+  fullSalary: boolean;
   month: number; year: number; relaxationMin: number; totalLateMin: number; lateComingWithoutInform: number;
   paidLeave: number; earnDays: number; absentsRs: number; cuttingMinRs: number; perDayRs: number;
   totalCutting: number; totalSalary: number; salarySource: "old" | "new";
@@ -225,10 +227,13 @@ export async function computeOldSalaryPreview(
   const [usersRes, lateNoInform, otRes, penRes, bonusRes, loanRes, oldSlips] = await Promise.all([
     pool.query(
       `WITH paid_old AS MATERIALIZED (
-         SELECT DISTINCT user_id FROM legacy_archive.webxl_tem_salary_ship
-          WHERE create_date >= $1 AND create_date < $2)
+         SELECT DISTINCT s.user_id FROM legacy_archive.webxl_tem_salary_ship s
+          WHERE s.create_date >= $1 AND s.create_date < $2
+            -- slips deleted on the Salary Report are hidden, not removed: make again
+            AND NOT EXISTS (SELECT 1 FROM drm.legacy_salary_slip_hidden h WHERE h.slip_id = s.id))
        SELECT u.id::text AS id, COALESCE(NULLIF(trim(l.name), ''), NULLIF(trim(u.full_name), ''), u.name, u.username) AS name,
               u.department, u.branch, u.gender AS new_gender,
+              (u.role = 'full_salary' OR 'full_salary' = ANY(COALESCE(u.roles, '{}'::text[]))) AS full_salary,
               u.basic_salary, u.daily_allowance, u.mobile_allowance, u.admin_allowance, u.conveyance_allowance,
               u.relaxation_minutes,
               l.user_id AS legacy_id, l.att_id, l.gender AS old_gender,
@@ -321,9 +326,11 @@ export async function computeOldSalaryPreview(
     const cuttingMin = lateNoInf + (totalMin - relax);
     const perDay = net / 30;
     const perMin = perDay / 8 / 60;
-    const cutMinSalary = cuttingMin < 0 ? 0 : cuttingMin * perMin;
+    // Full Salary role (even with other roles): no leave / late cutting at all.
+    const fullSalary = u.full_salary === true;
+    const cutMinSalary = fullSalary || cuttingMin < 0 ? 0 : cuttingMin * perMin;
     let paidleave = 0, unpaidleave = 0, leaveCut = 0, cutSalary = 0;
-    if (leave > 1) {
+    if (leave > 1 && !fullSalary) {
       paidleave = 2;
       unpaidleave = leave - 2;
       leaveCut = perDay * unpaidleave;
@@ -384,6 +391,7 @@ export async function computeOldSalaryPreview(
       legacyUserId: u.legacy_id ?? null,
       attId: u.att_id ?? null,
       gender: /^f/i.test(gender) ? "Female" : /^m/i.test(gender) ? "Male" : gender || null,
+      fullSalary,
       attendanceMonthId: u.am_id,
       month, year,
       relaxationMin: relax,
@@ -475,7 +483,8 @@ export async function getSalaryMakePrefill(month: number, year: number, modernUs
     `SELECT u.id::text AS id, COALESCE(NULLIF(trim(l.name), ''), NULLIF(trim(u.full_name), ''), u.username) AS name,
             l.user_id AS legacy_id, am.id::text AS am_id, am.leaves, am.half_leave, am.late_hour, am.late_min,
             l."netSalary" AS old_net, l."relaxationMin" AS old_relax, u.relaxation_minutes,
-            u.basic_salary, u.daily_allowance, u.mobile_allowance, u.admin_allowance, u.conveyance_allowance
+            u.basic_salary, u.daily_allowance, u.mobile_allowance, u.admin_allowance, u.conveyance_allowance,
+            (u.role = 'full_salary' OR 'full_salary' = ANY(COALESCE(u.roles, '{}'::text[]))) AS full_salary
        FROM drm.users u
        LEFT JOIN migration_meta.migration_legacy_ids m
               ON m.entity_type = 'user' AND m.legacy_table = 'webxl_user' AND m.modern_id = u.id::text
@@ -557,7 +566,9 @@ export async function getSalaryMakePrefill(month: number, year: number, modernUs
     : num(u.basic_salary) + num(u.daily_allowance) + num(u.mobile_allowance) + num(u.admin_allowance) + num(u.conveyance_allowance);
   const relax = u.old_relax != null && String(u.old_relax).trim() !== "" ? num(u.old_relax) : num(u.relaxation_minutes);
   const lateNoInf = (await lateComingWithoutInform(month, year)).get(modernUserId) ?? 0;
-  const cuttingMin = u.am_id ? lateNoInf + (num(u.late_hour) * 60 + num(u.late_min) - relax) : 0;
+  // Full Salary role: the form starts with no unpaid leave / cutting minutes / half leave.
+  const fullSalary = u.full_salary === true;
+  const cuttingMin = fullSalary ? 0 : u.am_id ? lateNoInf + (num(u.late_hour) * 60 + num(u.late_min) - relax) : 0;
   const perMin = gross / 30 / 8 / 60;
   const [otRow, penRow, bonusRow, oldSlips] = await Promise.all([
     pool.query(
@@ -579,7 +590,7 @@ export async function getSalaryMakePrefill(month: number, year: number, modernUs
   const input: SalaryMakeInput = {
     grossSalary: gross,
     present: OLD_WORK_DAYS - leaves,
-    unpaidLeave: leaves > 1 ? leaves - 2 : 0,
+    unpaidLeave: !fullSalary && leaves > 1 ? leaves - 2 : 0,
     cuttingMin,
     pendingLeave: lastSlip ? num(lastSlip.pendingLeave) : 0,
     pendingLeaveRupees: 0,
@@ -592,7 +603,7 @@ export async function getSalaryMakePrefill(month: number, year: number, modernUs
     unpaidHoliday: 0,
     paidHoliday: 0,
     penalty: r2(Number(penRow.rows[0]?.v) || 0),
-    halfLeave: num(u.half_leave),
+    halfLeave: fullSalary ? 0 : num(u.half_leave),
   };
   return {
     userId: modernUserId,

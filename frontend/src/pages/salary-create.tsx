@@ -53,6 +53,7 @@ type PreviewItem = {
   legacyUserId?: string | null;
   attId?: string | null;
   gender?: string | null;
+  fullSalary?: boolean;
   attendanceMonthId?: string;
   month?: number;
   year?: number;
@@ -102,6 +103,9 @@ type SalaryRun = {
   total_net: string | null;
 };
 
+type SalaryTab = "Male" | "Female" | "Full Salary";
+const SALARY_TABS: SalaryTab[] = ["Male", "Female", "Full Salary"];
+
 const MONTHS = [
   "January", "February", "March", "April", "May", "June",
   "July", "August", "September", "October", "November", "December",
@@ -140,7 +144,11 @@ export default function SalaryCreate() {
   const lastMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
   const [month, setMonth] = useState(String(lastMonth.getMonth() + 1));
   const [year, setYear] = useState(String(lastMonth.getFullYear()));
-  const [genderTab, setGenderTab] = useState<"Male" | "Female">("Male");
+  const [genderTab, setGenderTab] = useState<SalaryTab>("Male");
+  // Rows ticked for "Generate Selected" (saves each one's salary like the pencil form's Submit).
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [bulkConfirm, setBulkConfirm] = useState(false);
+  const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(null);
   const [includePaid, setIncludePaid] = useState(false);
   const [editUserId, setEditUserId] = useState<string | null>(null);
   const [branch, setBranch] = useState("all");
@@ -263,7 +271,8 @@ export default function SalaryCreate() {
 
   const items = preview.data?.items ?? [];
   const term = search.trim().toLowerCase();
-  const genderOf = (it: PreviewItem) => (it.gender === "Female" ? "Female" : "Male");
+  // Full Salary role people get their own tab (not in Male / Female).
+  const genderOf = (it: PreviewItem): SalaryTab => (it.fullSalary ? "Full Salary" : it.gender === "Female" ? "Female" : "Male");
   const branchOptions = useMemo(() => {
     const s = new Set<string>(["Sialkot", "Lahore", "Karachi"]);
     for (const u of employees) if (u.branch) s.add(String(u.branch).trim());
@@ -284,7 +293,53 @@ export default function SalaryCreate() {
     || String(it.attId ?? "").toLowerCase().includes(term);
   const filteredAll = term ? items.filter(matchesSearch) : items;
   const filtered = filteredAll.filter((it) => genderOf(it) === genderTab);
-  const genderCount = (g: "Male" | "Female") => filteredAll.filter((it) => genderOf(it) === g).length;
+  const genderCount = (g: SalaryTab) => filteredAll.filter((it) => genderOf(it) === g).length;
+  const selectedInTab = filtered.filter((it) => selected.has(it.userId));
+  const allInTabSelected = filtered.length > 0 && selectedInTab.length === filtered.length;
+  const toggleRow = (id: string, on: boolean) =>
+    setSelected((prev) => { const n = new Set(prev); if (on) n.add(id); else n.delete(id); return n; });
+  const toggleAllInTab = (on: boolean) =>
+    setSelected((prev) => { const n = new Set(prev); for (const it of filtered) { if (on) n.add(it.userId); else n.delete(it.userId); } return n; });
+
+  // Generate Selected: for each ticked employee load the Salary Make form and submit it
+  // unchanged (same as opening the pencil and pressing Submit), one after another.
+  async function generateSelected() {
+    const rows = filtered.filter((it) => selected.has(it.userId));
+    if (rows.length === 0) return;
+    setBulkProgress({ done: 0, total: rows.length });
+    const failed: string[] = [];
+    let ok = 0;
+    for (const it of rows) {
+      const m = it.month ?? Number(month);
+      const y = it.year ?? Number(year);
+      try {
+        const make = await apiRequestJson<{ input: Record<string, number | null>; existingRun: { status: string } | null }>(
+          "GET", `/api/salary/make?month=${m}&year=${y}&userId=${encodeURIComponent(it.userId)}`);
+        // Same rule as the pencil form: no Submit when the salary is already in a run.
+        if (make.existingRun) throw new Error(`local: already in a salary run (${make.existingRun.status})`);
+        const body: Record<string, unknown> = { month: m, year: y, userId: it.userId };
+        for (const [k, v] of Object.entries(make.input ?? {})) body[k] = v === null || v === undefined || (v as any) === "" ? null : Number(v);
+        await apiRequestJson("POST", "/api/salary/make", body);
+        ok += 1;
+      } catch (err: any) {
+        let detail = "";
+        const mm = String(err?.message ?? "").match(/^\d{3}:\s*([\s\S]*)$/);
+        if (mm) { try { detail = JSON.parse(mm[1])?.error || ""; } catch { /* keep */ } }
+        else if (/^local: /.test(String(err?.message ?? ""))) detail = String(err.message).slice(7);
+        failed.push(detail ? `${it.employeeName} (${detail})` : it.employeeName);
+      }
+      setBulkProgress((p) => (p ? { ...p, done: p.done + 1 } : p));
+    }
+    setBulkProgress(null);
+    setSelected(new Set());
+    queryClient.invalidateQueries({ queryKey: ["/api/salary/preview"] });
+    queryClient.invalidateQueries({ queryKey: ["/api/salary/runs"] });
+    toast({
+      title: `Salary saved for ${ok} of ${rows.length}`,
+      description: failed.length ? `Not saved: ${failed.join(", ")}` : `${MONTHS[Number(month) - 1]} ${year}.`,
+      variant: failed.length ? "destructive" : undefined,
+    });
+  }
   const editItem = editUserId ? items.find((it) => it.userId === editUserId) ?? null : null;
 
   const liveTotals = filtered.reduce(
@@ -419,19 +474,36 @@ export default function SalaryCreate() {
                 className="w-[260px] h-8 bg-white dark:bg-zinc-900 border-slate-300 rounded-sm text-xs focus-visible:ring-0" />
             </div>
 
-            {/* Old salary-create.php: Male / Female tabs */}
-            <div className="flex gap-1 border-b border-slate-200 dark:border-zinc-800">
-              {(["Male", "Female"] as const).map((g) => (
+            {/* Old salary-create.php: Male / Female tabs, plus Full Salary role people */}
+            <div className="flex items-end gap-1 border-b border-slate-200 dark:border-zinc-800">
+              {SALARY_TABS.map((g) => (
                 <button key={g} type="button" onClick={() => setGenderTab(g)}
                   className={`px-4 py-1.5 text-[12.5px] font-semibold rounded-t-sm ${genderTab === g ? "bg-[#00a65a] text-white" : "text-[#555] dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800"}`}>
                   {g} ({genderCount(g)})
                 </button>
               ))}
+              {flags.canGenerate && (
+                <div className="ml-auto flex items-center gap-2 pb-1">
+                  {bulkProgress && (
+                    <span className="text-xs text-slate-500">Saving {bulkProgress.done} / {bulkProgress.total}…</span>
+                  )}
+                  <Button onClick={() => setBulkConfirm(true)}
+                    disabled={!!bulkProgress || selectedInTab.length === 0}
+                    className="bg-[#00a65a] hover:bg-[#008d4c] text-white px-3 font-semibold h-8 rounded-sm text-xs">
+                    Generate Selected ({selectedInTab.length})
+                  </Button>
+                </div>
+              )}
             </div>
             <div className="max-h-[70vh] overflow-auto border border-slate-100 dark:border-zinc-800 mt-2">
               <Table className="w-full text-[12.5px] whitespace-nowrap">
                 <TableHeader className="sticky top-0 z-10">
                   <TableRow className="border-b border-slate-200 dark:border-zinc-800 hover:bg-transparent bg-[#fdf3db] dark:bg-zinc-900">
+                    <TableHead className="py-2.5 px-2 w-8 bg-[#fdf3db] dark:bg-zinc-900">
+                      <input type="checkbox" title="Select all in this tab" aria-label="Select all in this tab"
+                        checked={allInTabSelected} disabled={!flags.canGenerate || filtered.length === 0 || !!bulkProgress}
+                        onChange={(e) => toggleAllInTab(e.target.checked)} />
+                    </TableHead>
                     {["Att ID", "User ID", "Name", "Net Salary", "Paid Leave", "Earn Days", "Absents Days", "Absents RS",
                       "Total Late Min", "Cutting Min", "Cutting Min RS", "Per Day RS", "Total Cutting", "Total Salary",
                       "Month / Year", "Salary", "Adjustments", "Payable", "Old slip"].map((h) => (
@@ -441,14 +513,14 @@ export default function SalaryCreate() {
                 </TableHeader>
                 <TableBody className="bg-white dark:bg-zinc-900">
                   {preview.isLoading ? (
-                    <TableRow><TableCell colSpan={19} className="text-center text-muted-foreground py-8">Loading...</TableCell></TableRow>
+                    <TableRow><TableCell colSpan={20} className="text-center text-muted-foreground py-8">Loading...</TableCell></TableRow>
                   ) : preview.isError ? (
-                    <TableRow><TableCell colSpan={19} className="text-center py-8">
+                    <TableRow><TableCell colSpan={20} className="text-center py-8">
                       <div className="text-[#d9534f] dark:text-red-400 mb-2">Could not load the salary preview.</div>
                       <Button size="sm" variant="outline" onClick={() => preview.refetch()} className="h-7 px-3 text-xs">Retry</Button>
                     </TableCell></TableRow>
                   ) : filtered.length === 0 ? (
-                    <TableRow><TableCell colSpan={19} className="text-center text-muted-foreground py-8">No employees left to create salary for in this month.</TableCell></TableRow>
+                    <TableRow><TableCell colSpan={20} className="text-center text-muted-foreground py-8">No employees left to create salary for in this month.</TableCell></TableRow>
                   ) : (
                     filtered.map((item) => {
                       const l = liveRow(item);
@@ -457,7 +529,12 @@ export default function SalaryCreate() {
                         ? "Old rule: with 0-1 leaves nothing is cut (not even late minutes)."
                         : "Absents (leaves - 2) x net/30 + max(0, cutting min) x net/30/8/60";
                       return (
-                        <TableRow key={item.userId} className="border-b border-slate-100 dark:border-zinc-800 hover:bg-[#f1f3f5] dark:hover:bg-zinc-800">
+                        <TableRow key={item.userId} className={`border-b border-slate-100 dark:border-zinc-800 hover:bg-[#f1f3f5] dark:hover:bg-zinc-800 ${selected.has(item.userId) ? "bg-emerald-50/60 dark:bg-emerald-950/30" : ""}`}>
+                          <TableCell className="py-2 px-2">
+                            <input type="checkbox" aria-label={`Select ${item.employeeName}`}
+                              checked={selected.has(item.userId)} disabled={!flags.canGenerate || !!bulkProgress}
+                              onChange={(e) => toggleRow(item.userId, e.target.checked)} />
+                          </TableCell>
                           <TableCell className="py-2 px-2 text-[#555] dark:text-zinc-300 font-semibold">{item.attId ?? "-"}</TableCell>
                           <TableCell className="py-2 px-2 text-[#555] dark:text-zinc-300">{item.legacyUserId ?? "-"}</TableCell>
                           <TableCell className="py-2 px-2 text-[#555] dark:text-zinc-300 font-semibold">{item.employeeName || "-"}</TableCell>
@@ -498,7 +575,7 @@ export default function SalaryCreate() {
                 {filtered.length > 0 && (
                   <tfoot>
                     <TableRow className="bg-[#f7f7f7] dark:bg-zinc-900 border-t border-slate-300 dark:border-zinc-700 font-bold">
-                      <TableCell colSpan={12} className="py-2 px-2 text-right text-[#555] dark:text-zinc-300">Totals ({filtered.length})</TableCell>
+                      <TableCell colSpan={13} className="py-2 px-2 text-right text-[#555] dark:text-zinc-300">Totals ({filtered.length})</TableCell>
                       <TableCell className="py-2 px-2 text-[#c0392b]">{filtered.reduce((a, it) => a + (it.totalCutting ?? 0), 0)}</TableCell>
                       <TableCell className="py-2 px-2 text-[#555] dark:text-zinc-300">{filtered.reduce((a, it) => a + (it.totalSalary ?? 0), 0)}</TableCell>
                       <TableCell colSpan={3} />
@@ -637,6 +714,28 @@ export default function SalaryCreate() {
           </CardContent>
         </Card>
       </div>
+
+      <AlertDialog open={bulkConfirm} onOpenChange={setBulkConfirm}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Generate salary for {selectedInTab.length} employee{selectedInTab.length === 1 ? "" : "s"}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Saves the {MONTHS[Number(month) - 1]} {year} salary of the ticked employees in the {genderTab} tab with the
+              values the Salary Make form fills in (same as opening the pencil and pressing Submit without changes).
+              Use the pencil first for anyone who needs a bonus, overtime, loan or other change.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <div className="max-h-40 overflow-auto text-xs text-slate-600 dark:text-zinc-400">
+            {selectedInTab.map((it) => it.employeeName).join(", ")}
+          </div>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Back</AlertDialogCancel>
+            <AlertDialogAction onClick={() => { setBulkConfirm(false); void generateSelected(); }}>
+              Generate salary
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <AlertDialog open={!!pendingAction} onOpenChange={(open) => { if (!open) { setPendingAction(null); setActionReason(""); } }}>
         <AlertDialogContent>
