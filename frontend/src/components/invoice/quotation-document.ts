@@ -20,6 +20,8 @@ export function quotationToDocumentData(api: { quotation: any; items: any[] }) {
     const items = (api.items ?? []).map((it: any) => ({
         name: it.productName || it.detail || "-",
         detail: it.productName && it.detail && it.detail !== it.productName ? it.detail : "",
+        // auto-loaded catalog text: lines of `detail` not in it show red on screen (not in print)
+        catalogDetail: it.catalogDetail ?? null,
         price: Number(it.unitPrice) || 0,
         quantity: Number(it.quantity) || 1,
         total: Number(it.itemTotal) || (Number(it.unitPrice) || 0) * (Number(it.quantity) || 1),

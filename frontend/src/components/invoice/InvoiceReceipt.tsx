@@ -2,6 +2,7 @@ import React from "react";
 import { DocumentTermsList, SupportAppBanner, hasDomainHostingItem } from "@/components/invoice/DocumentTermsBlock";
 import { format } from "date-fns";
 import { cn } from "@/lib/utils";
+import { markChangedDetailLines } from "@/lib/detail-diff";
 
 interface InvoiceReceiptProps {
     invoiceData: {
@@ -28,6 +29,8 @@ interface InvoiceReceiptProps {
             total: number;
             startYear?: number | string | null;
             endYear?: number | string | null;
+            /** Catalog (auto-loaded) detail: changed lines show red on screen only. */
+            catalogDetail?: string | null;
         }>;
         subTotalUsd: number;
         subTotalPkr: number;
@@ -40,6 +43,9 @@ interface InvoiceReceiptProps {
     /** Same template for quotations: changes the number label, title and footer. */
     documentType?: "invoice" | "quotation";
 }
+
+const detailText = (text: string | null | undefined) =>
+    String(stripAlibabaSuffix(text) ?? "").replace(/<br\s*\/?>/gi, "\n");
 
 const stripAlibabaSuffix = (text: string | null | undefined): string => {
     if (!text) return "";
@@ -89,7 +95,7 @@ function printDocumentElement(el: HTMLElement | null, title: string) {
     doc.write(`<!doctype html><html><head><meta charset="utf-8"><base href="${document.baseURI}"><title>${safeTitle}</title>${styles}
 <style>@page{margin:8mm}html,body{background:#fff!important;margin:0}.no-print{display:none!important}
 .invoice-print-container{box-shadow:none!important;border:0!important;max-width:none!important;margin:0!important}
-*{-webkit-print-color-adjust:exact;print-color-adjust:exact}</style></head><body>${el.outerHTML}</body></html>`);
+*{-webkit-print-color-adjust:exact;print-color-adjust:exact}.doc-changed{color:inherit!important;font-weight:inherit!important}</style></head><body>${el.outerHTML}</body></html>`);
     doc.close();
     let printed = false;
     const go = () => {
@@ -189,7 +195,18 @@ export function InvoiceReceipt({ invoiceData, onClose, hideButtons, documentType
                             <td className="py-2 px-3 text-center border-r border-gray-600 font-bold dark:border-zinc-800">{idx + 1}</td>
                             <td className="py-2 px-3 border-r border-gray-600 dark:border-zinc-800">
                                 <p className="font-bold">{stripAlibabaSuffix(item.name)}</p>
-                                <p className="text-[9px] text-gray-500 leading-tight whitespace-pre-line dark:text-zinc-400">{String(stripAlibabaSuffix(item.detail) ?? "").replace(/<br\s*\/?>/gi, "\n")}</p>
+                                <p className="text-[9px] text-gray-500 leading-tight whitespace-pre-line dark:text-zinc-400">
+                                    {item.catalogDetail
+                                        ? markChangedDetailLines(detailText(item.detail), detailText(item.catalogDetail)).map((l, i, arr) => (
+                                              <React.Fragment key={i}>
+                                                  {l.changed ? (
+                                                      <span className="doc-changed font-semibold text-red-600 dark:text-red-400" title="Changed from the product's default detail">{l.text}</span>
+                                                  ) : l.text}
+                                                  {i < arr.length - 1 ? "\n" : null}
+                                              </React.Fragment>
+                                          ))
+                                        : detailText(item.detail)}
+                                </p>
                                 {(() => {
                                     const period = itemPeriod(item);
                                     return period ? (

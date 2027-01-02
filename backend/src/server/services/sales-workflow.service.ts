@@ -7,6 +7,23 @@ import {
 
 export const FOLLOWUP_ELIGIBILITY_DAYS = 60;
 
+// IT / design / AI services are always invoice services, even when their name starts like a
+// GM package ("Basic SSL (Starter)", "Standard DV SSL", "Basic Dynamic Website" start with
+// "Basic" / "Standard"). Without this, two IT services on one quotation failed with
+// "Cannot mix GM package lines and individual service lines".
+export const INVOICE_ONLY_SERVICE_CODES = ["DOMAIN_HOSTING", "DESIGN_DEVELOPMENT", "AI_SERVICES"];
+const isInvoiceOnlyServiceCode = (code: unknown) =>
+  INVOICE_ONLY_SERVICE_CODES.includes(String(code || "").toUpperCase());
+
+/** Labels used to classify one quotation line; IT-service lines count as invoice only. */
+export function quotationLineLabels(row: { product_name?: unknown; detail?: unknown; service_code?: unknown }): string[] {
+  if (isInvoiceOnlyServiceCode(row.service_code)) return ["__invoice_service__"];
+  const parts: string[] = [];
+  if (row.product_name) parts.push(String(row.product_name));
+  if (row.detail) parts.push(String(row.detail));
+  return parts;
+}
+
 const UUID_RE =
   /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$/;
 
@@ -97,10 +114,18 @@ export async function validateQuotationItemsForCustomer(
   }
 
   const namesRes = await client.query(
-    `select id, name from drm.service_subservices where id = any($1::uuid[])`,
+    `select ss.id, ss.name, sv.code as service_code
+       from drm.service_subservices ss
+       left join drm.services sv on sv.id = ss.service_id
+      where ss.id = any($1::uuid[])`,
     [ids],
   );
   const nameById = new Map<string, string>(namesRes.rows.map((r) => [r.id, r.name]));
+  const serviceCodeById = new Map<string, string>(namesRes.rows.map((r) => [r.id, r.service_code]));
+  const sliceOf = (productId: string, productName: string): DownstreamKind =>
+    isInvoiceOnlyServiceCode(serviceCodeById.get(productId))
+      ? "invoice"
+      : isGmCatalogProductName(productName) ? "gm" : "invoice";
   // The quotation builder's product picker (frontend/src/pages/quotation.tsx)
   // flattens any top-level drm.services row with zero sub-services directly
   // into the selectable list, using the top-level service's own id (e.g. a
@@ -113,10 +138,13 @@ export async function validateQuotationItemsForCustomer(
   const missingIds = ids.filter((id) => !nameById.has(id));
   if (missingIds.length > 0) {
     const topLevelRes = await client.query(
-      `select id, name from drm.services where id = any($1::uuid[])`,
+      `select id, name, code from drm.services where id = any($1::uuid[])`,
       [missingIds],
     );
-    for (const row of topLevelRes.rows) nameById.set(row.id, row.name);
+    for (const row of topLevelRes.rows) {
+      nameById.set(row.id, row.name);
+      serviceCodeById.set(row.id, row.code);
+    }
   }
   for (const id of ids) {
     if (!nameById.has(id)) {
@@ -134,7 +162,7 @@ export async function validateQuotationItemsForCustomer(
   for (const productId of ids) {
     const productName = nameById.get(productId)!;
     if (isQuotableWithoutFollowUp(productName)) {
-      const slice: DownstreamKind = isGmCatalogProductName(productName) ? "gm" : "invoice";
+      const slice: DownstreamKind = sliceOf(productId, productName);
       if (slice === "gm") gmCount++;
       else invoiceCount++;
       items.push({
@@ -157,7 +185,7 @@ export async function validateQuotationItemsForCustomer(
         });
     }
     if (!match && opts?.allowWithoutFollowup) {
-      const slice: DownstreamKind = isGmCatalogProductName(productName) ? "gm" : "invoice";
+      const slice: DownstreamKind = sliceOf(productId, productName);
       if (slice === "gm") gmCount++;
       else invoiceCount++;
       items.push({ productId, productName, followupId: null, followupDetailId: null, downstreamSlice: slice });
@@ -170,7 +198,7 @@ export async function validateQuotationItemsForCustomer(
         message: `You have no follow-up within ${FOLLOWUP_ELIGIBILITY_DAYS} days for: ${productName}. Add follow-up for this service first.`,
       };
     }
-    const slice: DownstreamKind = isGmCatalogProductName(productName) ? "gm" : "invoice";
+    const slice: DownstreamKind = sliceOf(productId, productName);
     if (slice === "gm") gmCount++;
     else invoiceCount++;
     items.push({
@@ -221,18 +249,16 @@ export async function resolveDownstreamKindForQuotation(
   const items = await client.query(
     `select qi.detail,
             -- old-DRM quotations keep the product name in product_id
-            coalesce(s.name, case when qi.product_id !~* '^[0-9a-f]{8}-[0-9a-f]{4}-' then qi.product_id end) as product_name
+            coalesce(s.name, case when qi.product_id !~* '^[0-9a-f]{8}-[0-9a-f]{4}-' then qi.product_id end) as product_name,
+            coalesce(sv.code, tsv.code) as service_code
        from quotation_items qi
        left join drm.service_subservices s on s.id::text = qi.product_id
+       left join drm.services sv on sv.id = s.service_id
+       left join drm.services tsv on tsv.id::text = qi.product_id
       where qi.quotation_id = $1`,
     [quotationId],
   );
-  const labels = items.rows.flatMap((row) => {
-    const parts: string[] = [];
-    if (row.product_name) parts.push(String(row.product_name));
-    if (row.detail) parts.push(String(row.detail));
-    return parts;
-  });
+  const labels = items.rows.flatMap((row) => quotationLineLabels(row));
   return classifyDownstreamFromLineLabels(labels);
 }
 
