@@ -1,7 +1,19 @@
 import { QueryClient, QueryFunction } from "@tanstack/react-query";
 
+/** Shown instead of nginx's "502 Bad Gateway" HTML while the backend restarts (deploys). */
+export const SERVER_UPDATING_MESSAGE = "Server update in progress. Please try again in a minute.";
+
+/** 502/503/504, or any 5xx that came back as an HTML error page: the backend is restarting. */
+export function isServerUpdating(status: number, text?: string | null): boolean {
+  if (status === 502 || status === 503 || status === 504) return true;
+  return status >= 500 && /^\s*<(!doctype|html)/i.test(String(text ?? ""));
+}
+
 export async function throwIfResNotOk(res: Response) {
   if (!res.ok) {
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      throw new Error(SERVER_UPDATING_MESSAGE);
+    }
     // Parse the standard error envelope ({ success:false, error:{ code, message } })
     // or legacy { error } / { message } shapes so callers surface a clean, friendly
     // message instead of a raw "<status>: <json blob>" string. 403s get an explicit
@@ -27,6 +39,7 @@ export async function throwIfResNotOk(res: Response) {
       throw new Error(extractApiError(body, res.status));
     }
     const text = (await res.text().catch(() => "")) || res.statusText;
+    if (isServerUpdating(res.status, text)) throw new Error(SERVER_UPDATING_MESSAGE);
     throw new Error(`${res.status}: ${text}`);
   }
 }

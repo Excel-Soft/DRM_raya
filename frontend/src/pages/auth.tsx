@@ -3,6 +3,7 @@ import { useLocation } from "wouter";
 import { Loader2, ArrowLeft, Eye, EyeOff } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { markUserActivity } from "@/hooks/use-idle-logout";
+import { SERVER_UPDATING_MESSAGE, isServerUpdating } from "@/lib/queryClient";
 
 const api = {
   async login(body: { email: string; password: string }) {
@@ -14,6 +15,8 @@ const api = {
     });
     if (!response.ok) {
       const text = await response.text();
+      // nginx 502 page while the server restarts: show a friendly message, not raw HTML.
+      if (isServerUpdating(response.status, text)) throw new Error(SERVER_UPDATING_MESSAGE);
       let msg = text;
       try {
         const json = JSON.parse(text);
@@ -40,6 +43,7 @@ const api = {
     });
     if (!response.ok) {
       const text = await response.text();
+      if (isServerUpdating(response.status, text)) throw new Error(SERVER_UPDATING_MESSAGE);
       throw new Error(text || "Sign up failed");
     }
     return response.json();
