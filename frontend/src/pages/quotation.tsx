@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { markChangedDetailLines } from "@/lib/detail-diff";
 import { useLocation } from "wouter";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -29,6 +30,7 @@ type QuotationItemForm = {
   minTime?: number;
   maxTime?: number;
   abDiscount?: number;
+  lineDiscount?: number; // PKR, only when the quotation has more than one service
   unitPrice: number;
   quantity: number;
   startYear: number;
@@ -36,6 +38,19 @@ type QuotationItemForm = {
   domainUrl?: string;
   itemTotal?: number;
 };
+
+// Quotations saved before per-service discounts: a multi-service quotation with one total
+// discount opens with that discount (in PKR) on its first line, so saving keeps the total.
+function withOldDiscountOnFirstLine(q: any, items: QuotationItemForm[]): QuotationItemForm[] {
+  const real = items.filter((it) => it.productId);
+  const value = Number(q?.discountValue ?? 0);
+  if (real.length <= 1 || value <= 0 || real.some((it) => Number(it.lineDiscount ?? 0) > 0)) return items;
+  const pkr = q?.discountType === "PERCENT"
+    ? (Number(q?.amount ?? 0) * Number(q?.dollarRate ?? 280) * value) / 100
+    : value;
+  const first = items.findIndex((it) => it.productId);
+  return items.map((it, i) => (i === first ? { ...it, lineDiscount: Math.round(pkr * 100) / 100 } : it));
+}
 
 type QuotationFormState = {
   id?: string;
@@ -527,20 +542,21 @@ export default function QuotationPage() {
           dollarRate: q.dollarRate ?? 280,
           quotationType: q.quotationType ?? "",
           createdAt: q.createdAt || new Date().toISOString(),
-          items: items.map((it: any) => ({
+          items: withOldDiscountOnFirstLine(q, items.map((it: any) => ({
             id: it.id,
             productId: it.productId,
             detail: it.detail ?? "",
             minTime: it.minTime ?? undefined,
             maxTime: it.maxTime ?? undefined,
             abDiscount: it.abDiscount ?? 0,
+            lineDiscount: it.lineDiscount ?? 0,
             unitPrice: it.unitPrice ?? 0,
             quantity: it.quantity ?? 1,
             startYear: it.startYear ?? new Date().getFullYear(),
             endYear: it.endYear ?? new Date().getFullYear(),
             domainUrl: it.domainUrl ?? "",
             itemTotal: it.itemTotal,
-          })),
+          }))),
           subAmount: q.subAmount,
           gstAmount: q.gstAmount,
           totalAmount: q.totalAmount,
@@ -567,21 +583,30 @@ export default function QuotationPage() {
     const amount = totalAmount * (paymentTermPercent / 100);
 
     let grandTotal = amount;
-    const discountVal = Number(form.discountValue || 0);
-    if (form.discountType === "PERCENT") {
+    // More than one service: every line has its own PKR discount and the quotation discount
+    // is their total (no separate total discount).
+    const multiService = form.items.filter((it) => it.productId).length > 1;
+    const discountType = multiService ? "AMOUNT" : form.discountType;
+    const discountVal = multiService
+      ? form.items.filter((it) => it.productId).reduce((t, it) => t + Number(it.lineDiscount || 0), 0)
+      : Number(form.discountValue || 0);
+    if (discountType === "PERCENT") {
       grandTotal = amount - (amount * discountVal) / 100;
     }
 
     let pkrTotal = grandTotal * Number(form.dollarRate || 280);
-    if (form.discountType === "AMOUNT") {
+    if (discountType === "AMOUNT") {
       pkrTotal = Math.max(pkrTotal - discountVal, 0);
     }
 
     // Discount larger than the quotation: PKR total shows 0 here but the invoice went negative.
-    const discountTooHigh = form.discountType === "PERCENT"
+    const discountTooHigh = discountType === "PERCENT"
       ? discountVal > 100
       : discountVal > amount * Number(form.dollarRate || 280) + 0.01;
-    return { subAmount, gstAmount, totalAmount, grandTotal, pkrTotal, calculatedAmount: amount, discountTooHigh };
+    return {
+      subAmount, gstAmount, totalAmount, grandTotal, pkrTotal, calculatedAmount: amount, discountTooHigh,
+      multiService, discountType, discountValue: discountVal,
+    };
   }, [form, getProductById]);
 
   useEffect(() => {
@@ -629,9 +654,9 @@ export default function QuotationPage() {
       if (computed.discountTooHigh) {
         toast({
           title: "Discount too high",
-          description: form.discountType === "PERCENT"
+          description: computed.discountType === "PERCENT"
             ? "Discount cannot be more than 100%."
-            : `Discount (${Math.round(Number(form.discountValue)).toLocaleString("en-PK")} PKR) is more than the quotation amount (${Math.round(computed.calculatedAmount * Number(form.dollarRate || 280)).toLocaleString("en-PK")} PKR). Lower the discount.`,
+            : `Discount (${Math.round(Number(computed.discountValue)).toLocaleString("en-PK")} PKR) is more than the quotation amount (${Math.round(computed.calculatedAmount * Number(form.dollarRate || 280)).toLocaleString("en-PK")} PKR). Lower the discount.`,
           variant: "destructive",
         });
         return;
@@ -690,8 +715,8 @@ export default function QuotationPage() {
         contact: form.contact,
         deliveryTime: deliveryTimeStr,
         gstPercent: form.gstPercent,
-        discountType: form.discountType,
-        discountValue: form.discountValue,
+        discountType: computed.discountType,
+        discountValue: computed.discountValue,
         paymentTermPercent: form.paymentTermPercent,
         saveStatus: form.saveStatus,
         note: form.note,
@@ -709,6 +734,7 @@ export default function QuotationPage() {
             minTime: it.minTime,
             maxTime: it.maxTime,
             abDiscount: isPackageRow(it.productId) ? Number(it.abDiscount ?? 0) : 0,
+            lineDiscount: computed.multiService ? Number(it.lineDiscount ?? 0) : 0,
             unitPrice: it.unitPrice,
             quantity: it.quantity,
             startYear: it.startYear,
@@ -826,6 +852,7 @@ export default function QuotationPage() {
                 {hasAnyDomainHosting ? <th className="px-3 py-3">Min Time</th> : null}
                 {hasAnyDomainHosting ? <th className="px-3 py-3">Max Time</th> : null}
                 <th className="px-3 py-3">Total $</th>
+                {computed.multiService ? <th className="px-3 py-3">Discount (PKR)</th> : null}
                 {hasAnyDomainHosting ? <th className="px-3 py-3">Start Year</th> : null}
                 {hasAnyDomainHosting ? <th className="px-3 py-3">End Year</th> : null}
                 {hasAnyDomainHosting ? (
@@ -889,6 +916,19 @@ export default function QuotationPage() {
                       value={item.detail} 
                       onChange={(e) => updateItem(idx, { detail: e.target.value })} 
                     />
+                    {(() => {
+                      // Lines changed from the product's auto-loaded detail, shown red for the
+                      // approver (the quotation PDF / print stays black).
+                      const changed = markChangedDetailLines(item.detail || "", getProductById(item.productId)?.description).filter((l) => l.changed);
+                      return changed.length ? (
+                        <div className="mt-1 rounded border border-red-200 bg-red-50 px-2 py-1 text-[11px] leading-snug dark:border-red-900 dark:bg-red-950/40">
+                          <div className="font-semibold text-red-700 dark:text-red-300">Changed from default detail:</div>
+                          {changed.map((l, i) => (
+                            <div key={i} className="whitespace-pre-wrap text-red-600 dark:text-red-400">{l.text}</div>
+                          ))}
+                        </div>
+                      ) : null;
+                    })()}
                   </td>
                   <td className="px-2 py-2 min-w-[120px]">
                     <Input 
@@ -963,6 +1003,20 @@ export default function QuotationPage() {
                       ).toFixed(2)} 
                     />
                   </td>
+                  {computed.multiService ? (
+                    <td className="px-2 py-2 min-w-[120px]">
+                      {item.productId ? (
+                        <Input
+                          type="number"
+                          min={0}
+                          readOnly={viewOnly}
+                          className={`h-10 ${viewOnly ? "bg-slate-50" : ""}`}
+                          value={item.lineDiscount ?? 0}
+                          onChange={(e) => updateItem(idx, { lineDiscount: Math.max(0, Number(e.target.value) || 0) })}
+                        />
+                      ) : null}
+                    </td>
+                  ) : null}
                   {hasAnyDomainHosting ? (
                     <td className="px-2 py-2 min-w-[120px]">
                       {isDomainHostingRow(item.productId) ? (
@@ -1098,6 +1152,13 @@ export default function QuotationPage() {
           </div>
           <div className="space-y-1">
             <label className="text-sm font-medium text-slate-600">PKR Discount/Extra Discount <span className="text-red-500">*</span></label>
+            {computed.multiService ? (
+              <>
+                <Input readOnly className={`mt-2 bg-slate-50 ${computed.discountTooHigh ? "border-destructive" : ""}`} value={Math.round(computed.discountValue).toLocaleString("en-PK")} />
+                <p className="text-xs text-slate-500">Total of the per-service discounts (PKR) in the table above.</p>
+                {computed.discountTooHigh && <p className="text-xs text-destructive">Discount is more than the quotation amount.</p>}
+              </>
+            ) : (<>
             <div className="flex items-center gap-4 mt-2">
               <label className="flex items-center gap-2 text-sm text-slate-600">
                 <Checkbox 
@@ -1122,6 +1183,7 @@ export default function QuotationPage() {
             </div>
             <Input readOnly={viewOnly} type="number" min={0} className={`mt-2 ${viewOnly ? "bg-slate-50" : ""} ${computed.discountTooHigh ? "border-destructive" : ""}`} value={form.discountValue} onChange={e => setForm({...form, discountValue: Number(e.target.value)})} />
             {computed.discountTooHigh && <p className="text-xs text-destructive">Discount is more than the quotation amount.</p>}
+            </>)}
           </div>
           <div className="space-y-1">
             <label className="text-sm font-medium text-slate-600">$Grand Total</label>

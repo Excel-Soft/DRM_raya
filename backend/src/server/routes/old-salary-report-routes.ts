@@ -205,6 +205,57 @@ async function modernSlipDbRows(
   });
 }
 
+/**
+ * Deletes one new-app salary (salary_run_items row) unless its run is finalized, and
+ * re-totals the run. The full row is kept in the audit log.
+ */
+async function deleteRunItem(itemId: string, req: Request): Promise<"ok" | "not_found" | "finalized"> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const it = (await client.query(
+      `SELECT sri.*, sr.status AS run_status, sr.period_month, sr.period_year
+         FROM drm.salary_run_items sri JOIN drm.salary_runs sr ON sr.id = sri.run_id
+        WHERE sri.id = $1::uuid FOR UPDATE OF sri`,
+      [itemId],
+    )).rows[0];
+    if (!it) { await client.query("ROLLBACK"); return "not_found"; }
+    if (["FINALIZED", "LOCKED"].includes(String(it.run_status).toUpperCase())) {
+      await client.query("ROLLBACK");
+      return "finalized";
+    }
+    await client.query(`DELETE FROM drm.salary_run_items WHERE id = $1::uuid`, [itemId]);
+    const tot = (await client.query(
+      `SELECT count(*)::int n, COALESCE(SUM(gross_salary),0) g, COALESCE(SUM(total_deductions),0) d, COALESCE(SUM(net_salary),0) t
+         FROM drm.salary_run_items WHERE run_id = $1`,
+      [it.run_id],
+    )).rows[0];
+    const r2 = (v: unknown) => Math.round(Number(v) * 100) / 100;
+    await client.query(
+      `UPDATE drm.salary_runs SET employee_count = $1, total_gross = $2, total_deductions = $3, total_net = $4, updated_at = now()
+        WHERE id = $5`,
+      [tot.n, r2(tot.g), r2(tot.d), r2(tot.t), it.run_id],
+    );
+    await client.query("COMMIT");
+    await recordAuditLog({
+      actorUserId: (req.user as any).userId,
+      action: "salary.run_item.delete",
+      module: "salary",
+      entityType: "salary_run_item",
+      entityId: itemId,
+      before: it,
+      reason: "Salary report delete (new-app salary)",
+      req,
+    }).catch((e) => console.error("[old-salary] audit log failed:", e));
+    return "ok";
+  } catch (e) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
 export function registerOldSalaryReportRoutes(app: Express) {
   app.get("/api/reports/old-salary/lookup", async (req: Request, res: Response) => {
     try {
@@ -577,6 +628,18 @@ export function registerOldSalaryReportRoutes(app: Express) {
         });
       }
       const id = String(req.params.id);
+      // Slips made in the new app (Salary Create / Salary Make) are listed with id
+      // "sri-<salary_run_items.id>" once their old-table copy is hidden. Deleting one
+      // removes the run item (full row kept in the audit log) so the employee shows
+      // again on Salary Create and the salary can be made again.
+      if (id.startsWith("sri-")) {
+        const itemId = id.slice(4);
+        if (!/^[0-9a-f-]{36}$/i.test(itemId)) return res.status(404).json({ error: "Salary slip not found" });
+        const r = await deleteRunItem(itemId, req);
+        if (r === "not_found") return res.status(404).json({ error: "Salary slip not found" });
+        if (r === "finalized") return res.status(409).json({ error: "This salary is in a finalized salary run and cannot be deleted." });
+        return res.json({ success: true });
+      }
       const slip = await pool.query(
         `SELECT s.id, s.user_id, s.create_date, s."totalSalary" AS total_salary
            FROM legacy_archive.webxl_tem_salary_ship s WHERE s.id = $1 LIMIT 1`,
@@ -587,6 +650,23 @@ export function registerOldSalaryReportRoutes(app: Express) {
         `INSERT INTO ${HIDDEN_TABLE} (slip_id, hidden_by) VALUES ($1, $2) ON CONFLICT (slip_id) DO NOTHING`,
         [id, req.user.userId],
       );
+      // The same salary's new-app copy (salary run item) of that worked month goes too,
+      // else the report would list it in place of the hidden slip.
+      const sm = /^(\d{4})-(\d{2})/.exec(String(slip.rows[0].create_date ?? ""));
+      if (sm) {
+        let wm = Number(sm[2]) - 1, wy = Number(sm[1]);
+        if (wm === 0) { wm = 12; wy -= 1; }
+        const items = await pool.query(
+          `SELECT sri.id::text AS id
+             FROM drm.salary_run_items sri JOIN drm.salary_runs sr ON sr.id = sri.run_id
+             JOIN migration_meta.migration_legacy_ids m
+               ON m.entity_type = 'user' AND m.legacy_table = 'webxl_user' AND m.modern_id = sri.user_id::text
+            WHERE m.legacy_id = $1 AND sr.period_month = $2 AND sr.period_year = $3
+              AND sr.deleted_at IS NULL AND sr.status NOT IN ('CANCELLED', 'FINALIZED', 'LOCKED')`,
+          [String(slip.rows[0].user_id), wm, wy],
+        );
+        for (const row of items.rows) await deleteRunItem(row.id, req);
+      }
       await recordAuditLog({
         actorUserId: req.user.userId,
         action: "salary.old_slip.delete",

@@ -5,6 +5,17 @@ import { and, count, eq } from "drizzle-orm";
 
 const router = Router();
 
+// notifications.created_at is "timestamp without time zone" filled by now() in the DB's
+// TimeZone (Europe/Berlin), but drizzle reads such values as UTC, so the bell showed
+// times 1 hour ahead (2 in summer). Re-read the wall-clock value in the server's local
+// zone (the Node process runs in the same zone as the DB).
+const fromDbLocal = (d: unknown) =>
+  d instanceof Date
+    ? new Date(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds())
+    : d;
+const fixTimes = <T extends { createdAt?: unknown; updatedAt?: unknown }>(rows: T[]): T[] =>
+  rows.map((r) => ({ ...r, createdAt: fromDbLocal(r.createdAt), ...(r.updatedAt !== undefined ? { updatedAt: fromDbLocal(r.updatedAt) } : {}) }));
+
 router.get("/", async (req: Request, res: Response) => {
   try {
     const userId = (req.user as any)?.userId || (req.user as any)?.id;
@@ -16,7 +27,7 @@ router.get("/", async (req: Request, res: Response) => {
       orderBy: (n, { desc }) => [desc(n.createdAt)],
       limit: 50,
     });
-    return res.json(userNotifications);
+    return res.json(fixTimes(userNotifications));
   } catch (error) {
     console.error("Error fetching notifications:", error);
     return res.status(500).json({ error: "Failed to fetch notifications" });
@@ -46,7 +57,7 @@ router.get("/all", async (req: Request, res: Response) => {
       db.select({ total: count() }).from(notifications).where(where),
       db.select({ unread: count() }).from(notifications).where(unreadCond),
     ]);
-    return res.json({ data: rows, page, pageSize, total: Number(total), unread: Number(unread) });
+    return res.json({ data: fixTimes(rows), page, pageSize, total: Number(total), unread: Number(unread) });
   } catch (error) {
     console.error("Error fetching notification history:", error);
     return res.status(500).json({ error: "Failed to fetch notifications" });

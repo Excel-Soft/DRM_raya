@@ -6,6 +6,7 @@ import type { PoolClient } from "pg";
 import type { DownstreamKind } from "../../shared/gm-package-catalog";
 import {
   classifyDownstreamFromLineLabels,
+  quotationLineLabels,
   listEligibleSubservicesForCustomer,
   revalidateStoredQuotationEligibility,
   resolveDownstreamKindForQuotation,
@@ -66,6 +67,7 @@ type QuotationItemRow = {
   end_year: number | null;
   domain_url: string | null;
   ab_discount: number | null;
+  line_discount?: number | null;
 };
 
 const itemSchema = z
@@ -75,6 +77,8 @@ const itemSchema = z
     minTime: z.coerce.number().min(0).optional(),
     maxTime: z.coerce.number().min(0).optional(),
     abDiscount: z.coerce.number().min(0).optional().default(0),
+    // PKR discount on this line (quotations with more than one service)
+    lineDiscount: z.coerce.number().min(0).optional().default(0),
     unitPrice: z.coerce.number().min(0, "unit_price must be >= 0"),
     quantity: z.coerce.number().int().min(0, "quantity must be >= 0"),
     startYear: z.coerce.number().int().optional(),
@@ -304,6 +308,10 @@ async function ensureQuotationTables() {
           add column if not exists ab_discount numeric(12,2) not null default 0;
       `);
       await client.query(`
+        alter table quotation_items
+          add column if not exists line_discount numeric(14,2) not null default 0;
+      `);
+      await client.query(`
         alter table quotations
           add column if not exists quotation_type text null;
       `);
@@ -375,6 +383,19 @@ function discountError(parsed: ParsedQuotation): string | null {
   return value > pkr + 0.01
     ? `Discount (${Math.round(value).toLocaleString("en-PK")} PKR) is more than the quotation amount (${Math.round(pkr).toLocaleString("en-PK")} PKR). Lower the discount.`
     : null;
+}
+
+// More than one service: each line carries its own PKR discount and the quotation's discount
+// is their sum (PKR amount), so totals, invoices and reports keep reading discountValue.
+// One service: the single quotation-level discount is used and line discounts are cleared.
+function applyLineDiscounts(parsed: ParsedQuotation) {
+  if (parsed.items.length > 1) {
+    const sum = parsed.items.reduce((t, i) => t + Number(i.lineDiscount ?? 0), 0);
+    parsed.discountType = "AMOUNT";
+    parsed.discountValue = Math.round(sum * 100) / 100;
+  } else {
+    for (const i of parsed.items) i.lineDiscount = 0;
+  }
 }
 
 function computeTotals(parsed: ParsedQuotation) {
@@ -537,6 +558,7 @@ function mapItemRow(row: QuotationItemRow) {
     minTime: row.min_time,
     maxTime: row.max_time,
     abDiscount: Number(row.ab_discount ?? 0),
+    lineDiscount: Number(row.line_discount ?? 0),
     unitPrice: Number(row.unit_price ?? 0),
     quantity: Number(row.quantity ?? 0),
     itemTotal: Number(row.item_total ?? 0),
@@ -606,9 +628,9 @@ async function insertQuotation(
         insert into quotation_items (
           quotation_id, product_id, detail, min_time, max_time, unit_price,
           quantity, item_total, start_year, end_year, domain_url,
-          followup_id, followup_detail_id, ab_discount
+          followup_id, followup_detail_id, ab_discount, line_discount
         )
-        values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+        values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
       `,
       [
         quotation.id,
@@ -625,6 +647,7 @@ async function insertQuotation(
         link?.followupId ?? null,
         link?.followupDetailId ?? null,
         item.abDiscount ?? 0,
+        item.lineDiscount ?? 0,
       ],
     );
   }
@@ -714,9 +737,9 @@ async function updateQuotation(
         insert into quotation_items (
           quotation_id, product_id, detail, min_time, max_time, unit_price,
           quantity, item_total, start_year, end_year, domain_url,
-          followup_id, followup_detail_id, ab_discount
+          followup_id, followup_detail_id, ab_discount, line_discount
         )
-        values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+        values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
       `,
       [
         id,
@@ -733,6 +756,7 @@ async function updateQuotation(
         link?.followupId ?? null,
         link?.followupDetailId ?? null,
         item.abDiscount ?? 0,
+        item.lineDiscount ?? 0,
       ],
     );
   }
@@ -747,12 +771,17 @@ async function fetchQuotation(id: string) {
     if (!qRes.rows[0]) return null;
     // product name for the document view: catalog sub-service / service, or — for
     // quotations migrated from the old DRM — the name stored in product_id itself.
-    const itemsRes = await client.query<QuotationItemRow & { product_name: string | null }>(
+    // catalog_detail = the detail the form auto-loads for this product (same fallback as
+    // the quotation form), so approvers can see which lines the salesperson changed.
+    const itemsRes = await client.query<QuotationItemRow & { product_name: string | null; catalog_detail: string | null }>(
       `select qi.*,
               coalesce(ss.name, sv.name,
-                       case when qi.product_id !~* '^[0-9a-f]{8}-[0-9a-f]{4}-' then qi.product_id end) as product_name
+                       case when qi.product_id !~* '^[0-9a-f]{8}-[0-9a-f]{4}-' then qi.product_id end) as product_name,
+              case when ss.id is not null then coalesce(ss.description, psv.description, ss.name)
+                   else sv.description end as catalog_detail
          from quotation_items qi
          left join drm.service_subservices ss on ss.id::text = qi.product_id
+         left join drm.services psv on psv.id = ss.service_id
          left join drm.services sv on sv.id::text = qi.product_id
         where qi.quotation_id = $1
         order by qi.created_at asc`,
@@ -778,7 +807,7 @@ async function fetchQuotation(id: string) {
     const gmPrefill = await resolveGmBillingPrefill(client, id, quotation);
     return {
       quotation,
-      items: itemsRes.rows.map((r) => ({ ...mapItemRow(r), productName: r.product_name ?? null })),
+      items: itemsRes.rows.map((r) => ({ ...mapItemRow(r), productName: r.product_name ?? null, catalogDetail: r.catalog_detail ?? null })),
       gmPrefill,
     };
   } finally {
@@ -1040,11 +1069,15 @@ export function registerQuotationRoutes(app: Express) {
       );
       const quotationIds = result.rows.map((r: { id: string }) => r.id);
       const labelsByQuotationId = new Map<string, string[]>();
+      // classification only (IT-service lines count as invoice, see quotationLineLabels)
+      const kindLabelsByQuotationId = new Map<string, string[]>();
       if (quotationIds.length > 0) {
         const linesRes = await client.query(
-          `select qi.quotation_id, qi.detail, s.name as product_name
+          `select qi.quotation_id, qi.detail, s.name as product_name, coalesce(sv.code, tsv.code) as service_code
              from quotation_items qi
              left join drm.service_subservices s on s.id::text = qi.product_id
+             left join drm.services sv on sv.id = s.service_id
+             left join drm.services tsv on tsv.id::text = qi.product_id
             where qi.quotation_id = any($1::uuid[])`,
           [quotationIds],
         );
@@ -1053,12 +1086,14 @@ export function registerQuotationRoutes(app: Express) {
           if (line.product_name) list.push(String(line.product_name));
           if (line.detail) list.push(String(line.detail));
           labelsByQuotationId.set(line.quotation_id, list);
+          const kindList = kindLabelsByQuotationId.get(line.quotation_id) ?? [];
+          kindList.push(...quotationLineLabels(line));
+          kindLabelsByQuotationId.set(line.quotation_id, kindList);
         }
       }
       const resolvedKindById = new Map<string, DownstreamKind>();
       for (const r of result.rows) {
-        const labels = labelsByQuotationId.get(r.id) ?? [];
-        const kind = classifyDownstreamFromLineLabels(labels);
+        const kind = classifyDownstreamFromLineLabels(kindLabelsByQuotationId.get(r.id) ?? []);
         if (kind) resolvedKindById.set(r.id, kind);
       }
       const stripServiceDetails = (raw: string) =>
@@ -1807,6 +1842,7 @@ export function registerQuotationRoutes(app: Express) {
           fields: parsed.error.flatten().fieldErrors,
         });
       }
+      applyLineDiscounts(parsed.data);
       const discErr = discountError(parsed.data);
       if (discErr) return res.status(400).json({ error: "DISCOUNT_TOO_HIGH", message: discErr });
 
@@ -1881,6 +1917,7 @@ export function registerQuotationRoutes(app: Express) {
           fields: parsed.error.flatten().fieldErrors,
         });
       }
+      applyLineDiscounts(parsed.data);
       const discErr = discountError(parsed.data);
       if (discErr) return res.status(400).json({ error: "DISCOUNT_TOO_HIGH", message: discErr });
 

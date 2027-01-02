@@ -12,7 +12,7 @@ import { StatCardsSkeleton, TableRowsSkeleton } from "@/components/skeletons";
 import { AlertTriangle, ChevronDown, ChevronRight, Download, Pencil, Check, X } from "lucide-react";
 
 type Person = {
-  attendanceId: string; name: string; department: string; location: string;
+  attendanceId: string; name: string; department: string; departmentOverride?: boolean; location: string;
   locationFromBranch: boolean; branch: string | null; grossSalary: number;
 };
 type DeptRow = { department: string; employees: number; grossSalary: number; team: Person[] };
@@ -22,6 +22,7 @@ type Report = {
   departments: Array<{ department: string; employees: number; grossSalary: number }>;
   totals: { employees: number; grossSalary: number; fromBranch: number; unassignedDept: number };
   knownLocations: string[];
+  departmentNames: string[];
   asOf: string | null;
   joinedAfter: number;
 };
@@ -95,6 +96,47 @@ function LocationEditor({ person, known }: { person: Person; known: string[] }) 
       <Input list={listId} value={value} onChange={(e) => setValue(e.target.value)} className="h-7 w-[150px] text-xs" autoFocus />
       <datalist id={listId}>{known.map((l) => <option key={l} value={l} />)}</datalist>
       <button title="Save" disabled={save.isPending || !value.trim()} onClick={() => save.mutate(value.trim())}><Check className="w-4 h-4 text-emerald-600" /></button>
+      <button title="Cancel" onClick={() => setEditing(false)}><X className="w-4 h-4 text-muted-foreground" /></button>
+    </span>
+  );
+}
+
+/** Which department the person is shown under in this report only (Dept. Size & Budget). */
+function DepartmentEditor({ person, departments }: { person: Person; departments: string[] }) {
+  const { toast } = useToast();
+  const [editing, setEditing] = useState(false);
+  const [value, setValue] = useState(person.department);
+  const save = useMutation({
+    mutationFn: async (department: string) =>
+      (await apiRequest("PUT", "/api/audit-reports/settings/dept-size-department", { attendanceId: person.attendanceId, department })).json(),
+    onSuccess: () => {
+      setEditing(false);
+      queryClient.invalidateQueries({ queryKey: ["/api/audit-reports/dept-size"] });
+      toast({ title: "Department saved" });
+    },
+    onError: (e: any) => toast({ title: "Failed to save", description: e?.message, variant: "destructive" }),
+  });
+  if (!editing) {
+    return (
+      <span className="inline-flex items-center gap-1">
+        {person.department}
+        {person.departmentOverride && <Badge variant="outline" className="text-[10px] text-sky-700 border-sky-300">this report</Badge>}
+        <button className="text-muted-foreground hover:text-foreground" title="Show in another department (this report only)" onClick={() => { setValue(departments.includes(person.department) ? person.department : ""); setEditing(true); }}>
+          <Pencil className="w-3 h-3" />
+        </button>
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1">
+      <select value={value} onChange={(e) => setValue(e.target.value)} className="h-7 w-[170px] rounded-md border border-input bg-background px-2 text-xs" autoFocus>
+        <option value="" disabled>Select department</option>
+        {departments.map((d) => <option key={d} value={d}>{d}</option>)}
+      </select>
+      <button title="Save" disabled={save.isPending || !value} onClick={() => save.mutate(value)}><Check className="w-4 h-4 text-emerald-600" /></button>
+      {person.departmentOverride && (
+        <button title="Remove override (use the normal department)" disabled={save.isPending} onClick={() => save.mutate("")} className="text-[10px] text-muted-foreground underline">reset</button>
+      )}
       <button title="Cancel" onClick={() => setEditing(false)}><X className="w-4 h-4 text-muted-foreground" /></button>
     </span>
   );
@@ -403,6 +445,7 @@ export default function DeptSizeBudgetPage() {
                             <TableCell className="pl-16">
                               <span className="text-muted-foreground mr-2">#{p.attendanceId}</span>{p.name}
                               <span className="ml-3 text-muted-foreground"><LocationEditor person={p} known={data?.knownLocations || []} /></span>
+                              <span className="ml-3 text-muted-foreground"><DepartmentEditor person={p} departments={data?.departmentNames || []} /></span>
                             </TableCell>
                             <TableCell />
                             <TableCell className="text-right">{fmt(p.grossSalary)}</TableCell>
